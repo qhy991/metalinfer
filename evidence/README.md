@@ -7,6 +7,7 @@ repo.
 | File | Engine | What it supports |
 | --- | --- | --- |
 | `apxinf.md` | apxinf | GPU lane wins over MLX composed baselines and the ANEForge closed stack |
+| `ane.md` | apxinf, EngineTailor | ANE lane: tile exchange kernels, Core ML placement results, ANEForge comparisons |
 | `inkling2.md` | EngineTailor inkling2 | Teacher-forced gate acceptance for three kernels. No throughput claim |
 | `minimax-h3.md` | EngineTailor MiniMax-H3 | Gate acceptance for d3lite and the h3.c lane. No throughput claim |
 

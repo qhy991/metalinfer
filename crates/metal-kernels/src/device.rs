@@ -90,15 +90,34 @@ impl Stream {
         self.buffer.commit();
     }
 
-    /// Submit and wait for completion.
-    pub fn run(self) {
+    /// Submit and wait for completion. Returns the GPU start and end
+    /// timestamps in seconds when the driver reports them.
+    pub fn run(&self) -> Option<(f64, f64)> {
         self.buffer.commit();
         self.buffer.wait_until_completed();
+        self.gpu_times()
     }
 
     /// The command buffer under construction. Used by the launcher.
     pub fn command_buffer(&self) -> &metal::CommandBuffer {
         &self.buffer
+    }
+
+    /// GPU start and end timestamps in seconds. Read after the command
+    /// buffer completes. Used by the paired bench.
+    ///
+    /// Returns `None` when the command buffer has not completed yet.
+    pub fn gpu_times(&self) -> Option<(f64, f64)> {
+        unsafe {
+            let status: u64 = msg_send![&*self.buffer, status];
+            // MTLCommandBufferStatus::Completed == 4.
+            if status != 4 {
+                return None;
+            }
+            let start: f64 = msg_send![&*self.buffer, GPUStartTime];
+            let end: f64 = msg_send![&*self.buffer, GPUEndTime];
+            Some((start, end))
+        }
     }
 }
 

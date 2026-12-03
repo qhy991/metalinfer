@@ -130,6 +130,7 @@ dependencies = [
 name = "metal-kernels-bench"
 version = "0.1.0"
 dependencies = [
+ "metal",
  "metal-kernels",
  "serde",
  "serde_json",

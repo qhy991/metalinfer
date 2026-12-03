@@ -27,9 +27,12 @@ The ANE programs themselves are ML Program packages written by the apxinf
 that builds them.
 
 **inkling2 and MiniMax-H3 kernels.** The model specific kernels of both
-EngineTailor native engines. Their acceptance evidence is the teacher-forced
-gate and the E2E judge. Details land when each engine's kernel inventory is
-in.
+EngineTailor native engines. inkling2 contributes flash banded attention, a
+top-k MoE router, and an attention-residual depth mixing kernel. MiniMax-H3
+contributes the qwen3_tts stock-boundary norm and RoPE kernel and the vendored
+h3.c shader library, 4333 lines of MSL with an Objective-C host and no MLX.
+Their acceptance evidence is the teacher-forced gate and the E2E judge. See
+`evidence/inkling2.md` and `evidence/minimax-h3.md`.
 
 ## Design
 

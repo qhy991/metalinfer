@@ -20,8 +20,10 @@ pub use device::{Architecture, Device, Stream};
 pub use dtype::DType;
 pub use error::{Error, Result};
 pub use launcher::{Launch, Launcher, Tensor};
+pub use spec::{KernelSpec, OutputSpec, TemplateArg};
 pub use tensor::row_major_strides;
-pub use spec::{Geometry, KernelSpec, OutputSpec, TemplateArg};
+
+pub mod specs;
 
 #[cfg(feature = "gpu")]
 pub mod gpu;
