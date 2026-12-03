@@ -1,26 +1,18 @@
-// Graft (2026-10-23): the GDN operand chain of d3-lite -- the causal depthwise
-// convolution, SiLU, the q/k/v split and the per-head q/k l2norm -- over one
-// read of the raw in_proj_qkv output.
+// Graft (2026-10-23): the GDN operand chain of d3-lite (docs/COMPOSITION.md 8.3, 8.8) -- the causal depthwise
+// convolution, SiLU, the q/k/v split and the per-head q/k l2norm -- over one read of the raw in_proj_qkv output.
 //
-// Portions adapted from EngineTailor (MIT), Copyright 2026 Haiyan Qin; see NOTICE.
-// The convolution is ApxInf's `causal_depthwise_conv.metal` (same tap order:
-// tap `i` reads the row `t + i - (S - 1)`, rows before 0 are zero, and the
-// accumulation is FP32 in tap order). The chain then stays in FP32 and each
-// output is rounded once: SiLU on the accumulated value, the l2norm
-// `x * rsqrt(sum(x^2) + EPSILON)` with q's `Dk ** -0.5` and k's unit scale over
-// the SiLU values, and the BF16 write. A separately composed chain rounds
-// between those steps as well -- conv, then SiLU, then each normed output --
-// because each is its own BF16 node; this kernel removes those two
-// intermediate roundings.
+// Portions adapted from EngineTailor (MIT), Copyright 2026 Haiyan Qin; see NOTICE. The convolution is ApxInf's
+// `causal_depthwise_conv.metal` at ApxInf pin f140b1179821dcd5b6b84eff84e1fe50313c0e46: tap `i` reads the row
+// `t + i - (S - 1)`, rows before 0 are zero, and the accumulation is FP32 in tap order.
+// The chain then stays in FP32 and each output is rounded once: SiLU on the accumulated value, the l2norm
+// `x * rsqrt(sum(x^2) + EPSILON)` with q's `Dk ** -0.5` and k's unit scale over the SiLU values, and the BF16 write.
+// The executor's chain (adapters/d3lite/engine.py, `_gdn`) rounds between those steps as well -- conv, then SiLU, then
+// each normed output -- because each is its own BF16 node; this kernel removes those two intermediate roundings, so its
+// q, k and v are the same chain with less rounding error.
 //
-// Placeholders are substituted by `GdnFusedPrep::new` in Rust: the templates
-// come from `MetalKernel::call` (`InT`, `C`, `Dk`, `Dv`, `Hk`, `Hv`, `S`) and
-// `EPSILON`, `QSCALE`, `KSCALE` are replaced with f32 literals.
-//
-// Grid (32, T, Hv), threadgroup (32, TT, 1): one SIMD group per (prompt row,
-// value head), each lane owning Dk / 32 columns of q and k and Dv / 32 columns
-// of v. The value head `hv` selects its key head `hv / (Hv / Hk)`, so Hv may be
-// a multiple of Hk; d3 has Hv == Hk == 16.
+// Grid (32, ceil(T / TT), Hv), threadgroup (32, TT, 1): one SIMD group per (prompt row, value head), each lane
+// owning Dk / 32 columns of q and k and Dv / 32 columns of v. The value head `hv` selects its key head
+// `hv / (Hv / Hk)`, so Hv may be a multiple of Hk; d3 has Hv == Hk == 16.
     const uint lane = thread_position_in_threadgroup.x;          // 0..31
     const int t = thread_position_in_grid.y;                     // the prompt row
     if (t >= length) return;
