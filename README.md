@@ -11,20 +11,27 @@ them.
 
 ## What is here
 
-Three lanes of work, in the order they were extracted.
+Four sections. The first three are kernel lanes. The fourth is evidence.
 
 **GPU Metal kernels.** Metal 4 `MetalPerformancePrimitives` GEMM and epilogue
-fusions, plus elementwise and recurrence fusions. The first measured win
-against MLX is the d3-lite native `fused_prep` arm at 2705.2 ms against the
-MLX stock 3278.4 ms, a 17.5% reduction (`clean-x/docs/mario-opt/ET-TO-APXINF-MIGRATION.md:425-439`).
+fusions, plus elementwise and recurrence fusions. The strongest inherited win
+over an MLX composed baseline is the d3-lite native `fused_prep` arm at
+2705.2 ms against the MLX stock 3278.4 ms, a 17.5% reduction on M4
+(`evidence/apxinf.md`, source `ET-TO-APXINF-MIGRATION.md:425-439` in
+apxinf). That number was measured in apxinf, not in this repo. This repo's
+own first paired receipt is `evidence/receipts/packed_residual_rmsnorm.md`,
+a same engine, different launch structure comparison at -21.5% mean on
+`applegpu_g17d`.
 
 **ANE kernels.** The GPU to ANE tile exchange: `ane_tile_handoff.metal` and
 `ane_tile_merge.metal`. The measured win over the closed ANEForge compiler is
 the Clef ANE MLP tile at 9.30 ms against 10.57 ms at the production INT8
-shape (`metal-d1-port-3791b771bf74/docs/mario-opt/ANEFORGE-EVAL.md:54-66`).
-The ANE programs themselves are ML Program packages written by the apxinf
-`apxinf-coreml` crate. They are not Metal shaders. They stay with the engine
-that builds them.
+shape (`evidence/ane.md`, source `ANEFORGE-EVAL.md:54-66` in apxinf). That
+is a system result. The apxinf arm wins through Core ML graph partitioning
+and the tile exchange, not through a Metal shader. The ANE programs
+themselves are ML Program packages written by the apxinf `apxinf-coreml`
+crate. They are not Metal shaders. They stay with the engine that builds
+them.
 
 **inkling2 and MiniMax-H3 kernels.** The model specific kernels of both
 EngineTailor native engines. inkling2 contributes flash banded attention, a
@@ -58,8 +65,10 @@ crates/metal-kernels-bench/  bench binary and correctness gates
 kernels/gpu/                 MSL shaders for the GPU
 kernels/ane/                 MSL shaders for the GPU to ANE handoff
 kernels/include/             headers shared by shaders
-evidence/                    per kernel measurement receipts
-tools/                       extraction and gate scripts
+kernels/vendor/h3c/          vendored h3.c shader library and Metal host
+evidence/                    per engine measurement inventory
+evidence/receipts/           raw paired samples and local bench receipts
+tools/                       extraction scripts
 ```
 
 ## Claims
