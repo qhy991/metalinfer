@@ -1,0 +1,75 @@
+# metal-kernels
+
+Apple Silicon inference kernels for GPU and the Apple Neural Engine (ANE).
+Each kernel ships with its correctness gate and its measured comparison
+against the stack it replaced.
+
+The kernels come from three engines: apxinf, the EngineTailor inkling2 native
+engine, and the EngineTailor MiniMax-H3 native engine. This repo holds the
+kernels and their bench receipts. The engines keep the model graphs that call
+them.
+
+## What is here
+
+Three lanes of work, in the order they were extracted.
+
+**GPU Metal kernels.** Metal 4 `MetalPerformancePrimitives` GEMM and epilogue
+fusions, plus elementwise and recurrence fusions. The first measured win
+against MLX is the d3-lite native `fused_prep` arm at 2705.2 ms against the
+MLX stock 3278.4 ms, a 17.5% reduction (`clean-x/docs/mario-opt/ET-TO-APXINF-MIGRATION.md:425-439`).
+
+**ANE kernels.** The GPU to ANE tile exchange: `ane_tile_handoff.metal` and
+`ane_tile_merge.metal`. The measured win over the closed ANEForge compiler is
+the Clef ANE MLP tile at 9.30 ms against 10.57 ms at the production INT8
+shape (`metal-d1-port-3791b771bf74/docs/mario-opt/ANEFORGE-EVAL.md:54-66`).
+The ANE programs themselves are ML Program packages written by the apxinf
+`apxinf-coreml` crate. They are not Metal shaders. They stay with the engine
+that builds them.
+
+**inkling2 and MiniMax-H3 kernels.** The model specific kernels of both
+EngineTailor native engines. Their acceptance evidence is the teacher-forced
+gate and the E2E judge. Details land when each engine's kernel inventory is
+in.
+
+## Design
+
+The kernels are MSL source files. They do not build at this repo's build time.
+A host library compiles them at run time into `MTLLibrary` objects. The host
+library owns the device, the command queue, and the buffer bindings.
+
+A kernel declares its contract in a small spec record: name, source, argument
+layout, output shapes, and the grid and threadgroup it needs. One launcher
+turns that spec into a launch. A bench binary takes a spec and a shape and
+reports the paired timings.
+
+This shape keeps two things apart. The `metal_kernel` launcher is engine
+independent, so an engine can call a kernel without owning the whole runtime.
+The bench harness is also engine independent, so a kernel's numbers are not
+tied to one engine's model.
+
+## Layout
+
+```
+crates/metal-kernels/       host library: device, launcher, specs
+crates/metal-kernels-bench/  bench binary and correctness gates
+kernels/gpu/                 MSL shaders for the GPU
+kernels/ane/                 MSL shaders for the GPU to ANE handoff
+kernels/include/             headers shared by shaders
+evidence/                    per kernel measurement receipts
+tools/                       extraction and gate scripts
+```
+
+## Claims
+
+Every performance claim in this repo names the device, the shape, and the
+baseline. A claim without a paired sample is not a claim. Cross run speedup
+arithmetic is out. See `doc/measure.md` for the contract.
+
+Do not compare these kernels against Accelerate, the AMX, or llama.cpp unless
+the comparison is same condition. No measurement of that kind exists in this
+repo today.
+
+## License
+
+Apache-2.0 with MIT derived sections. `NOTICE` lists every upstream and the
+revisions they come from. Carry `NOTICE` with any copy.

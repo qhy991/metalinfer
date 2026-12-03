@@ -1,0 +1,19 @@
+[package]
+name = "metal-kernels"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 WITH MIT-derived sections"
+description = "Apple Silicon GPU and ANE inference kernels with a raw Metal launcher"
+
+[dependencies]
+metal = "0.33"
+objc = "0.2"
+thiserror = "2"
+
+[features]
+default = ["gpu", "ane"]
+gpu = []
+ane = []
+
+[dev-dependencies]
+tap = "1"
