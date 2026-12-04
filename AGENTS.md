@@ -6,11 +6,12 @@ This file defines the repository invariants, verification gates, and forbidden s
 
 - `kernels/gpu/*.metal`, `kernels/ane/*.metal`, `kernels/include/*.h` — **Single source of truth** for all MSL kernel bodies and headers (MLX `fast::metal_kernel` body format).
 - `crates/metalinfer/` — Pure native Metal Rust host library (`Device`, `Launcher`, `KernelSpec`, `wrapper::build`, `specs`). Zero MLX dependency.
-- `crates/metalinfer-bench/` — CLI for correctness gates (`gate <k>`) and GPU-timestamp paired ABBA benchmarks (`bench <k>`).
+- `crates/metalinfer-bench/` — CLI for correctness gates (`gate <k>`), GPU-timestamp paired ABBA benchmarks (`bench <k>`), and steady-load power runs (`power-loop <k> <s>`).
 - `python/metalinfer/` — Zero-build Python MLX drop-in package (`ops.py`, `device.py`, `_loader.py`, `bench.py`). Bundles `kernels/` into the wheel via `pyproject.toml`.
 - `python/tests/test_ops.py` — End-to-end Python MLX parity tests.
-- `doc/measure.md` — Binding measurement contract for all benchmark claims.
-- `evidence/` &amp; `evidence/receipts/` — Per-engine evidence inventory and raw paired ABBA receipts (`.json` + `.md`).
+- `tools/` — Measurement harnesses: `power.py` (whole-machine power sampler and integrator), `power_bench.py` (locked power-receipt orchestrator), `test_power.py` (hermetic math tests).
+- `doc/measure.md` — Binding measurement contract for all benchmark and power claims.
+- `evidence/` &amp; `evidence/receipts/` — Per-engine evidence inventory and raw paired ABBA and power receipts (`.json` + `.md`).
 
 ## Non-Negotiable Rules
 
@@ -56,4 +57,11 @@ uv build --wheel --out-dir /tmp/metalinfer-wheel-check
 
 # 5. Paired ABBA benchmark vs stock MLX (run only with exclusive GPU access)
 PYTHONPATH=python python3 -m metalinfer.bench --op all --save-dir evidence/receipts
+
+# 6. Power harness math (hermetic, no sampler, no GPU)
+python3 tools/test_power.py
+
+# 7. Power receipt for one kernel (run only with both metal locks free and no
+#    foreign benchmark process; see doc/measure.md "Power receipts")
+python3 tools/power_bench.py --kernel multirow_gemv_qkv3 --load-seconds 30
 ```

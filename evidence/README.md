@@ -10,6 +10,14 @@ repo.
 | `ane.md` | apxinf, EngineTailor | ANE lane: tile exchange kernels, Core ML placement results, ANEForge comparisons |
 | `inkling2.md` | apxinf, EngineTailor | Inkling-2 decode, MoE `slot_m4`, verify attention, and Gumbel-Max sampling gates & receipts |
 
+## Power receipts
+
+Power is a second axis. `tools/power_bench.py` writes `<kernel>-power.json`
+here with the schema tag `metalinfer-power.v1`. A receipt is whole-machine
+energy above an idle baseline, per kernel call, from a run that held both
+locks with no foreign benchmark process. Only a receipt with `"valid": true`
+counts. The contract is in `doc/measure.md` "Power receipts".
+
 ## Rule
 
 A row in these files is a claim. The claim is only valid when the device,

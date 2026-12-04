@@ -3,13 +3,17 @@
 //! Usage:
 //!
 //! ```text
-//! metalinfer-bench gate <kernel>   # run a kernel's correctness gate
-//! metalinfer-bench bench <kernel>  # paired ABBA timing, writes a receipt
-//! metalinfer-bench list            # list kernels with specs and evidence
+//! metalinfer-bench gate <kernel>            # run a kernel's correctness gate
+//! metalinfer-bench bench <kernel>           # paired ABBA timing, writes a receipt
+//! metalinfer-bench power-loop <k> <seconds> # steady load for a power sampler
+//! metalinfer-bench list                     # list kernels with specs and evidence
 //! ```
 //!
 //! The `bench` command follows the contract in `doc/measure.md`: raw paired
 //! samples, exact source and environment binding, no cross-run arithmetic.
+//! The `power-loop` command is the load generator that `tools/power_bench.py`
+//! brackets with `tools/power.py`; see the "Power receipts" section of that
+//! doc.
 
 use metalinfer::shapes::{self, inkling2 as ik};
 use metalinfer::specs;
@@ -32,6 +36,13 @@ fn main() {
                 PathBuf::from(format!("evidence/receipts/{name}.json"))
             });
             bench(&name, &out)
+        }
+        "power-loop" => {
+            let name = arg(&args, 1, "power-loop <kernel> <seconds>");
+            match arg(&args, 2, "power-loop <kernel> <seconds>").parse::<f64>() {
+                Ok(seconds) => power_loop(&name, seconds),
+                Err(_) => Err("seconds must be a number".to_string()),
+            }
         }
         other => Err(format!("unknown command `{other}`")),
     };
@@ -1027,6 +1038,147 @@ fn gate_accept_len() -> Result<(), String> {
     } else {
         Err(format!("GATE FAIL accept_len: got {got}, expected 3"))
     }
+}
+
+// ---- power-loop -------------------------------------------------------------
+
+/// Run one kernel in a tight loop for `seconds`, so a power sampler can bracket
+/// a steady load window. This is the load side of `tools/power_bench.py`; it
+/// validates nothing and writes no receipt of its own. It prints one line:
+/// `LOOP kernel=<k> iterations=<n> calls=<c> elapsed_s=<e>`.
+fn power_loop(name: &str, seconds: f64) -> Result<(), String> {
+    match name {
+        "packed_residual_rmsnorm" => power_loop_packed_residual_rmsnorm(seconds),
+        "multirow_gemv_qkv3" => power_loop_multirow_gemv_qkv3(seconds),
+        "moe_slot_plan_m4" => power_loop_moe_slot_plan_m4(seconds),
+        other => Err(format!(
+            "no power loop for `{other}`. Registered: packed_residual_rmsnorm, \
+             multirow_gemv_qkv3, moe_slot_plan_m4"
+        )),
+    }
+}
+
+/// Call `iteration` until `seconds` elapse. Returns the iteration count and the
+/// measured elapsed time.
+fn power_loop_for(
+    seconds: f64,
+    mut iteration: impl FnMut() -> Result<(), String>,
+) -> Result<(u64, f64), String> {
+    let start = Instant::now();
+    let mut iterations = 0u64;
+    while start.elapsed().as_secs_f64() < seconds {
+        iteration()?;
+        iterations += 1;
+    }
+    Ok((iterations, start.elapsed().as_secs_f64()))
+}
+
+fn report_power_loop(name: &str, iterations: u64, calls_per_iter: u64, seconds: f64) {
+    println!(
+        "LOOP kernel={name} iterations={iterations} calls={} elapsed_s={seconds:.3}",
+        iterations * calls_per_iter
+    );
+}
+
+fn power_loop_packed_residual_rmsnorm(seconds: f64) -> Result<(), String> {
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let device = launcher.device().device();
+    let inputs = make_inputs(&launcher);
+    let spec = specs::packed_residual_rmsnorm(EPSILON).map_err(|e| e.to_string())?;
+    let packed = Tensor::allocate(device, &[2 * WIDTH], DType::BF16).map_err(|e| e.to_string())?;
+    let launch = |packed: &Tensor| -> Result<(), String> {
+        let mut stream = launcher.device().stream();
+        launcher
+            .launch(
+                &mut stream,
+                &spec,
+                &[inputs.x.clone(), inputs.delta.clone(), inputs.weight.clone()],
+                std::slice::from_ref(packed),
+                [THREADGROUP, 1, 1],
+                [THREADGROUP, 1, 1],
+            )
+            .map_err(|e| e.to_string())?;
+        stream.run();
+        Ok(())
+    };
+    launch(&packed)?;
+    let (iterations, elapsed) = power_loop_for(seconds, || launch(&packed))?;
+    report_power_loop("packed_residual_rmsnorm", iterations, 1, elapsed);
+    Ok(())
+}
+
+fn power_loop_multirow_gemv_qkv3(seconds: f64) -> Result<(), String> {
+    let rows = ik::DECODE_ROWS;
+    let in_dim = ik::HIDDEN;
+    let (c0, c1, c2) = (ik::QKV_Q_END, ik::QKV_K_END, ik::QKV_OUT);
+    let out_dim = c2;
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let mat_b = bf16_bytes(
+        &(0..out_dim * in_dim)
+            .map(|i| (((i * 11 + 7) % 101) as f32 - 50.0) * 0.005)
+            .collect::<Vec<_>>(),
+    );
+    let vec3_b = bf16_bytes(
+        &(0..3 * rows * in_dim)
+            .map(|i| (((i * 19 + 1) % 83) as f32 - 41.0) * 0.005)
+            .collect::<Vec<_>>(),
+    );
+    let mat = upload_bf16(dev, &mat_b, &[out_dim, in_dim]);
+    let vec3 = upload_bf16(dev, &vec3_b, &[3, rows, in_dim]);
+    let out = Tensor::allocate(dev, &[rows, out_dim], DType::BF16).map_err(|e| e.to_string())?;
+    let (spec, grid, tg) =
+        specs::multirow_gemv_qkv3(DType::BF16, rows, in_dim, out_dim, c0, c1, c2);
+    let launch = || -> Result<(), String> {
+        let mut stream = launcher.device().stream();
+        launcher
+            .launch(
+                &mut stream,
+                &spec,
+                &[mat.clone(), vec3.clone()],
+                std::slice::from_ref(&out),
+                grid,
+                tg,
+            )
+            .map_err(|e| e.to_string())?;
+        stream.run();
+        Ok(())
+    };
+    launch()?;
+    let (iterations, elapsed) = power_loop_for(seconds, launch)?;
+    report_power_loop("multirow_gemv_qkv3", iterations, 1, elapsed);
+    Ok(())
+}
+
+fn power_loop_moe_slot_plan_m4(seconds: f64) -> Result<(), String> {
+    let experts = ik::EXPERTS;
+    let n_pairs = ik::MOE_PAIRS;
+    let slot_cap = ik::MOE_PLAN_CAP;
+    let idx: Vec<u32> = (0..n_pairs).map(|p| ((p * 7) % experts) as u32).collect();
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let idx_t = upload_u32(dev, &idx, &[n_pairs]);
+    let plan = Tensor::allocate(dev, &[slot_cap, 5], DType::U32).map_err(|e| e.to_string())?;
+    let spec = specs::moe_slot_plan_m4(experts, n_pairs, n_pairs, slot_cap);
+    let launch = || -> Result<(), String> {
+        let mut stream = launcher.device().stream();
+        launcher
+            .launch(
+                &mut stream,
+                &spec,
+                std::slice::from_ref(&idx_t),
+                std::slice::from_ref(&plan),
+                [experts, 1, 1],
+                [experts, 1, 1],
+            )
+            .map_err(|e| e.to_string())?;
+        stream.run();
+        Ok(())
+    };
+    launch()?;
+    let (iterations, elapsed) = power_loop_for(seconds, launch)?;
+    report_power_loop("moe_slot_plan_m4", iterations, 1, elapsed);
+    Ok(())
 }
 
 #[derive(serde::Serialize)]

@@ -189,6 +189,13 @@ mlx/backend/metal/kernels/steel/attn/nax.h and steel/utils.h
 (Copyright (c) 2023-2024 Apple Inc., MIT License), and kernels/include/nax_kernel.h
 and nax_kernel_body.h hold apxinf's NAX_KERNEL_FN and NAX_BODY.
 
+The power harness tools/power.py and tools/power_bench.py (added 2026-12-04)
+adapt the energy sampler from the ane-weave repository's receipts/E2/pm.py.
+Copyright 2026 Haiyan Qin. MIT. tools/power.py keeps the sampler contract
+(host-clock arrival stamping, window tiling, per-rail energy prorating, 98 %
+coverage floor); tools/power_bench.py adds the lock discipline and the
+metalinfer-power.v1 receipt.
+
 The general-lane compilation repairs on 2026-12-04 added
 kernels/include/mlx_complex.h, an inlining of MLX 0.32.4
 mlx/backend/metal/kernels/complex.h (with its quoted bf16.h dependency

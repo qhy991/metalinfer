@@ -56,3 +56,32 @@ arm is whatever the target engine ships on the measured day.
 
 A measurement with the wrong boundary. Construction, compilation, and warming
 are reported separately from warm inference.
+
+## Power receipts
+
+Power is a second axis, measured apart from timing. `tools/power_bench.py`
+takes a receipt for one kernel with the load from `metalinfer-bench power-loop`.
+It samples the machine rails with `tools/power.py`, subtracts an idle window,
+and divides by the number of kernel calls in the load window.
+
+A power receipt is a whole-machine reading. The number includes the CPU, the
+GPU, and the ANE rail together, so it counts only while nothing else uses them.
+
+- Hold both measurement locks (`/tmp/enginetailor-metal.lock` and
+  `~/.cache/enginetailor/metal-measure.lock`) for the whole run. A run that
+  could not take both locks is not a receipt.
+- Refuse the run when a foreign benchmark process is present. The tool checks
+  before it starts and leaves any process it finds alone.
+- Require at least 98 % sample coverage on every window. A stalled sampler
+  leaves gaps, and the gap is not energy.
+- Require the idle GPU rail below 2 W. Above that, the baseline is not idle.
+- Subtract the idle baseline, then report the energy above it per call. Do not
+  read precision into the digits.
+- Compare power numbers only within one run and one machine. The A/A spread on
+  this hardware is about 7 % at the joules-per-request level, so a smaller
+  difference between two arms is not a difference.
+- Report energy-delay product as energy per call times latency per call, both
+  from the same window.
+
+The receipt carries the schema tag `metalinfer-power.v1` and a `valid` flag. A
+receipt with `"valid": false` stays out of `evidence/receipts/`.
