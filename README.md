@@ -63,6 +63,40 @@ See `evidence/inkling2.md`.
 
 ## Quick start
 
+### Python / MLX (zero C++ build, drop-in `mx.array` API)
+
+```bash
+pip install git+https://github.com/qhy991/metalinfer.git
+```
+
+```python
+import mlx.core as mx
+import metalinfer as mi
+
+# 1. Fused residual add + RMSNorm (auto-falls back to stock MLX for unsupported shapes)
+res, norm = mi.packed_residual_rmsnorm(x, delta, weight, eps=1e-5)
+
+# 2. 3-way routed sliding-attention QKV GEMV in a single launch
+qkv = mi.multirow_gemv_qkv3(w_qkv, x3, c0, c1, c2)
+
+# 3. M=4 shared-weight MoE deduplication QMV (drop-in for mx.gather_qmm NVFP4/MXFP4)
+y = mi.moe_slot_m4_qmv(x, w_q, scales, expert_indices, num_experts=64, top_k=8)
+
+# 4. Deterministic GPU SplitMix64 Gumbel-Max & sparse top-k/top-p speculative sampling
+tokens = mi.sample_gumbel(logits, seed=42, base_pos=pos, temperature=0.7)
+tokens_p = mi.sample_topkp(logits, seed=42, base_pos=pos, temperature=0.7, top_p=0.95)
+```
+
+Run the paired ABBA benchmark directly against stock MLX on your Mac:
+
+```bash
+python -m metalinfer.bench --op all
+# Save raw JSON + Markdown receipts (use --lock on shared workstations):
+python -m metalinfer.bench --op all --save-dir evidence/receipts
+```
+
+### Rust / Native Metal (zero MLX dependency)
+
 ```bash
 # Compile-check all kernels and run unit/smoke tests
 cargo test --workspace
@@ -99,9 +133,11 @@ tied to one engine's model.
 
 ```
 assets/                     SVG brand kit (static & animated, dark/light/mono)
-crates/metalinfer/          host library: device, launcher, specs
-crates/metalinfer-bench/    bench binary and correctness gates
-kernels/gpu/                MSL shaders for the GPU
+python/metalinfer/          Python MLX drop-in package & paired vs-MLX bench CLI
+python/tests/               Python MLX parity test suite
+crates/metalinfer/          Rust native Metal host library: device, launcher, specs
+crates/metalinfer-bench/    Rust bench binary and correctness gates
+kernels/gpu/                MSL shaders for the GPU (single source of truth)
 kernels/ane/                MSL shaders for the GPU to ANE handoff
 kernels/include/            headers shared by shaders
 evidence/                   per engine measurement inventory
