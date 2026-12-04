@@ -26,12 +26,12 @@ macro_rules! include_hdr {
 const NO_FMA: &str = "\n#pragma clang fp contract(off)\n";
 
 /// `packed_residual_rmsnorm`, fused residual add and RMSNorm over one BF16
-/// row of width 2048.
+/// row of width [`crate::shapes::PACKED_RMS_WIDTH`].
 ///
 /// Inputs are `x`, `delta`, `weight`. The output `packed` holds the residual
-/// in its first 2048 elements and the normalized, weighted values in its
-/// second 2048. The source names `EPSILON`, which is replaced with the
-/// checkpoint epsilon before the wrapper builds the signature.
+/// in its first half and the normalized, weighted values in its second half.
+/// The source names `EPSILON`, which is replaced with the checkpoint epsilon
+/// before the wrapper builds the signature.
 pub fn packed_residual_rmsnorm(epsilon: f32) -> Result<KernelSpec, crate::Error> {
     if !epsilon.is_finite() || epsilon <= 0.0 {
         return Err(crate::Error::Compile {
@@ -50,7 +50,7 @@ pub fn packed_residual_rmsnorm(epsilon: f32) -> Result<KernelSpec, crate::Error>
     spec.templates = vec![("T", TemplateArg::DType(DType::BF16))];
     spec.output_shapes = vec![OutputSpec {
         name: "packed".into(),
-        shape: vec![4096],
+        shape: vec![crate::shapes::PACKED_RMS_LEN],
         dtype: DType::BF16,
     }];
     spec.qualified_architectures = &["applegpu_g16g"];
@@ -74,7 +74,7 @@ pub fn rmsnorm_bf16(epsilon: f32) -> Result<KernelSpec, crate::Error> {
     spec.templates = vec![("T", TemplateArg::DType(DType::BF16))];
     spec.output_shapes = vec![OutputSpec {
         name: "out".into(),
-        shape: vec![2048],
+        shape: vec![crate::shapes::PACKED_RMS_WIDTH],
         dtype: DType::BF16,
     }];
     Ok(spec)
@@ -86,11 +86,11 @@ pub fn add_bf16() -> KernelSpec {
     spec.inputs = vec!["a".into(), "b".into()];
     spec.templates = vec![
         ("T", TemplateArg::DType(DType::BF16)),
-        ("N", TemplateArg::Int(2048)),
+        ("N", TemplateArg::Int(crate::shapes::PACKED_RMS_WIDTH as i32)),
     ];
     spec.output_shapes = vec![OutputSpec {
         name: "out".into(),
-        shape: vec![2048],
+        shape: vec![crate::shapes::PACKED_RMS_WIDTH],
         dtype: DType::BF16,
     }];
     spec

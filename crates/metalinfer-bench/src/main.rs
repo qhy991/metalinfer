@@ -11,6 +11,7 @@
 //! The `bench` command follows the contract in `doc/measure.md`: raw paired
 //! samples, exact source and environment binding, no cross-run arithmetic.
 
+use metalinfer::shapes::{self, inkling2 as ik};
 use metalinfer::specs;
 use metalinfer::{DType, Launcher, TemplateArg, Tensor};
 use std::path::PathBuf;
@@ -102,7 +103,7 @@ fn bench(name: &str, out: &PathBuf) -> Result<(), String> {
 
 // ---- packed_residual_rmsnorm ------------------------------------------------
 
-const WIDTH: usize = 2048;
+const WIDTH: usize = shapes::PACKED_RMS_WIDTH;
 const EPSILON: f32 = 1e-5;
 const THREADGROUP: usize = 256;
 
@@ -480,9 +481,9 @@ fn upload_bf16(device: &metal::Device, bits: &[u16], shape: &[usize]) -> Tensor 
 }
 
 fn gate_moe_slot_plan_m4() -> Result<(), String> {
-    let experts = 64usize;
-    let n_pairs = 32usize;
-    let slot_cap = 32usize;
+    let experts = ik::EXPERTS;
+    let n_pairs = ik::MOE_PAIRS;
+    let slot_cap = ik::MOE_PLAN_CAP;
     // Construct routing indices with 1, 2, 4, and 5 duplicates on selected experts.
     let idx: Vec<u32> = (0..n_pairs)
         .map(|p| match p {
@@ -638,9 +639,9 @@ fn gate_multirow_gemv_qkv3() -> Result<(), String> {
 }
 
 fn bench_multirow_gemv_qkv3(out: &PathBuf) -> Result<(), String> {
-    let rows = 4usize;
-    let in_dim = 2048usize;
-    let (c0, c1, c2) = (4096usize, 5120usize, 6144usize);
+    let rows = ik::DECODE_ROWS;
+    let in_dim = ik::HIDDEN;
+    let (c0, c1, c2) = (ik::QKV_Q_END, ik::QKV_K_END, ik::QKV_OUT);
     let out_dim = c2;
     let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
     let dev = launcher.device().device();

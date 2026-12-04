@@ -22,6 +22,7 @@ pub use launcher::{Launch, Launcher, Tensor};
 pub use spec::{KernelSpec, OutputSpec, TemplateArg};
 pub use tensor::row_major_strides;
 
+pub mod shapes;
 pub mod specs;
 pub mod wrapper;
 

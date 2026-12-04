@@ -86,7 +86,7 @@ the per-kernel inventory and each file's extraction status.
 
 - **Pipeline compilation (verified locally, zero GPU dispatches)**: all 16
   kernels compile cleanly to `MTLComputePipelineState` via
-  `cargo test --test inkling2_compile`.
+  `cargo test --test gpu_contracts`.
 - **Engine-level reference (NOT a per-kernel receipt)**: measured in `apxinf`
   on Apple M5 Ultra 96 GB over 4 real OpenCode prompts (7.3K–15.4K ctx, 512 gen
   tokens), same-condition run against `apxinf` baseline and `megakernel-zoo`
@@ -187,7 +187,8 @@ Closed on 2026-12-04 (extracted, specs, and compile-verified):
   `b0..b{n-1}` inputs, two-phase softmax).
 
 All compile-verified in
-`tests/inkling2_compile.rs::all_remaining_apxinf_loop_glue_and_attn_kernels_compile`.
+`tests/gpu_contracts.rs::loop_glue_and_attn_kernels_compile`. Workload dimensions
+for every spec call come from `metalinfer::shapes`.
 This closes every verbatim and single-template `MetalKernel::new` call site in
 the apxinf #271 head. Remaining work is `MetalKernel::new_strided` call sites
 and multi-template `format!` generators (dynamic grid/K/epilogue combinations
