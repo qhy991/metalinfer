@@ -163,7 +163,6 @@ Still pending extraction:
 
 - `nax_full_attention`: `NAX_KERNEL_FN` (namespace) + `NAX_BODY`, needs the
   MLX 0.32.4 `steel/attn/nax.h` and `steel/utils.h` headers inlined.
-- `multirow_gemv_router16`: `WIDE_GEMV_SOURCE` reuse.
 - Remaining `loop_glue` prefill/decode fusion set (the conv_fused and
   epilogue families assembled from `CONVF_SOURCE` and friends).
 
