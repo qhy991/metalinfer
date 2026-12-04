@@ -80,6 +80,11 @@ GPU, and the ANE rail together, so it counts only while nothing else uses them.
 - Compare power numbers only within one run and one machine. The A/A spread on
   this hardware is about 7 % at the joules-per-request level, so a smaller
   difference between two arms is not a difference.
+- Read per-call energy against the loop's call time. A kernel that runs far
+  below a millisecond leaves most of the load window in host launch, not GPU
+  work, so the CPU rail carries the number. Prefer kernels with real GPU time
+  per call, or compare one kernel against an alternative implementation of it
+  inside the same run.
 - Report energy-delay product as energy per call times latency per call, both
   from the same window.
 
