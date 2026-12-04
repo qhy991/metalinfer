@@ -22,6 +22,22 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | `swiglu_gate_up_m1_packed.metal` | apxinf | M=1 fused gate/up projection + SwiGLU |
 | `flash_source.metal` | inkling2 | BF16 banded flash attention with sinks, extracted from `vendor/kernels.py` |
 | `router_source.metal` | inkling2 | Fused sigmoid + top-k MoE router, `E` multiple of 32 |
+| `moe_slot_plan_m4.metal` | apxinf (#270) | Packs MoE routing pairs sharing an expert into M=4 slots |
+| `moe_slot_m4_qmv.metal` | apxinf (#270) | Vectorized M=4 shared-weight FP4/FP8 MoE QMV (LUT + `uint32`/`vec4`) |
+| `moe_slot_m4_qmv_swiglu.metal` | apxinf (#270) | Fused M=4 shared-weight gate+up MoE QMV with exact capped SwiGLU |
+| `multirow_gemv_bf16.metal` | apxinf (#270) | Decode-bit-exact multi-row BF16 GEMV for `M=1..16` |
+| `multirow_gemv_qkv3.metal` | apxinf (#270) | 3-way routed sliding-attention `in_proj` GEMV (`C0`, `C1`, `C2`) |
+| `q8_screen_lm_head.metal` | apxinf (#270) | Certified Q8 g64 LM-head upper/lower bound screen (`TM=1` for `R > 4`) |
+| `q8_screen_select.metal` | apxinf (#270) | Atomic sparse candidate compaction for LM-head screen (`atomic_outputs`, `init_value=0`) |
+| `xattn_pass1_rows.metal` | apxinf (#270) | Split-KV multi-row banded / sliding-window verify attention pass 1 (`R=1..16`, sinks) |
+| `xattn_pass2.metal` | apxinf (#270) | Split-KV verify attention log-sum-exp reduction pass 2 |
+| `sample_gumbel_p1.metal` | apxinf (#271) | Chunked deterministic SplitMix64 Gumbel-Max argmax pass 1 |
+| `argmax_p2.metal` | apxinf (#271) | Deterministic first-index argmax pass 2 |
+| `sample_topkp_stats.metal` | apxinf (#271) | Per-row max logit and softmax normalizer for sparse nucleus compaction |
+| `sample_topkp_collect.metal` | apxinf (#271) | Atomic GPU sparse nucleus compaction (`v >= max - 14*T`, `atomic_outputs`, `init_value=0`) |
+| `markov_sample_p1.metal` | apxinf (#271) | Fused Markov draft logit + softcap + bias + Gumbel-Max + normalizer pass 1 |
+| `markov_sample_p2.metal` | apxinf (#271) | Fused Markov draft Gumbel-Max token + exact probability pass 2 |
+| `accept_len.metal` | apxinf (#271) | GPU-side speculative acceptance prefix counter |
 
 ## Shape driven geometry
 

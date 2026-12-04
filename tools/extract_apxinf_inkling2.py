@@ -1,0 +1,427 @@
+"""Extract Tier-1 Inkling-2 MSL kernels and headers from an apxinf git revision.
+
+Usage:
+    python3 tools/extract_apxinf_inkling2.py <apxinf_repo> <git_rev> <metal_kernels_root>
+
+Reads `crates/apxinf-mlx/src/{moe_qmv,exact_gemv,banded_attn}.rs` from `<git_rev>`
+via `git show` and writes static `.h` headers under `kernels/include/` and `.metal`
+kernel bodies under `kernels/gpu/`.
+"""
+
+import pathlib
+import re
+import subprocess
+import sys
+
+
+def git_show(repo: pathlib.Path, rev: str, relpath: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo), "show", f"{rev}:{relpath}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return res.stdout
+
+
+def extract_const_raw_str(src: str, const_name: str, after: str | None = None) -> str:
+    haystack = src
+    if after is not None:
+        idx = haystack.find(after)
+        if idx < 0:
+            raise ValueError(f"anchor {after!r} not found")
+        haystack = haystack[idx:]
+    pat = re.compile(
+        rf'const\s+{re.escape(const_name)}\s*:\s*&str\s*=\s*r(#*)"(.*?)"\1;',
+        re.DOTALL,
+    )
+    m = pat.search(haystack)
+    if not m:
+        raise ValueError(f"const {const_name!r} not found")
+    return m.group(2).lstrip("\n")
+
+
+def build_slot_m4_lut_header(tile_qmv_header: str) -> str:
+    e2m1 = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ]
+    out = [tile_qmv_header.rstrip("\n"), "", "constant float2 ET_E2M1B[256] = {"]
+    row = []
+    for b in range(256):
+        lo = e2m1[b & 15]
+        hi = e2m1[(b >> 4) & 15]
+        fmt = lambda v: "-0.0f" if (v == 0.0 and str(v).startswith("-")) else f"{v:.1f}f"
+        row.append(f"  float2({fmt(lo)},{fmt(hi)}),")
+        if b % 8 == 7:
+            out.append("".join(row))
+            row = []
+    out.append("};")
+    out.append("")
+    out.append("constant float ET_E4M3[256] = {")
+    for b in range(256):
+        sign = -1.0 if (b & 0x80) else 1.0
+        exp = (b >> 3) & 0x0F
+        man = b & 0x07
+        if (b & 0x7F) == 0x7F:
+            v = 0.0
+        elif exp == 0:
+            v = sign * float(man) * (2.0 ** -9)
+        else:
+            v = sign * (1.0 + float(man) / 8.0) * (2.0 ** (exp - 7))
+        if v == 0.0 and sign < 0 and (b & 0x7F) != 0x7F:
+            row.append("  -0.0f,")
+        else:
+            row.append(f"  {v:.9e}f,")
+        if b % 8 == 7:
+            out.append("".join(row))
+            row = []
+    out.append("};")
+    out.append("")
+    return "\n".join(out)
+
+
+def slot_m4_branch_body(c: int, with_swiglu: bool) -> str:
+    s: list[str] = []
+    s.append(f"      thread U result[{c}][2];\n")
+    for j in range(c):
+        s.append(f"      result[{j}][0] = 0; result[{j}][1] = 0;\n")
+        s.append(
+            f"      const device T* xp{j} = x + size_t(XPER == 1 ? (p{j} / TOPK) : p{j}) * IN + simd_lid * VPT;\n"
+        )
+    s.append("      int k = 0;\n")
+    s.append("      constexpr bool ALIGNED = (IN % BLOCK == 0);\n")
+    s.append("      const int kend = ALIGNED ? IN : (IN - BLOCK);\n")
+    s.append("      for (; k < kend; k += BLOCK) {\n")
+    s.append("        for (int row = 0; row < 2; row++) {\n")
+    s.append("          auto wl = (const device uint8_t*)(ws + row * INW);\n")
+    s.append("          const device auto* sl = sc + row * ING;\n")
+    s.append("          U scale_v = (GS == 16) ? ET_E4M3[sl[0]] : et_dequantize_scale<U, GS>(sl[0]);\n")
+    s.append("          if constexpr (BITS == 4) {\n")
+    s.append("            const device uint32_t* w32 = (const device uint32_t*)wl;\n")
+    s.append("            U wv[VPT];\n")
+    s.append("            for (int i = 0; i < (VPT / 8); i++) {\n")
+    s.append("              const uint32_t pk = w32[i];\n")
+    s.append("              const float2 a01 = ET_E2M1B[pk & 255u];\n")
+    s.append("              const float2 a23 = ET_E2M1B[(pk >> 8) & 255u];\n")
+    s.append("              const float2 a45 = ET_E2M1B[(pk >> 16) & 255u];\n")
+    s.append("              const float2 a67 = ET_E2M1B[pk >> 24];\n")
+    s.append("              wv[8*i+0] = a01.x; wv[8*i+1] = a01.y; wv[8*i+2] = a23.x; wv[8*i+3] = a23.y;\n")
+    s.append("              wv[8*i+4] = a45.x; wv[8*i+5] = a45.y; wv[8*i+6] = a67.x; wv[8*i+7] = a67.y;\n")
+    s.append("            }\n")
+    for j in range(c):
+        s.append(
+            f"            {{\n              const device vec<T, 4>* x4 = (const device vec<T, 4>*)xp{j};\n"
+            f"              U acc = 0;\n"
+            f"              for (int i = 0; i < (VPT / 4); i++) {{\n"
+            f"                const vec<T, 4> xv = x4[i];\n"
+            f"                acc += (U(xv.x) * wv[4*i+0] + U(xv.y) * wv[4*i+1] + U(xv.z) * wv[4*i+2] + U(xv.w) * wv[4*i+3]);\n"
+            f"              }}\n"
+            f"              result[{j}][row] += scale_v * acc;\n"
+            f"            }}\n"
+        )
+    s.append("          } else {\n")
+    s.append("            U wv[VPT];\n")
+    s.append("            for (int i = 0; i < VPT; i++) wv[i] = ET_E4M3[wl[i]];\n")
+    for j in range(c):
+        s.append(
+            f"            {{\n              U acc = 0;\n"
+            f"              for (int i = 0; i < VPT; i++) acc += U(xp{j}[i]) * wv[i];\n"
+            f"              result[{j}][row] += scale_v * acc;\n"
+            f"            }}\n"
+        )
+    s.append("          }\n")
+    s.append("        }\n")
+    s.append("        ws += BLOCK * 4 / PF;\n")
+    s.append("        sc += BLOCK / GS;\n")
+    for j in range(c):
+        s.append(f"        xp{j} += BLOCK;\n")
+    s.append("      }\n")
+    s.append("      if constexpr (!ALIGNED) {\n")
+    s.append("        const int remaining = clamp(IN - k - simd_lid * VPT, 0, VPT);\n")
+    s.append("        if (remaining > 0) {\n")
+    s.append("          for (int row = 0; row < 2; row++) {\n")
+    s.append("            auto wl = (const device uint8_t*)(ws + row * INW);\n")
+    s.append("            const device auto* sl = sc + row * ING;\n")
+    s.append("            U scale_v = et_dequantize_scale<U, GS>(sl[0]);\n")
+    s.append("            if constexpr (BITS == 4) {\n")
+    s.append("              const device uint16_t* w16 = (const device uint16_t*)wl;\n")
+    s.append("              U wv[VPT];\n")
+    s.append("              for (int i = 0; i < (remaining / 4); i++) {\n")
+    s.append("                const uint16_t pk = w16[i];\n")
+    s.append("                const float2 a01 = ET_E2M1B[pk & 255u];\n")
+    s.append("                const float2 a23 = ET_E2M1B[pk >> 8];\n")
+    s.append("                wv[4*i+0] = a01.x; wv[4*i+1] = a01.y; wv[4*i+2] = a23.x; wv[4*i+3] = a23.y;\n")
+    s.append("              }\n")
+    for j in range(c):
+        s.append(
+            f"              {{\n                U acc = 0;\n"
+            f"                for (int i = 0; i < (remaining / 4); i++) {{\n"
+            f"                  acc += (U(xp{j}[4*i+0]) * wv[4*i+0] + U(xp{j}[4*i+1]) * wv[4*i+1] + U(xp{j}[4*i+2]) * wv[4*i+2] + U(xp{j}[4*i+3]) * wv[4*i+3]);\n"
+            f"                }}\n"
+            f"                result[{j}][row] += scale_v * acc;\n"
+            f"              }}\n"
+        )
+    s.append("            } else {\n")
+    s.append("              U wv[VPT];\n")
+    s.append("              for (int i = 0; i < remaining; i++) wv[i] = EtDequantize<8>{}(wl[i]);\n")
+    for j in range(c):
+        s.append(
+            f"              {{\n                U acc = 0;\n"
+            f"                for (int i = 0; i < remaining; i++) acc += U(xp{j}[i]) * wv[i];\n"
+            f"                result[{j}][row] += scale_v * acc;\n"
+            f"              }}\n"
+        )
+    s.append("            }\n")
+    s.append("          }\n")
+    s.append("        }\n")
+    s.append("      }\n")
+    for j in range(c):
+        s.append(
+            f"      result[{j}][0] = simd_sum(result[{j}][0]);\n"
+            f"      result[{j}][1] = simd_sum(result[{j}][1]);\n"
+        )
+    if with_swiglu:
+        s.append("      if (simd_lid == 0) {\n")
+        s.append("#pragma clang fp contract(off)\n")
+        s.append("        const float gc = static_cast<float>(gcap[0]);\n")
+        s.append("        const float uc = static_cast<float>(ucap[0]);\n")
+        s.append(
+            "        const T sb = HAS_S ? static_cast<T>(static_cast<float>(gs[e]) * static_cast<float>(c[0])) : static_cast<T>(1);\n"
+        )
+        for j in range(c):
+            s.append(
+                f"        {{\n"
+                f"          const T yraw_g = static_cast<T>(result[{j}][0]);\n"
+                f"          const T yraw_u = static_cast<T>(result[{j}][1]);\n"
+                f"          const float g = HAS_S ? static_cast<float>(yraw_g * sb) : static_cast<float>(yraw_g);\n"
+                f"          const float u = HAS_S ? static_cast<float>(yraw_u * sb) : static_cast<float>(yraw_u);\n"
+                f"          const float a0 = g / gc;\n"
+                f"          const float a1 = metal::precise::tanh(a0);\n"
+                f"          const float a2 = a1 * gc;\n"
+                f"          const float sy = 1 / (1 + metal::precise::exp(metal::abs(g)));\n"
+                f"          const float sg = (g < 0) ? sy : 1 - sy;\n"
+                f"          const float a3 = a2 * sg;\n"
+                f"          const float b0 = u / uc;\n"
+                f"          const float b1 = metal::precise::tanh(b0);\n"
+                f"          const float b2 = b1 * uc;\n"
+                f"          const float o = a3 * b2;\n"
+                f"          act[size_t(p{j}) * (OUT / 2) + out_row / 2] = static_cast<T>(o);\n"
+                f"        }}\n"
+            )
+        s.append("      }\n")
+    else:
+        s.append("      if (simd_lid == 0) {\n")
+        for j in range(c):
+            s.append(f"        device T* yp{j} = y + size_t(p{j}) * OUT + out_row;\n")
+            s.append(
+                f"        yp{j}[0] = static_cast<T>(result[{j}][0]);\n"
+                f"        yp{j}[1] = static_cast<T>(result[{j}][1]);\n"
+            )
+        s.append("      }\n")
+    return "".join(s)
+
+
+def build_slot_m4_qmv_source(with_swiglu: bool) -> str:
+    return (
+        "    constexpr int PACKS = FAST ? 2 : 1;\n"
+        "    constexpr int PF = 32 / BITS;\n"
+        "    constexpr int VPT = PF * PACKS;\n"
+        "    constexpr int BLOCK = VPT * 32;\n"
+        "    constexpr int SSTEP = GS / VPT;\n"
+        "    constexpr int INW = IN * 4 / PF;\n"
+        "    constexpr int ING = IN / GS;\n"
+        "    constexpr int TILES = OUT / 8;\n"
+        "    typedef float U;\n\n"
+        "    const uint3 tid = threadgroup_position_in_grid;\n"
+        "    const int simd_gid = int(simdgroup_index_in_threadgroup);\n"
+        "    const int simd_lid = int(thread_index_in_simdgroup);\n"
+        "    const int slot = int(tid.y) / TILES;\n"
+        "    const int tile = int(tid.y) % TILES;\n"
+        "    const uint off5 = uint(slot) * 5u;\n"
+        "    const uint e = plan[off5 + 0u];\n"
+        "    if (e == 0xFFFFFFFFu) {\n"
+        "      return;\n"
+        "    }\n"
+        "    const uint p0 = plan[off5 + 1u];\n"
+        "    const uint p1 = plan[off5 + 2u];\n"
+        "    const uint p2 = plan[off5 + 3u];\n"
+        "    const uint p3 = plan[off5 + 4u];\n"
+        "    const int out_row = tile * 8 + simd_gid * 2;\n\n"
+        "    const device uint8_t* ws = (const device uint8_t*)w\n"
+        "        + (size_t(e) * OUT + out_row) * INW + simd_lid * PACKS * 4;\n"
+        "    const device uint8_t* sc = scales + (size_t(e) * OUT + out_row) * ING + simd_lid / SSTEP;\n\n"
+        f"    if (p1 == 0xFFFFFFFFu) {{\n{slot_m4_branch_body(1, with_swiglu)}"
+        f"    }} else if (p2 == 0xFFFFFFFFu) {{\n{slot_m4_branch_body(2, with_swiglu)}"
+        f"    }} else if (p3 == 0xFFFFFFFFu) {{\n{slot_m4_branch_body(3, with_swiglu)}"
+        f"    }} else {{\n{slot_m4_branch_body(4, with_swiglu)}    }}\n"
+    )
+
+
+def main() -> int:
+    if len(sys.argv) != 4:
+        print(__doc__)
+        return 2
+    repo = pathlib.Path(sys.argv[1])
+    rev = sys.argv[2]
+    dest_root = pathlib.Path(sys.argv[3])
+    inc_dir = dest_root / "kernels" / "include"
+    gpu_dir = dest_root / "kernels" / "gpu"
+    inc_dir.mkdir(parents=True, exist_ok=True)
+    gpu_dir.mkdir(parents=True, exist_ok=True)
+
+    moe_rs = git_show(repo, rev, "crates/apxinf-mlx/src/moe_qmv.rs")
+    gemv_rs = git_show(repo, rev, "crates/apxinf-mlx/src/exact_gemv.rs")
+    attn_rs = git_show(repo, rev, "crates/apxinf-mlx/src/banded_attn.rs")
+
+    # 1. Headers
+    tile_qmv_header = extract_const_raw_str(moe_rs, "TILE_QMV_HEADER")
+    gumbel_header = extract_const_raw_str(gemv_rs, "GUMBEL_HEADER")
+    argmax_better = extract_const_raw_str(gemv_rs, "ARGMAX_BETTER")
+    argmax_combine = extract_const_raw_str(gemv_rs, "ARGMAX_COMBINE")
+
+    headers = {
+        "moe_slot_m4_lut.h": build_slot_m4_lut_header(tile_qmv_header),
+        "gumbel_splitmix64.h": argmax_better.rstrip("\n") + "\n\n" + gumbel_header.rstrip("\n") + "\n",
+        "limits.h": (
+            "template <typename T>\n"
+            "struct Limits;\n\n"
+            "template <>\n"
+            "struct Limits<float> {\n"
+            "  static constexpr constant float finite_min = -FLT_MAX;\n"
+            "};\n\n"
+            "template <>\n"
+            "struct Limits<half> {\n"
+            "  static constexpr constant half finite_min = -HALF_MAX;\n"
+            "};\n"
+        ),
+    }
+
+    # 2. MoE slot_m4 kernels
+    slot_plan_m4 = extract_const_raw_str(moe_rs, "SLOT_PLAN_M4_SOURCE")
+
+    # 3. Multirow GEMV & QKV3 & Q8 screen
+    multirow_gemv = extract_const_raw_str(gemv_rs, "MULTIROW_GEMV_SOURCE")
+    multirow_qkv3 = (
+        multirow_gemv.replace(
+            "    const device T* matp = mat + size_t(out_row) * matrix_ld;\n",
+            "    const device T* matp = mat + size_t(out_row) * matrix_ld;\n"
+            "    const int sel = (out_row >= C0 && out_row < C1) ? 1 : ((out_row >= C1 && out_row < C2) ? 2 : 0);\n"
+            "    const device T* vecp = vec + size_t(sel) * R * in_vec_size;\n",
+        ).replace("vec[r * in_vec_size + bn + tn]", "vecp[r * in_vec_size + bn + tn]")
+    )
+    q8_screen = extract_const_raw_str(gemv_rs, "Q8_SCREEN_SOURCE")
+    q8_screen_select = extract_const_raw_str(gemv_rs, "SCREEN_SELECT_SOURCE")
+
+    # 4. Banded / sliding-window verify attention
+    xattn_pass1 = extract_const_raw_str(attn_rs, "XATTN_PASS1")
+    xattn_pass1_rows = (
+        xattn_pass1.replace(
+            "    const int r = threadgroup_position_in_grid.y;\n",
+            "    const int r = thread_position_in_threadgroup.y / GQA;\n",
+            1,
+        ).replace(
+            "    const int g = thread_position_in_threadgroup.y;\n",
+            "    const int g = thread_position_in_threadgroup.y % GQA;\n",
+            1,
+        )
+    )
+    xattn_pass2 = extract_const_raw_str(attn_rs, "XATTN_PASS2")
+
+    # 5. Deterministic GPU Gumbel-Max speculative sampling family
+    value_expr = (
+        "({ const float _z = x[r * N + i]; metal::isfinite(_z) ? "
+        "(_z * inv_t[0] + et_gumbel(meta_u[0], meta_u[1], meta_u[2] + r, i)) : -INFINITY; })"
+    )
+    sample_gumbel_p1 = (
+        "    const uint c = threadgroup_position_in_grid.x;\n"
+        "    const uint r = threadgroup_position_in_grid.y;\n"
+        "    const uint t = thread_position_in_threadgroup.x;\n"
+        "    const uint lane = thread_index_in_simdgroup;\n"
+        "    const uint sg = simdgroup_index_in_threadgroup;\n"
+        "    threadgroup float sv[32];\n"
+        "    threadgroup uint si[32];\n"
+        "    float bv = -INFINITY;\n"
+        "    uint bi = 0;\n"
+        "    const uint base = c * CH;\n"
+        "    for (uint k = 0; k < CH / TG; k++) {\n"
+        "      const uint i = base + k * TG + t;\n"
+        "      if (i < N) {\n"
+        f"        float v = {value_expr};\n"
+        "        if (et_argmax_better(v, i, bv, bi)) { bv = v; bi = i; }\n"
+        "      }\n"
+        "    }\n"
+        f"{argmax_combine}"
+        "    if (lane == 0) { sv[sg] = bv; si[sg] = bi; }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (sg == 0) {\n"
+        "      bv = lane < TG / 32 ? sv[lane] : -INFINITY;\n"
+        "      bi = lane < TG / 32 ? si[lane] : 0;\n"
+        f"{argmax_combine}"
+        "      if (lane == 0) { pv[r * NC + c] = bv; pi[r * NC + c] = bi; }\n"
+        "    }\n"
+    )
+    argmax_p2 = (
+        "    const uint r = threadgroup_position_in_grid.y;\n"
+        "    const uint t = thread_position_in_threadgroup.x;\n"
+        "    const uint lane = thread_index_in_simdgroup;\n"
+        "    const uint sg = simdgroup_index_in_threadgroup;\n"
+        "    threadgroup float sv[32];\n"
+        "    threadgroup uint si[32];\n"
+        "    float bv = -INFINITY;\n"
+        "    uint bi = 0;\n"
+        "    for (uint c = t; c < NC; c += TG) {\n"
+        "      float v = pv[r * NC + c];\n"
+        "      uint i = pi[r * NC + c];\n"
+        "      if (et_argmax_better(v, i, bv, bi)) { bv = v; bi = i; }\n"
+        "    }\n"
+        f"{argmax_combine}"
+        "    if (lane == 0) { sv[sg] = bv; si[sg] = bi; }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (sg == 0) {\n"
+        "      bv = lane < TG / 32 ? sv[lane] : -INFINITY;\n"
+        "      bi = lane < TG / 32 ? si[lane] : 0;\n"
+        f"{argmax_combine}"
+        "      if (lane == 0) { out[r] = bi; }\n"
+        "    }\n"
+    )
+    sample_topkp_stats = extract_const_raw_str(gemv_rs, "SRC", after="self.sample_topkp_stats.get_or_init")
+    sample_topkp_collect = extract_const_raw_str(gemv_rs, "SRC", after="self.sample_topkp_collect.get_or_init")
+    markov_sample_p1 = extract_const_raw_str(gemv_rs, "SRC", after="self.markov_sample_p1.get_or_init")
+    markov_sample_p2 = extract_const_raw_str(gemv_rs, "SRC", after="self.markov_sample_p2.get_or_init")
+    accept_len = extract_const_raw_str(gemv_rs, "SRC", after="self.accept_len.get_or_init")
+
+    kernels = {
+        "moe_slot_plan_m4.metal": slot_plan_m4,
+        "moe_slot_m4_qmv.metal": build_slot_m4_qmv_source(with_swiglu=False),
+        "moe_slot_m4_qmv_swiglu.metal": build_slot_m4_qmv_source(with_swiglu=True),
+        "multirow_gemv_bf16.metal": multirow_gemv,
+        "multirow_gemv_qkv3.metal": multirow_qkv3,
+        "q8_screen_lm_head.metal": q8_screen,
+        "q8_screen_select.metal": q8_screen_select,
+        "xattn_pass1_rows.metal": xattn_pass1_rows,
+        "xattn_pass2.metal": xattn_pass2,
+        "sample_gumbel_p1.metal": sample_gumbel_p1,
+        "argmax_p2.metal": argmax_p2,
+        "sample_topkp_stats.metal": sample_topkp_stats,
+        "sample_topkp_collect.metal": sample_topkp_collect,
+        "markov_sample_p1.metal": markov_sample_p1,
+        "markov_sample_p2.metal": markov_sample_p2,
+        "accept_len.metal": accept_len,
+    }
+
+    for name, body in headers.items():
+        path = inc_dir / name
+        path.write_text(body, encoding="utf-8")
+        print(f"header {name} -> {path} ({len(body)} bytes)")
+
+    for name, body in kernels.items():
+        path = gpu_dir / name
+        path.write_text(body, encoding="utf-8")
+        print(f"kernel {name} -> {path} ({len(body)} bytes)")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

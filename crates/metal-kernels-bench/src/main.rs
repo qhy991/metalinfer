@@ -58,7 +58,16 @@ fn list() -> Result<(), String> {
     println!("  ane_tile_handoff          GPU rows + ANE tiles to packed layout");
     println!("  ane_tile_merge            merge ANE tile shards");
     println!();
-    println!("inkling2 (evidence/inkling2.md): flash, router, attn_res");
+    println!("inkling2 (evidence/inkling2.md):");
+    println!("  flash_source / router_source / attn_res   oMLX 0.8.2 baseline kernels");
+    println!("  moe_slot_plan_m4 / moe_slot_m4_qmv[_swiglu]  M=4 shared-weight MoE QMV");
+    println!("  multirow_gemv_bf16 / multirow_gemv_qkv3   M=1..16 exact GEMV & 3-way QKV");
+    println!("  q8_screen_lm_head / q8_screen_select      certified Q8 g64 LM-head screen");
+    println!("  xattn_pass1_rows / xattn_pass2            split-KV banded verify attention");
+    println!("  sample_gumbel_p1 / argmax_p2              GPU SplitMix64 Gumbel-Max");
+    println!("  sample_topkp_stats / sample_topkp_collect GPU sparse nucleus compaction");
+    println!("  markov_sample_p1 / markov_sample_p2       fused Markov draft sampling");
+    println!("  accept_len                                GPU speculative accept prefix");
     println!("MiniMax-H3 (evidence/minimax-h3.md): qk_norm_rope_stock, h3.c");
     Ok(())
 }
@@ -68,18 +77,26 @@ fn gate(name: &str) -> Result<(), String> {
     match name {
         "packed_residual_rmsnorm" => gate_packed_residual_rmsnorm(),
         "causal_depthwise_conv" => gate_causal_depthwise_conv(),
+        "moe_slot_plan_m4" => gate_moe_slot_plan_m4(),
+        "multirow_gemv_bf16" => gate_multirow_gemv_bf16(),
+        "multirow_gemv_qkv3" => gate_multirow_gemv_qkv3(),
+        "sample_gumbel_gpu" => gate_sample_gumbel_gpu(),
+        "sample_topkp_collect" => gate_sample_topkp_collect(),
+        "xattn_verify" => gate_xattn_verify(),
+        "accept_len" => gate_accept_len(),
         other => Err(format!(
             "no gate for `{other}`. See evidence/*.md for each kernel's contract."
         )),
     }
 }
 
-/// Paired ABBA timing of a fused arm against its two-launch baseline.
+/// Paired ABBA timing of a candidate arm against its baseline.
 fn bench(name: &str, out: &PathBuf) -> Result<(), String> {
     match name {
         "packed_residual_rmsnorm" => bench_packed_residual_rmsnorm(out),
+        "multirow_gemv_qkv3" => bench_multirow_gemv_qkv3(out),
         other => Err(format!(
-            "no bench for `{other}` yet. Registered benches: packed_residual_rmsnorm"
+            "no bench for `{other}` yet. Registered benches: packed_residual_rmsnorm, multirow_gemv_qkv3"
         )),
     }
 }
@@ -410,6 +427,605 @@ fn gate_causal_depthwise_conv() -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("GATE FAIL causal_depthwise_conv, {mismatches} mismatches"))
+    }
+}
+
+// ---- Inkling-2 Tier-1 gates & paired bench ----------------------------------
+
+fn read_u32(buffer: &metal::Buffer, n: usize) -> Vec<u32> {
+    unsafe { std::slice::from_raw_parts(buffer.contents() as *const u32, n) }.to_vec()
+}
+
+fn read_i32(buffer: &metal::Buffer, n: usize) -> Vec<i32> {
+    unsafe { std::slice::from_raw_parts(buffer.contents() as *const i32, n) }.to_vec()
+}
+
+fn read_f32(buffer: &metal::Buffer, n: usize) -> Vec<f32> {
+    unsafe { std::slice::from_raw_parts(buffer.contents() as *const f32, n) }.to_vec()
+}
+
+fn upload_u32(device: &metal::Device, data: &[u32], shape: &[usize]) -> Tensor {
+    let buffer = device.new_buffer_with_data(
+        data.as_ptr().cast(),
+        std::mem::size_of_val(data) as u64,
+        metal::MTLResourceOptions::StorageModeShared,
+    );
+    Tensor::new(buffer, shape, DType::U32)
+}
+
+fn upload_i32(device: &metal::Device, data: &[i32], shape: &[usize]) -> Tensor {
+    let buffer = device.new_buffer_with_data(
+        data.as_ptr().cast(),
+        std::mem::size_of_val(data) as u64,
+        metal::MTLResourceOptions::StorageModeShared,
+    );
+    Tensor::new(buffer, shape, DType::I32)
+}
+
+fn upload_f32(device: &metal::Device, data: &[f32], shape: &[usize]) -> Tensor {
+    let buffer = device.new_buffer_with_data(
+        data.as_ptr().cast(),
+        std::mem::size_of_val(data) as u64,
+        metal::MTLResourceOptions::StorageModeShared,
+    );
+    Tensor::new(buffer, shape, DType::F32)
+}
+
+fn upload_bf16(device: &metal::Device, bits: &[u16], shape: &[usize]) -> Tensor {
+    let buffer = device.new_buffer_with_data(
+        bits.as_ptr().cast(),
+        std::mem::size_of_val(bits) as u64,
+        metal::MTLResourceOptions::StorageModeShared,
+    );
+    Tensor::new(buffer, shape, DType::BF16)
+}
+
+fn gate_moe_slot_plan_m4() -> Result<(), String> {
+    let experts = 64usize;
+    let n_pairs = 32usize;
+    let slot_cap = 32usize;
+    // Construct routing indices with 1, 2, 4, and 5 duplicates on selected experts.
+    let idx: Vec<u32> = (0..n_pairs)
+        .map(|p| match p {
+            0..=4 => 3,    // 5 pairs -> 2 slots (4 + 1)
+            5..=8 => 17,   // 4 pairs -> 1 slot
+            9..=10 => 42,  // 2 pairs -> 1 slot
+            _ => ((p * 7) % experts) as u32,
+        })
+        .collect();
+
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let idx_t = upload_u32(dev, &idx, &[n_pairs]);
+    let plan = Tensor::allocate(dev, &[slot_cap, 5], DType::U32).map_err(|e| e.to_string())?;
+    let spec = specs::moe_slot_plan_m4(experts, n_pairs, n_pairs, slot_cap);
+
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(
+            &mut stream,
+            &spec,
+            std::slice::from_ref(&idx_t),
+            std::slice::from_ref(&plan),
+            [experts, 1, 1],
+            [experts, 1, 1],
+        )
+        .map_err(|e| e.to_string())?;
+    stream.run();
+
+    let got = read_u32(&plan.buffer, slot_cap * 5);
+    let mut expected = vec![0xFFFF_FFFFu32; slot_cap * 5];
+    let mut slot = 0usize;
+    for e in 0..experts as u32 {
+        let pairs: Vec<u32> = idx
+            .iter()
+            .enumerate()
+            .filter_map(|(p, &v)| if v == e { Some(p as u32) } else { None })
+            .collect();
+        for chunk in pairs.chunks(4) {
+            let off = slot * 5;
+            expected[off] = e;
+            for (j, &p) in chunk.iter().enumerate() {
+                expected[off + 1 + j] = p;
+            }
+            slot += 1;
+        }
+    }
+    if got == expected {
+        println!("GATE PASS moe_slot_plan_m4, E={experts} NP={n_pairs} slots={slot}, bit exact");
+        Ok(())
+    } else {
+        Err("GATE FAIL moe_slot_plan_m4: plan mismatch".to_string())
+    }
+}
+
+fn gate_multirow_gemv_bf16() -> Result<(), String> {
+    let rows = 4usize;
+    let in_dim = 256usize;
+    let out_dim = 128usize;
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+
+    let mat_f: Vec<f32> = (0..out_dim * in_dim)
+        .map(|i| (((i * 13 + 5) % 97) as f32 - 48.0) * 0.01)
+        .collect();
+    let vec_f: Vec<f32> = (0..rows * in_dim)
+        .map(|i| (((i * 17 + 3) % 89) as f32 - 44.0) * 0.01)
+        .collect();
+    let mat_b = bf16_bytes(&mat_f);
+    let vec_b = bf16_bytes(&vec_f);
+    let mat_t = upload_bf16(dev, &mat_b, &[out_dim, in_dim]);
+    let vec_t = upload_bf16(dev, &vec_b, &[rows, in_dim]);
+    let out_t = Tensor::allocate(dev, &[rows, out_dim], DType::BF16).map_err(|e| e.to_string())?;
+
+    let (spec, grid, tg) = specs::multirow_gemv_bf16(DType::BF16, rows, in_dim, out_dim);
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(&mut stream, &spec, &[mat_t, vec_t], std::slice::from_ref(&out_t), grid, tg)
+        .map_err(|e| e.to_string())?;
+    stream.run();
+
+    let got = read_u16(&out_t.buffer, rows * out_dim);
+    let mut max_abs = 0.0f32;
+    for r in 0..rows {
+        for o in 0..out_dim {
+            let mut acc = 0.0f32;
+            for k in 0..in_dim {
+                acc += bf16_to_f32(mat_b[o * in_dim + k]) * bf16_to_f32(vec_b[r * in_dim + k]);
+            }
+            let diff = (bf16_to_f32(got[r * out_dim + o]) - acc).abs();
+            if diff > max_abs {
+                max_abs = diff;
+            }
+        }
+    }
+    if max_abs <= 1e-2 {
+        println!("GATE PASS multirow_gemv_bf16, {rows}x{in_dim}->{out_dim}, max_abs={max_abs:.6}");
+        Ok(())
+    } else {
+        Err(format!("GATE FAIL multirow_gemv_bf16, max_abs={max_abs:.6}"))
+    }
+}
+
+fn gate_multirow_gemv_qkv3() -> Result<(), String> {
+    let rows = 4usize;
+    let in_dim = 256usize;
+    let (c0, c1, c2) = (128usize, 192usize, 256usize);
+    let out_dim = c2;
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+
+    let mat_f: Vec<f32> = (0..out_dim * in_dim)
+        .map(|i| (((i * 11 + 7) % 101) as f32 - 50.0) * 0.01)
+        .collect();
+    let vec3_f: Vec<f32> = (0..3 * rows * in_dim)
+        .map(|i| (((i * 19 + 1) % 83) as f32 - 41.0) * 0.01)
+        .collect();
+    let mat_b = bf16_bytes(&mat_f);
+    let vec3_b = bf16_bytes(&vec3_f);
+    let mat_t = upload_bf16(dev, &mat_b, &[out_dim, in_dim]);
+    let vec3_t = upload_bf16(dev, &vec3_b, &[3, rows, in_dim]);
+    let out_t = Tensor::allocate(dev, &[rows, out_dim], DType::BF16).map_err(|e| e.to_string())?;
+
+    let (spec, grid, tg) = specs::multirow_gemv_qkv3(DType::BF16, rows, in_dim, out_dim, c0, c1, c2);
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(&mut stream, &spec, &[mat_t, vec3_t], std::slice::from_ref(&out_t), grid, tg)
+        .map_err(|e| e.to_string())?;
+    stream.run();
+
+    let got = read_u16(&out_t.buffer, rows * out_dim);
+    let mut max_abs = 0.0f32;
+    for r in 0..rows {
+        for o in 0..out_dim {
+            let sel = if o < c0 { 0 } else if o < c1 { 1 } else { 2 };
+            let mut acc = 0.0f32;
+            for k in 0..in_dim {
+                acc += bf16_to_f32(mat_b[o * in_dim + k])
+                    * bf16_to_f32(vec3_b[(sel * rows + r) * in_dim + k]);
+            }
+            let diff = (bf16_to_f32(got[r * out_dim + o]) - acc).abs();
+            if diff > max_abs {
+                max_abs = diff;
+            }
+        }
+    }
+    if max_abs <= 1e-2 {
+        println!("GATE PASS multirow_gemv_qkv3, {rows}x{in_dim}->{out_dim}, max_abs={max_abs:.6}");
+        Ok(())
+    } else {
+        Err(format!("GATE FAIL multirow_gemv_qkv3, max_abs={max_abs:.6}"))
+    }
+}
+
+fn bench_multirow_gemv_qkv3(out: &PathBuf) -> Result<(), String> {
+    let rows = 4usize;
+    let in_dim = 2048usize;
+    let (c0, c1, c2) = (4096usize, 5120usize, 6144usize);
+    let out_dim = c2;
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+
+    let mat_b = bf16_bytes(
+        &(0..out_dim * in_dim)
+            .map(|i| (((i * 11 + 7) % 101) as f32 - 50.0) * 0.005)
+            .collect::<Vec<_>>(),
+    );
+    let vec3_b = bf16_bytes(
+        &(0..3 * rows * in_dim)
+            .map(|i| (((i * 19 + 1) % 83) as f32 - 41.0) * 0.005)
+            .collect::<Vec<_>>(),
+    );
+    let mat_all = upload_bf16(dev, &mat_b, &[out_dim, in_dim]);
+    let vec3 = upload_bf16(dev, &vec3_b, &[3, rows, in_dim]);
+    let mat_q = upload_bf16(dev, &mat_b[..c0 * in_dim], &[c0, in_dim]);
+    let mat_k = upload_bf16(dev, &mat_b[c0 * in_dim..c1 * in_dim], &[c1 - c0, in_dim]);
+    let mat_v = upload_bf16(dev, &mat_b[c1 * in_dim..c2 * in_dim], &[c2 - c1, in_dim]);
+    let vec_q = upload_bf16(dev, &vec3_b[..rows * in_dim], &[rows, in_dim]);
+    let vec_k = upload_bf16(dev, &vec3_b[rows * in_dim..2 * rows * in_dim], &[rows, in_dim]);
+    let vec_v = upload_bf16(dev, &vec3_b[2 * rows * in_dim..], &[rows, in_dim]);
+
+    let out_fused = Tensor::allocate(dev, &[rows, out_dim], DType::BF16).map_err(|e| e.to_string())?;
+    let out_q = Tensor::allocate(dev, &[rows, c0], DType::BF16).map_err(|e| e.to_string())?;
+    let out_k = Tensor::allocate(dev, &[rows, c1 - c0], DType::BF16).map_err(|e| e.to_string())?;
+    let out_v = Tensor::allocate(dev, &[rows, c2 - c1], DType::BF16).map_err(|e| e.to_string())?;
+
+    let (spec_f, grid_f, tg_f) = specs::multirow_gemv_qkv3(DType::BF16, rows, in_dim, out_dim, c0, c1, c2);
+    let (spec_q, grid_q, tg_q) = specs::multirow_gemv_bf16(DType::BF16, rows, in_dim, c0);
+    let (spec_k, grid_k, tg_k) = specs::multirow_gemv_bf16(DType::BF16, rows, in_dim, c1 - c0);
+    let (spec_v, grid_v, tg_v) = specs::multirow_gemv_bf16(DType::BF16, rows, in_dim, c2 - c1);
+
+    // Warm both arms and check exact bit parity.
+    {
+        let mut s = launcher.device().stream();
+        launcher
+            .launch(&mut s, &spec_f, &[mat_all.clone(), vec3.clone()], std::slice::from_ref(&out_fused), grid_f, tg_f)
+            .map_err(|e| e.to_string())?;
+        s.run();
+    }
+    {
+        let mut s = launcher.device().stream();
+        launcher
+            .launch(&mut s, &spec_q, &[mat_q.clone(), vec_q.clone()], std::slice::from_ref(&out_q), grid_q, tg_q)
+            .map_err(|e| e.to_string())?;
+        launcher
+            .launch(&mut s, &spec_k, &[mat_k.clone(), vec_k.clone()], std::slice::from_ref(&out_k), grid_k, tg_k)
+            .map_err(|e| e.to_string())?;
+        launcher
+            .launch(&mut s, &spec_v, &[mat_v.clone(), vec_v.clone()], std::slice::from_ref(&out_v), grid_v, tg_v)
+            .map_err(|e| e.to_string())?;
+        s.run();
+    }
+
+    let fused_bits = read_u16(&out_fused.buffer, rows * out_dim);
+    let q_bits = read_u16(&out_q.buffer, rows * c0);
+    let k_bits = read_u16(&out_k.buffer, rows * (c1 - c0));
+    let v_bits = read_u16(&out_v.buffer, rows * (c2 - c1));
+    let mut mismatches = 0usize;
+    for r in 0..rows {
+        for o in 0..c0 {
+            if fused_bits[r * out_dim + o] != q_bits[r * c0 + o] {
+                mismatches += 1;
+            }
+        }
+        for o in 0..(c1 - c0) {
+            if fused_bits[r * out_dim + c0 + o] != k_bits[r * (c1 - c0) + o] {
+                mismatches += 1;
+            }
+        }
+        for o in 0..(c2 - c1) {
+            if fused_bits[r * out_dim + c1 + o] != v_bits[r * (c2 - c1) + o] {
+                mismatches += 1;
+            }
+        }
+    }
+    if mismatches > 0 {
+        return Err(format!("parity failed: {mismatches} elements differ"));
+    }
+    println!("parity: {rows}x{out_dim} bit exact vs 3 separate GEMVs");
+
+    let blocks = 40usize;
+    let mut a_samples = Vec::with_capacity(blocks);
+    let mut b_samples = Vec::with_capacity(blocks);
+    for block in 0..blocks {
+        let arms = if block % 2 == 0 { [true, false] } else { [false, true] };
+        for is_a in arms {
+            let mut s = launcher.device().stream();
+            if is_a {
+                launcher
+                    .launch(&mut s, &spec_f, &[mat_all.clone(), vec3.clone()], std::slice::from_ref(&out_fused), grid_f, tg_f)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                launcher
+                    .launch(&mut s, &spec_q, &[mat_q.clone(), vec_q.clone()], std::slice::from_ref(&out_q), grid_q, tg_q)
+                    .map_err(|e| e.to_string())?;
+                launcher
+                    .launch(&mut s, &spec_k, &[mat_k.clone(), vec_k.clone()], std::slice::from_ref(&out_k), grid_k, tg_k)
+                    .map_err(|e| e.to_string())?;
+                launcher
+                    .launch(&mut s, &spec_v, &[mat_v.clone(), vec_v.clone()], std::slice::from_ref(&out_v), grid_v, tg_v)
+                    .map_err(|e| e.to_string())?;
+            }
+            let times = s.run().ok_or("GPU timestamps unavailable")?;
+            let ms = (times.1 - times.0) * 1000.0;
+            if is_a {
+                a_samples.push(ms);
+            } else {
+                b_samples.push(ms);
+            }
+        }
+    }
+
+    let receipt = Receipt {
+        kernel: "multirow_gemv_qkv3".to_string(),
+        device: format!("{:?}", launcher.device().architecture()),
+        boundary: "GPU kernel time from MTLCommandBuffer GPUStartTime/GPUEndTime, 1 fused launch vs 3 separate launches".to_string(),
+        shape: format!("R={rows}, IN={in_dim}, OUT={out_dim} (splits {c0}/{c1}/{c2}), BF16"),
+        baseline: "3x multirow_gemv_bf16 (separate Q, K, V launches)".to_string(),
+        candidate: "1x multirow_gemv_qkv3 (routed single launch)".to_string(),
+        blocks,
+        candidate_ms: a_samples.clone(),
+        baseline_ms: b_samples.clone(),
+    };
+    let json = serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?;
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(out, &json).map_err(|e| e.to_string())?;
+    let mean = |s: &[f64]| s.iter().sum::<f64>() / s.len() as f64;
+    let delta = (mean(&a_samples) - mean(&b_samples)) / mean(&b_samples) * 100.0;
+    println!("candidate {:.4} ms, baseline {:.4} ms, delta {delta:+.2}%", mean(&a_samples), mean(&b_samples));
+    println!("receipt: {}", out.display());
+    Ok(())
+}
+
+fn gate_sample_gumbel_gpu() -> Result<(), String> {
+    let rows = 4usize;
+    let vocab = 8192usize;
+    let chunk = 2048usize;
+    let tg = 256usize;
+    let nc = vocab.div_ceil(chunk);
+    let seed: u64 = 0x1234_5678_9ABC_DEF0;
+    let base_pos: u32 = 17;
+    let inv_temp: f32 = 1.0 / 0.7;
+
+    let logits: Vec<f32> = (0..rows * vocab)
+        .map(|i| (((i * 29 + 13) % 1009) as f32 - 504.0) * 0.01)
+        .collect();
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+
+    let x_t = upload_f32(dev, &logits, &[rows, vocab]);
+    let meta_t = upload_u32(dev, &[seed as u32, (seed >> 32) as u32, base_pos], &[3]);
+    let inv_t = upload_f32(dev, &[inv_temp], &[1]);
+    let pv = Tensor::allocate(dev, &[rows, nc], DType::F32).map_err(|e| e.to_string())?;
+    let pi = Tensor::allocate(dev, &[rows, nc], DType::U32).map_err(|e| e.to_string())?;
+    let out = Tensor::allocate(dev, &[rows], DType::U32).map_err(|e| e.to_string())?;
+
+    let p1 = specs::sample_gumbel_p1(rows, vocab, chunk, tg);
+    let p2 = specs::argmax_p2(rows, nc, tg);
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(&mut stream, &p1, &[x_t, meta_t, inv_t], &[pv.clone(), pi.clone()], [nc * tg, rows, 1], [tg, 1, 1])
+        .map_err(|e| e.to_string())?;
+    launcher
+        .launch(&mut stream, &p2, &[pv, pi], std::slice::from_ref(&out), [tg, rows, 1], [tg, 1, 1])
+        .map_err(|e| e.to_string())?;
+    stream.run();
+
+    let got = read_u32(&out.buffer, rows);
+    for r in 0..rows {
+        let mut best_v = f32::NEG_INFINITY;
+        let mut best_i = 0u32;
+        for i in 0..vocab {
+            let v = logits[r * vocab + i] * inv_temp
+                + specs::gumbel_noise_f32(seed, base_pos + r as u32, i as u32);
+            if v > best_v || (v == best_v && (i as u32) < best_i) {
+                best_v = v;
+                best_i = i as u32;
+            }
+        }
+        if got[r] != best_i {
+            return Err(format!("GATE FAIL sample_gumbel_gpu row {r}: got {} expected {best_i}", got[r]));
+        }
+    }
+    println!("GATE PASS sample_gumbel_gpu, {rows}x{vocab}, exact token match vs host SplitMix64");
+    Ok(())
+}
+
+fn gate_sample_topkp_collect() -> Result<(), String> {
+    let rows = 3usize;
+    let vocab = 4096usize;
+    let cap = 512usize;
+    let tg = 256usize;
+    let temp = 0.7f32;
+    let inv_temp = 1.0 / temp;
+    let margin = 14.0 * temp;
+
+    let mut logits = vec![-20.0f32; rows * vocab];
+    for r in 0..rows {
+        for k in 0..12 {
+            logits[r * vocab + (r * 97 + k * 53) % vocab] = 5.0 - (k as f32) * 0.5;
+        }
+    }
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let x_t = upload_f32(dev, &logits, &[rows, vocab]);
+    let params_t = upload_f32(dev, &[inv_temp, margin], &[2]);
+    let stats = Tensor::allocate(dev, &[rows * 2], DType::F32).map_err(|e| e.to_string())?;
+    let counts = Tensor::allocate(dev, &[rows], DType::U32).map_err(|e| e.to_string())?;
+    let c_ids = Tensor::allocate(dev, &[rows, cap], DType::U32).map_err(|e| e.to_string())?;
+    let c_vals = Tensor::allocate(dev, &[rows, cap], DType::U32).map_err(|e| e.to_string())?;
+
+    let st_spec = specs::sample_topkp_stats(rows, vocab, tg);
+    let col_spec = specs::sample_topkp_collect(rows, vocab, cap);
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(&mut stream, &st_spec, &[x_t.clone(), params_t.clone()], std::slice::from_ref(&stats), [tg, rows, 1], [tg, 1, 1])
+        .map_err(|e| e.to_string())?;
+    launcher
+        .launch(
+            &mut stream,
+            &col_spec,
+            &[x_t, stats.clone(), params_t],
+            &[counts.clone(), c_ids.clone(), c_vals.clone()],
+            [vocab.div_ceil(tg) * tg, rows, 1],
+            [tg, 1, 1],
+        )
+        .map_err(|e| e.to_string())?;
+    stream.run();
+
+    let stats_h = read_f32(&stats.buffer, rows * 2);
+    let counts_h = read_u32(&counts.buffer, rows);
+    let ids_h = read_u32(&c_ids.buffer, rows * cap);
+    let vals_h = read_u32(&c_vals.buffer, rows * cap);
+
+    for r in 0..rows {
+        let row = &logits[r * vocab..(r + 1) * vocab];
+        let gm = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if (stats_h[r * 2] - gm).abs() > 1e-6 {
+            return Err(format!("GATE FAIL sample_topkp_stats row {r} max mismatch"));
+        }
+        let mut expected: Vec<(u32, u32)> = row
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| if v >= gm - margin { Some((i as u32, v.to_bits())) } else { None })
+            .collect();
+        expected.sort_unstable();
+        let cnt = counts_h[r] as usize;
+        let mut got: Vec<(u32, u32)> = (0..cnt)
+            .map(|j| (ids_h[r * cap + j], vals_h[r * cap + j]))
+            .collect();
+        got.sort_unstable();
+        if got != expected {
+            return Err(format!("GATE FAIL sample_topkp_collect row {r}: count {cnt} vs {}", expected.len()));
+        }
+    }
+    println!("GATE PASS sample_topkp_collect, {rows}x{vocab}, exact sparse nucleus match (atomic_outputs + init_value)");
+    Ok(())
+}
+
+fn gate_xattn_verify() -> Result<(), String> {
+    let hkv = 2usize;
+    let gqa = 2usize;
+    let hq = hkv * gqa;
+    let rows = 4usize;
+    let base = 48usize;
+    let seq = base + rows;
+    let d = 128usize;
+    let rel_w = 8usize;
+    let window = 32usize;
+    let blocks = 32usize;
+    let scale = 1.0f32 / (d as f32).sqrt();
+
+    let q_b = bf16_bytes(&(0..hq * rows * d).map(|i| (((i * 7) % 53) as f32 - 26.0) * 0.02).collect::<Vec<_>>());
+    let k_b = bf16_bytes(&(0..hkv * seq * d).map(|i| (((i * 11) % 59) as f32 - 29.0) * 0.02).collect::<Vec<_>>());
+    let v_b = bf16_bytes(&(0..hkv * seq * d).map(|i| (((i * 13) % 61) as f32 - 30.0) * 0.02).collect::<Vec<_>>());
+    let rel_b = bf16_bytes(&(0..rows * hq * rel_w).map(|i| (((i * 5) % 23) as f32 - 11.0) * 0.03).collect::<Vec<_>>());
+    let sink_b = bf16_bytes(&(0..rows * hq).map(|i| -0.5 + (i as f32) * 0.05).collect::<Vec<_>>());
+
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let q_t = upload_bf16(dev, &q_b, &[1, hq, rows, d]);
+    let k_t = upload_bf16(dev, &k_b, &[1, hkv, seq, d]);
+    let v_t = upload_bf16(dev, &v_b, &[1, hkv, seq, d]);
+    let rel_t = upload_bf16(dev, &rel_b, &[1, rows, hq, rel_w]);
+    let sink_t = upload_bf16(dev, &sink_b, &[1, rows, hq]);
+    let scale_t = upload_f32(dev, &[scale], &[1]);
+    let dims_t = upload_i32(dev, &[base as i32], &[1]);
+
+    let partials = Tensor::allocate(dev, &[hq * rows, blocks, d], DType::BF16).map_err(|e| e.to_string())?;
+    let sums = Tensor::allocate(dev, &[hq * rows, blocks], DType::F32).map_err(|e| e.to_string())?;
+    let maxs = Tensor::allocate(dev, &[hq * rows, blocks], DType::F32).map_err(|e| e.to_string())?;
+    let out = Tensor::allocate(dev, &[hq * rows, d], DType::BF16).map_err(|e| e.to_string())?;
+
+    let p1 = specs::xattn_pass1_rows(DType::BF16, d, hq, gqa, rows, rel_w, window, blocks);
+    let p2 = specs::xattn_pass2(DType::BF16, d, hq, rows, blocks);
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(
+            &mut stream,
+            &p1,
+            &[q_t, k_t, v_t, rel_t, sink_t, scale_t, dims_t],
+            &[partials.clone(), sums.clone(), maxs.clone()],
+            [32 * hkv, gqa * rows, blocks],
+            [32, gqa * rows, 1],
+        )
+        .map_err(|e| e.to_string())?;
+    launcher
+        .launch(&mut stream, &p2, &[partials, sums, maxs], std::slice::from_ref(&out), [hq * rows * 1024, 1, 1], [1024, 1, 1])
+        .map_err(|e| e.to_string())?;
+    stream.run();
+
+    let got = read_u16(&out.buffer, hq * rows * d);
+    let mut max_abs = 0.0f32;
+    for h in 0..hq {
+        let kv = h / gqa;
+        for r in 0..rows {
+            let s_r = base + r + 1;
+            let lo = s_r.saturating_sub(window);
+            let n = s_r - lo;
+            let sink_val = bf16_to_f32(sink_b[r * hq + h]);
+            let mut scores = Vec::with_capacity(n);
+            let mut m = sink_val;
+            for ii in 0..n {
+                let mut dot = 0.0f32;
+                for j in 0..d {
+                    let qv = scale * bf16_to_f32(q_b[(h * rows + r) * d + j]);
+                    let kv_v = bf16_to_f32(k_b[(kv * seq + lo + ii) * d + j]);
+                    dot += qv * kv_v;
+                }
+                let dd = n - 1 - ii;
+                if dd < rel_w {
+                    dot += bf16_to_f32(rel_b[(r * hq + h) * rel_w + dd]);
+                }
+                m = m.max(dot);
+                scores.push(dot);
+            }
+            let mut denom = (sink_val - m).exp();
+            let mut acc = vec![0.0f32; d];
+            for (ii, &sc) in scores.iter().enumerate() {
+                let w = (sc - m).exp();
+                denom += w;
+                for j in 0..d {
+                    acc[j] += w * bf16_to_f32(v_b[(kv * seq + lo + ii) * d + j]);
+                }
+            }
+            for j in 0..d {
+                let expected = acc[j] / denom;
+                let diff = (bf16_to_f32(got[(h * rows + r) * d + j]) - expected).abs();
+                if diff > max_abs {
+                    max_abs = diff;
+                }
+            }
+        }
+    }
+    if max_abs <= 1e-2 {
+        println!("GATE PASS xattn_verify, hq={hq} rows={rows} seq={seq} win={window}, max_abs={max_abs:.6}");
+        Ok(())
+    } else {
+        Err(format!("GATE FAIL xattn_verify, max_abs={max_abs:.6}"))
+    }
+}
+
+fn gate_accept_len() -> Result<(), String> {
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let target = upload_i32(dev, &[10, 20, 30, 99, 50, 60, 70], &[7]);
+    let props = upload_i32(dev, &[10, 20, 30, 40, 50, 60, 70], &[7]);
+    let out = Tensor::allocate(dev, &[1], DType::I32).map_err(|e| e.to_string())?;
+    let spec = specs::accept_len(7);
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(&mut stream, &spec, &[target, props], std::slice::from_ref(&out), [1, 1, 1], [1, 1, 1])
+        .map_err(|e| e.to_string())?;
+    stream.run();
+    let got = read_i32(&out.buffer, 1)[0];
+    if got == 3 {
+        println!("GATE PASS accept_len, K=7 prefix=3, exact");
+        Ok(())
+    } else {
+        Err(format!("GATE FAIL accept_len: got {got}, expected 3"))
     }
 }
 

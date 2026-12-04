@@ -1,8 +1,10 @@
 # metal-kernels
 
-Apple Silicon inference kernels for GPU and the Apple Neural Engine (ANE).
-Each kernel ships with its correctness gate and its measured comparison
-against the stack it replaced.
+High-performance inference kernels for Apple Silicon GPU and the Apple Neural
+Engine (ANE) — a standalone Metal kernel library and paired-benchmark suite
+(in the spirit of FlashInfer / CUTLASS for Apple Silicon). Each kernel ships
+with its correctness gate and its measured comparison against the stack it
+replaced.
 
 The kernels come from three engines: apxinf, the EngineTailor inkling2 native
 engine, and the EngineTailor MiniMax-H3 native engine. This repo holds the
@@ -18,10 +20,14 @@ fusions, plus elementwise and recurrence fusions. The strongest inherited win
 over an MLX composed baseline is the d3-lite native `fused_prep` arm at
 2705.2 ms against the MLX stock 3278.4 ms, a 17.5% reduction on M4
 (`evidence/apxinf.md`, source `ET-TO-APXINF-MIGRATION.md:425-439` in
-apxinf). That number was measured in apxinf, not in this repo. This repo's
-own first paired receipt is `evidence/receipts/packed_residual_rmsnorm.md`,
-a same engine, different launch structure comparison at -21.5% mean on
-`applegpu_g17d`.
+apxinf). That number was measured in apxinf, not in this repo. Local paired
+ABBA receipts on `applegpu_g17d` include:
+
+- `evidence/receipts/packed_residual_rmsnorm.md`: fused residual add + RMSNorm
+  vs two launches, `-21.5%` mean (`-25.6%` median, `38/40` paired wins).
+- `evidence/receipts/multirow_gemv_qkv3.md`: 3-way routed sliding-attention
+  `in_proj` GEMV (`4x6144` BF16) vs three separate GEMV launches, `-38.09%`
+  mean (`-45.89%` median, `38/40` paired wins, bit exact).
 
 **ANE kernels.** The GPU to ANE tile exchange: `ane_tile_handoff.metal` and
 `ane_tile_merge.metal`. The measured win over the closed ANEForge compiler is
@@ -33,13 +39,42 @@ themselves are ML Program packages written by the apxinf `apxinf-coreml`
 crate. They are not Metal shaders. They stay with the engine that builds
 them.
 
-**inkling2 and MiniMax-H3 kernels.** The model specific kernels of both
-EngineTailor native engines. inkling2 contributes flash banded attention, a
-top-k MoE router, and an attention-residual depth mixing kernel. MiniMax-H3
-contributes the qwen3_tts stock-boundary norm and RoPE kernel and the vendored
-h3.c shader library, 4333 lines of MSL with an Objective-C host and no MLX.
-Their acceptance evidence is the teacher-forced gate and the E2E judge. See
-`evidence/inkling2.md` and `evidence/minimax-h3.md`.
+**inkling2 and MiniMax-H3 kernels.** Model-specific and speculative-decode
+kernels extracted from apxinf (`#255`, `#270`, `#271`) and EngineTailor:
+
+- **inkling2**: M=4 shared-weight MoE deduplication QMV (`moe_slot_plan_m4`,
+  `moe_slot_m4_qmv`, `moe_slot_m4_qmv_swiglu`), multi-row exact BF16 GEMV &
+  3-way QKV (`multirow_gemv_bf16`, `multirow_gemv_qkv3`), certified Q8 g64
+  LM-head screen (`q8_screen_lm_head`, `q8_screen_select`), split-KV banded /
+  sliding-window verify attention (`xattn_pass1_rows`, `xattn_pass2`),
+  deterministic GPU SplitMix64 Gumbel-Max speculative sampling
+  (`sample_gumbel_p1`, `argmax_p2`, `sample_topkp_stats`,
+  `sample_topkp_collect`, `markov_sample_p1`, `markov_sample_p2`,
+  `accept_len`), plus flash banded attention, top-k MoE router, and attention-
+  residual depth mixing.
+- **MiniMax-H3**: `qwen3_tts` stock-boundary norm and RoPE kernel and the
+  vendored `h3.c` shader library, 4333 lines of MSL with an Objective-C host
+  and no MLX.
+
+See `evidence/inkling2.md` and `evidence/minimax-h3.md`.
+
+## Quick start
+
+```bash
+# Compile-check all kernels and run unit/smoke tests
+cargo test --workspace
+
+# List registered kernels and lanes
+cargo run --release -p metal-kernels-bench -- list
+
+# Run a correctness gate against a host reference
+cargo run --release -p metal-kernels-bench -- gate multirow_gemv_qkv3
+cargo run --release -p metal-kernels-bench -- gate sample_topkp_collect
+cargo run --release -p metal-kernels-bench -- gate xattn_verify
+
+# Run a paired ABBA GPU-timestamp benchmark and write a receipt
+cargo run --release -p metal-kernels-bench -- bench multirow_gemv_qkv3
+```
 
 ## Design
 

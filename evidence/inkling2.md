@@ -50,3 +50,65 @@ faster than anything. Do not cite this file as a speedup.
 
 The gate is also the unmodified baseline's gate. It measures the quality of
 the lane these kernels belong to, not the kernels in isolation.
+
+---
+
+## Tier-1 Decode, Verify, and Speculative Sampling Kernels (ApxInf PR #270 & #271)
+
+Extracted from ApxInf PR `#270` (`a4a60e53`) and PR `#271` (`627cf094`) via
+`tools/extract_apxinf_inkling2.py`. All 16 kernel bodies and 3 shared headers
+(`kernels/include/{moe_slot_m4_lut,gumbel_splitmix64,limits}.h`) compile to
+native `MTLComputePipelineState` pipelines through `crates/metal-kernels`
+without MLX (`crates/metal-kernels/tests/inkling2_compile.rs`).
+
+### Kernel Groups
+
+1. **M=4 Shared-Weight MoE Deduplication (`moe_slot_plan_m4`, `moe_slot_m4_qmv`, `moe_slot_m4_qmv_swiglu`)**
+   - Packs routing pairs sharing the same expert into 1..4-pair slots and loads
+     each quantized expert tile once per slot using 256-entry FP4 E2M1 / FP8
+     E4M3 constant LUTs and `uint32`/`vec4` loads.
+2. **Multi-Row Exact GEMV & Certified Q8 Screen (`multirow_gemv_bf16`, `multirow_gemv_qkv3`, `q8_screen_lm_head`, `q8_screen_select`)**
+   - Decode-bit-exact `M=1..16` BF16 GEMV, 3-way routed sliding `in_proj`
+     (`qkv3`), and certified Q8 g64 LM-head screen with `TM=1` register-spill
+     protection for `R > 4`.
+3. **Split-KV Banded / Sliding-Window Verify Attention (`xattn_pass1_rows`, `xattn_pass2`)**
+   - Multi-row (`R=1..16`) strided verify attention with relative bias band,
+     per-query sinks, and sliding window (eliminates contiguous input copies).
+4. **Deterministic GPU Gumbel-Max Speculative Sampling (`sample_gumbel_p1`, `argmax_p2`, `sample_topkp_stats`, `sample_topkp_collect`, `markov_sample_p1`, `markov_sample_p2`, `accept_len`)**
+   - SplitMix64 Gumbel-Max kernels + 2-pass GPU sparse nucleus compaction
+     (`atomic_outputs` + `init_value=0.0`), matching host 1-token reference
+     sampling token-for-token.
+
+### Current Evidence Status (Per `doc/measure.md`)
+
+- **Pipeline compilation (verified locally, zero GPU dispatches)**: all 16
+  kernels compile cleanly to `MTLComputePipelineState` via
+  `cargo test --test inkling2_compile`.
+- **Engine-level reference (NOT a per-kernel receipt)**: measured in `apxinf`
+  on Apple M5 Ultra 96 GB over 4 real OpenCode prompts (7.3K–15.4K ctx, 512 gen
+  tokens):
+  - Lossless BF16 decode (`#270`): `166.6 tok/s` (`6.001 ms/tok`, +15.9% vs
+    `apxinf` baseline `143.8 tok/s`, +11.4% vs `megakernel-zoo` `149.5 tok/s`).
+  - Dense Q8 decode (`#271`): `192.1 tok/s` (`5.205 ms/tok`, +28.5% vs
+    `megakernel-zoo`).
+  - Exact Gumbel-Max MTP sampling (`#271`, 7.3K ctx): `151.4–161.0 tok/s`
+    (~2x vs ~80 tok/s 1-token sync fallback), 100% token-for-token exact match
+    on `T=0.7`, `T=0.7 + top_p=0.95`, and `T=1.0 + top_k=40 + top_p=0.95`.
+- **Per-kernel gates & paired ABBA receipts (verified on `applegpu_g17d`)**:
+  - All 7 registered correctness gates pass on `applegpu_g17d` (`metal-kernels-bench gate <name>`):
+    - `moe_slot_plan_m4`: `E=64 NP=32 slots=25`, bit exact
+    - `multirow_gemv_bf16`: `4x256->128`, `max_abs=0.003880`
+    - `multirow_gemv_qkv3`: `4x256->256`, `max_abs=0.003865`
+    - `sample_gumbel_gpu`: `4x8192`, exact token match vs host SplitMix64
+    - `sample_topkp_collect`: `3x4096`, exact sparse nucleus match (`atomic_outputs` + `init_value=0`)
+    - `xattn_verify`: `hq=4 rows=4 seq=52 win=32`, `max_abs=0.000121`
+    - `accept_len`: `K=7 prefix=3`, exact
+  - First paired ABBA receipt: `evidence/receipts/multirow_gemv_qkv3.md`
+    (`evidence/receipts/multirow_gemv_qkv3.json`) — `4x6144` bit exact,
+    `42.83 us` mean (`33.29 us` median) vs `69.18 us` (`61.52 us` median),
+    `-38.09%` mean / `-45.89%` median, `38/40` paired wins (`t=6.20`) on
+    `applegpu_g17d` (same-engine 1 launch vs 3 launches).
+  - Additional per-kernel paired receipts against MLX stock ops (e.g.,
+    `moe_slot_m4_qmv` vs MLX `gather_qmm`, `sample_gumbel_gpu` vs MLX
+    categorical) remain pending. Per `doc/measure.md`, do not cite the
+    engine-level numbers above as isolated per-kernel speedups.

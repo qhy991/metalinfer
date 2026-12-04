@@ -1,0 +1,289 @@
+//! Compile-time and binding-contract tests for all Tier-1 Inkling-2 kernels.
+//!
+//! Uses `wrapper::build` and `Launcher::compile` (CPU-side Metal shader
+//! compilation only — zero GPU dispatches), so it is safe to run even while the
+//! GPU is busy with other workloads.
+
+use metal_kernels::specs;
+use metal_kernels::wrapper::{self, Binding};
+use metal_kernels::{DType, Launcher, Tensor};
+
+fn alloc(launcher: &Launcher, shape: &[usize], dtype: DType) -> Tensor {
+    Tensor::allocate(launcher.device().device(), shape, dtype).expect("allocate tensor")
+}
+
+#[test]
+fn wrapper_tracks_strided_and_atomic_bindings_accurately() {
+    let launcher = Launcher::system_default().expect("metal device");
+
+    // 1. xattn_pass1_rows uses *_strides on 5 of its 7 inputs; verify every
+    //    metadata binding maps back to the owning input index without shifting
+    //    any subsequent input or output.
+    let spec = specs::xattn_pass1_rows(DType::BF16, 128, 32, 8, 4, 16, 4096, 32);
+    let inputs = [
+        alloc(&launcher, &[1, 32, 4, 128], DType::BF16), // q
+        alloc(&launcher, &[1, 4, 64, 128], DType::BF16), // k
+        alloc(&launcher, &[1, 4, 64, 128], DType::BF16), // v
+        alloc(&launcher, &[1, 4, 32, 16], DType::BF16),  // rel
+        alloc(&launcher, &[1, 4, 32], DType::BF16),      // sinks
+        alloc(&launcher, &[1], DType::F32),              // scale
+        alloc(&launcher, &[1], DType::I32),              // dims
+    ];
+    let outputs = [
+        alloc(&launcher, &[128, 32, 128], DType::BF16),
+        alloc(&launcher, &[128, 32], DType::F32),
+        alloc(&launcher, &[128, 32], DType::F32),
+    ];
+    let built = wrapper::build(&spec, &inputs, &outputs).expect("build xattn_pass1_rows");
+    assert_eq!(
+        built.bindings,
+        vec![
+            Binding::InputData(0),
+            Binding::InputStrides(0),
+            Binding::InputData(1),
+            Binding::InputStrides(1),
+            Binding::InputData(2),
+            Binding::InputStrides(2),
+            Binding::InputData(3),
+            Binding::InputStrides(3),
+            Binding::InputData(4),
+            Binding::InputStrides(4),
+            Binding::InputData(5),
+            Binding::InputData(6),
+            Binding::OutputData(0),
+            Binding::OutputData(1),
+            Binding::OutputData(2),
+        ]
+    );
+
+    // 2. sample_topkp_collect declares atomic_outputs + init_value(0.0).
+    let collect_spec = specs::sample_topkp_collect(4, 131_072, 512);
+    assert!(collect_spec.atomic_outputs);
+    assert_eq!(collect_spec.init_value, Some(0.0));
+    let c_in = [
+        alloc(&launcher, &[4, 131_072], DType::F32),
+        alloc(&launcher, &[8], DType::F32),
+        alloc(&launcher, &[2], DType::F32),
+    ];
+    let c_out = [
+        alloc(&launcher, &[4], DType::U32),
+        alloc(&launcher, &[4, 512], DType::U32),
+        alloc(&launcher, &[4, 512], DType::U32),
+    ];
+    let c_built = wrapper::build(&collect_spec, &c_in, &c_out).expect("build sample_topkp_collect");
+    assert!(c_built.source.contains("device atomic<uint>* counts"));
+    assert!(c_built.source.contains("device atomic<uint>* c_ids"));
+    assert!(c_built.source.contains("device atomic<uint>* c_vals"));
+}
+
+#[test]
+fn all_tier1_inkling2_kernels_compile_to_metal_pipelines() {
+    let launcher = Launcher::system_default().expect("metal device");
+
+    // 1. moe_slot_plan_m4
+    {
+        let spec = specs::moe_slot_plan_m4(64, 32, 32, 32);
+        let inputs = [alloc(&launcher, &[32], DType::U32)];
+        let outputs = [alloc(&launcher, &[32, 5], DType::U32)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile moe_slot_plan_m4");
+    }
+
+    // 2. moe_slot_m4_qmv (FP4 g16)
+    {
+        let spec = specs::moe_slot_m4_qmv(DType::BF16, 4, 16, 512, 256, 4, 8, 8, 16);
+        let inputs = [
+            alloc(&launcher, &[64, 256, 64], DType::U32),
+            alloc(&launcher, &[64, 256, 32], DType::U8),
+            alloc(&launcher, &[32, 512], DType::BF16),
+            alloc(&launcher, &[16, 5], DType::U32),
+        ];
+        let outputs = [alloc(&launcher, &[32, 256], DType::BF16)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile moe_slot_m4_qmv");
+    }
+
+    // 3. moe_slot_m4_qmv_swiglu (FP4 g16, with expert scale)
+    {
+        let spec = specs::moe_slot_m4_qmv_swiglu(DType::BF16, 4, 16, 512, 512, 4, 8, 16, true);
+        let inputs = [
+            alloc(&launcher, &[64, 512, 64], DType::U32),
+            alloc(&launcher, &[64, 512, 32], DType::U8),
+            alloc(&launcher, &[4, 512], DType::BF16),
+            alloc(&launcher, &[16, 5], DType::U32),
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs = [alloc(&launcher, &[32, 256], DType::BF16)];
+        launcher
+            .compile(&spec, &inputs, &outputs)
+            .expect("compile moe_slot_m4_qmv_swiglu");
+    }
+
+    // 4. multirow_gemv_bf16
+    {
+        let (spec, _, _) = specs::multirow_gemv_bf16(DType::BF16, 4, 2048, 4096);
+        let inputs = [
+            alloc(&launcher, &[4096, 2048], DType::BF16),
+            alloc(&launcher, &[4, 2048], DType::BF16),
+        ];
+        let outputs = [alloc(&launcher, &[4, 4096], DType::BF16)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile multirow_gemv_bf16");
+    }
+
+    // 5. multirow_gemv_qkv3
+    {
+        let (spec, _, _) = specs::multirow_gemv_qkv3(DType::BF16, 4, 2048, 6144, 4096, 5120, 6144);
+        let inputs = [
+            alloc(&launcher, &[6144, 2048], DType::BF16),
+            alloc(&launcher, &[3, 4, 2048], DType::BF16),
+        ];
+        let outputs = [alloc(&launcher, &[4, 6144], DType::BF16)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile multirow_gemv_qkv3");
+    }
+
+    // 6. q8_screen_lm_head (R=6 exercises TM=1 path, R=4 exercises TM=2 path)
+    for rows in [4usize, 6usize] {
+        let (spec, _, _) = specs::q8_screen_lm_head(DType::BF16, rows, 2048, 4096, 4000);
+        let tm = if rows > 4 { 1 } else { 2 };
+        let ntg = 4096usize.div_ceil(tm * 8);
+        let inputs = [
+            alloc(&launcher, &[4096, 512], DType::U32),
+            alloc(&launcher, &[4096, 32], DType::F32),
+            alloc(&launcher, &[4096, 32], DType::F32),
+            alloc(&launcher, &[4096, 32], DType::F32),
+            alloc(&launcher, &[rows, 2048], DType::BF16),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs = [
+            alloc(&launcher, &[rows, 4096], DType::F32),
+            alloc(&launcher, &[rows, ntg], DType::F32),
+        ];
+        launcher
+            .compile(&spec, &inputs, &outputs)
+            .expect("compile q8_screen_lm_head");
+    }
+
+    // 7. q8_screen_select
+    {
+        let spec = specs::q8_screen_select(4, 4096, 256);
+        let inputs = [
+            alloc(&launcher, &[4, 4096], DType::F32),
+            alloc(&launcher, &[4], DType::F32),
+        ];
+        let outputs = [
+            alloc(&launcher, &[1], DType::U32),
+            alloc(&launcher, &[256], DType::U32),
+        ];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile q8_screen_select");
+    }
+
+    // 8. xattn_pass1_rows + xattn_pass2
+    {
+        let p1 = specs::xattn_pass1_rows(DType::BF16, 128, 32, 8, 4, 16, 4096, 32);
+        let p1_in = [
+            alloc(&launcher, &[1, 32, 4, 128], DType::BF16),
+            alloc(&launcher, &[1, 4, 64, 128], DType::BF16),
+            alloc(&launcher, &[1, 4, 64, 128], DType::BF16),
+            alloc(&launcher, &[1, 4, 32, 16], DType::BF16),
+            alloc(&launcher, &[1, 4, 32], DType::BF16),
+            alloc(&launcher, &[1], DType::F32),
+            alloc(&launcher, &[1], DType::I32),
+        ];
+        let p1_out = [
+            alloc(&launcher, &[128, 32, 128], DType::BF16),
+            alloc(&launcher, &[128, 32], DType::F32),
+            alloc(&launcher, &[128, 32], DType::F32),
+        ];
+        launcher.compile(&p1, &p1_in, &p1_out).expect("compile xattn_pass1_rows");
+
+        let p2 = specs::xattn_pass2(DType::BF16, 128, 32, 4, 32);
+        let p2_out = [alloc(&launcher, &[128, 128], DType::BF16)];
+        launcher.compile(&p2, &p1_out, &p2_out).expect("compile xattn_pass2");
+    }
+
+    // 9. sample_gumbel_p1 + argmax_p2
+    {
+        let p1 = specs::sample_gumbel_p1(4, 131_072, 2048, 256);
+        let nc = 131_072usize.div_ceil(2048);
+        let p1_in = [
+            alloc(&launcher, &[4, 131_072], DType::F32),
+            alloc(&launcher, &[3], DType::U32),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let p1_out = [
+            alloc(&launcher, &[4, nc], DType::F32),
+            alloc(&launcher, &[4, nc], DType::U32),
+        ];
+        launcher.compile(&p1, &p1_in, &p1_out).expect("compile sample_gumbel_p1");
+
+        let p2 = specs::argmax_p2(4, nc, 256);
+        let p2_out = [alloc(&launcher, &[4], DType::U32)];
+        launcher.compile(&p2, &p1_out, &p2_out).expect("compile argmax_p2");
+    }
+
+    // 10. sample_topkp_stats + sample_topkp_collect
+    {
+        let st = specs::sample_topkp_stats(4, 131_072, 256);
+        let st_in = [
+            alloc(&launcher, &[4, 131_072], DType::F32),
+            alloc(&launcher, &[2], DType::F32),
+        ];
+        let st_out = [alloc(&launcher, &[8], DType::F32)];
+        launcher.compile(&st, &st_in, &st_out).expect("compile sample_topkp_stats");
+
+        let col = specs::sample_topkp_collect(4, 131_072, 512);
+        let col_in = [st_in[0].clone(), st_out[0].clone(), st_in[1].clone()];
+        let col_out = [
+            alloc(&launcher, &[4], DType::U32),
+            alloc(&launcher, &[4, 512], DType::U32),
+            alloc(&launcher, &[4, 512], DType::U32),
+        ];
+        launcher.compile(&col, &col_in, &col_out).expect("compile sample_topkp_collect");
+    }
+
+    // 11. markov_sample_p1 + markov_sample_p2
+    {
+        let nc = 131_072usize.div_ceil(2048);
+        let p1 = specs::markov_sample_p1(131_072, 2048, 256, true);
+        let p1_in = [
+            alloc(&launcher, &[131_072], DType::BF16),
+            alloc(&launcher, &[131_072], DType::BF16),
+            alloc(&launcher, &[131_072], DType::BF16),
+            alloc(&launcher, &[131_072], DType::BF16),
+            alloc(&launcher, &[2], DType::F32),
+            alloc(&launcher, &[2], DType::U32),
+            alloc(&launcher, &[1], DType::U32),
+        ];
+        let p1_out = [alloc(&launcher, &[nc * 5], DType::U32)];
+        launcher.compile(&p1, &p1_in, &p1_out).expect("compile markov_sample_p1");
+
+        let p2 = specs::markov_sample_p2(nc, 256);
+        let p2_in = [p1_out[0].clone(), p1_in[4].clone()];
+        let p2_out = [alloc(&launcher, &[2], DType::U32)];
+        launcher.compile(&p2, &p2_in, &p2_out).expect("compile markov_sample_p2");
+    }
+
+    // 12. accept_len
+    {
+        let spec = specs::accept_len(7);
+        let inputs = [
+            alloc(&launcher, &[7], DType::I32),
+            alloc(&launcher, &[7], DType::I32),
+        ];
+        let outputs = [alloc(&launcher, &[1], DType::I32)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile accept_len");
+    }
+}
+
+#[test]
+fn host_gumbel_noise_is_deterministic_and_finite() {
+    let a = specs::gumbel_noise_f32(42, 0, 123);
+    let b = specs::gumbel_noise_f32(42, 0, 123);
+    let c = specs::gumbel_noise_f32(42, 1, 123);
+    let d = specs::gumbel_noise_f32(42, 0, 124);
+    assert!(a.is_finite() && c.is_finite() && d.is_finite());
+    assert_eq!(a.to_bits(), b.to_bits());
+    assert_ne!(a.to_bits(), c.to_bits());
+    assert_ne!(a.to_bits(), d.to_bits());
+}

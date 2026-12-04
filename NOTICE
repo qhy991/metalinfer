@@ -155,6 +155,17 @@ vendored oMLX 0.8.2 lane, source enginetailor/models/inkling2/vendor/kernels.py.
 oMLX 0.8.2 derives from Apple MLX. Apache-2.0. See
 https://github.com/qhy991/EngineTailor for the upstream.
 
+The inkling2 Tier-1 decode, verification, and speculative sampling kernels
+(moe_slot_plan_m4, moe_slot_m4_qmv, moe_slot_m4_qmv_swiglu, multirow_gemv_bf16,
+multirow_gemv_qkv3, q8_screen_lm_head, q8_screen_select, xattn_pass1_rows,
+xattn_pass2, sample_gumbel_p1, argmax_p2, sample_topkp_stats,
+sample_topkp_collect, markov_sample_p1, markov_sample_p2, accept_len, and their
+shared headers under kernels/include/) are extracted via
+tools/extract_apxinf_inkling2.py from ApxInf PR #270 (commit a4a60e53) and
+PR #271 (commit 627cf094), building on PR #255 (commit 3ebc8933).
+Apache-2.0, with multirow GEMV reduction structure adapting Apple MLX 0.32.4
+gemv.h (Copyright (c) 2023-2024 Apple Inc., MIT License).
+
 The h3.c shader library and its Objective-C Metal host under
 kernels/vendor/h3c/ derive from antirez/h3.c revision
 8974cc055ea9c02fcd14cc27dfda3e1027c05153.

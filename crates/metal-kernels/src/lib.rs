@@ -14,7 +14,6 @@ mod error;
 mod launcher;
 mod spec;
 mod tensor;
-mod wrapper;
 
 pub use device::{Architecture, Device, Stream};
 pub use dtype::DType;
@@ -24,6 +23,7 @@ pub use spec::{KernelSpec, OutputSpec, TemplateArg};
 pub use tensor::row_major_strides;
 
 pub mod specs;
+pub mod wrapper;
 
 #[cfg(feature = "gpu")]
 pub mod gpu;

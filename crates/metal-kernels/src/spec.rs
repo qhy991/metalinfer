@@ -37,6 +37,13 @@ pub struct KernelSpec {
     pub row_contiguous: bool,
     pub templates: Vec<(&'static str, TemplateArg)>,
     pub output_shapes: Vec<OutputSpec>,
+    /// When true, output buffers are declared as `device atomic<T>*` (matching
+    /// MLX `fast::metal_kernel` `atomic_outputs=true`).
+    pub atomic_outputs: bool,
+    /// Optional constant fill applied to every output buffer immediately before
+    /// the compute pass (matching MLX `init_value`). `Some(0.0)` uses a GPU
+    /// blit fill so chained command buffers stay strictly ordered.
+    pub init_value: Option<f32>,
     /// Architectures this kernel has a paired receipt on. Empty means the
     /// kernel is architecture agnostic.
     pub qualified_architectures: &'static [&'static str],
@@ -52,12 +59,24 @@ impl KernelSpec {
             row_contiguous: true,
             templates: Vec::new(),
             output_shapes: Vec::new(),
+            atomic_outputs: false,
+            init_value: None,
             qualified_architectures: &[],
         }
     }
 
     pub fn strided(mut self) -> Self {
         self.row_contiguous = false;
+        self
+    }
+
+    pub fn with_atomic_outputs(mut self) -> Self {
+        self.atomic_outputs = true;
+        self
+    }
+
+    pub fn with_init_value(mut self, value: f32) -> Self {
+        self.init_value = Some(value);
         self
     }
 }

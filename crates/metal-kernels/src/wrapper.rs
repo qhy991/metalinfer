@@ -9,7 +9,7 @@
 //! such as `thread_position_in_grid` becomes a signature parameter only when
 //! the source uses it. A template is exported under `custom_kernel_<name>`.
 
-use crate::{DType, KernelSpec, TemplateArg, Tensor};
+use crate::{KernelSpec, TemplateArg, Tensor};
 
 /// Inputs with fewer elements are passed in the constant address space.
 /// Matches MLX's `max_constant_array_size`.
@@ -40,17 +40,22 @@ const BUILTIN_ATTRIBUTES: &[(&str, &str)] = &[
     ("threads_per_threadgroup", "uint3"),
 ];
 
-/// How one input reaches the kernel.
+/// How one input or output reaches the kernel.
+///
+/// Each variant carries its index into `inputs` or `outputs` so metadata
+/// bindings (`_shape`, `_strides`, `_ndim`) never shift subsequent tensor slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Binding {
-    /// A `device` or `constant` pointer, always present.
-    Data,
-    /// A `constant int*` shape array.
-    Shape,
-    /// A `constant int64_t*` strides array.
-    Strides,
-    /// A `constant int&` rank.
-    Ndim,
+    /// A `device` or `constant` pointer for `inputs[idx]`.
+    InputData(usize),
+    /// A `constant int*` shape array for `inputs[idx]`.
+    InputShape(usize),
+    /// A `constant int64_t*` strides array for `inputs[idx]`.
+    InputStrides(usize),
+    /// A `constant int&` rank for `inputs[idx]`.
+    InputNdim(usize),
+    /// A `device` (or `device atomic<T>`) pointer for `outputs[idx]`.
+    OutputData(usize),
 }
 
 /// The result of building a launch.
@@ -120,7 +125,7 @@ pub fn build(spec: &KernelSpec, inputs: &[Tensor], outputs: &[Tensor]) -> crate:
 
     let mut bindings = Vec::new();
     let mut buffer = 0usize;
-    for (name, tensor) in spec.inputs.iter().zip(inputs) {
+    for (input_idx, (name, tensor)) in spec.inputs.iter().zip(inputs).enumerate() {
         let location = if tensor.elements() < MAX_CONSTANT_ARRAY_SIZE {
             "constant"
         } else {
@@ -131,7 +136,7 @@ pub fn build(spec: &KernelSpec, inputs: &[Tensor], outputs: &[Tensor]) -> crate:
         source.push_str(&format!(
             "  const {location} {dtype}{reference} {name} [[buffer({buffer})]],\n"
         ));
-        bindings.push(Binding::Data);
+        bindings.push(Binding::InputData(input_idx));
         buffer += 1;
 
         if !tensor.shape.is_empty() {
@@ -139,21 +144,21 @@ pub fn build(spec: &KernelSpec, inputs: &[Tensor], outputs: &[Tensor]) -> crate:
                 source.push_str(&format!(
                     "  const constant int* {name}_shape [[buffer({buffer})]],\n"
                 ));
-                bindings.push(Binding::Shape);
+                bindings.push(Binding::InputShape(input_idx));
                 buffer += 1;
             }
             if spec.source.contains(&format!("{name}_strides")) {
                 source.push_str(&format!(
                     "  const constant int64_t* {name}_strides [[buffer({buffer})]],\n"
                 ));
-                bindings.push(Binding::Strides);
+                bindings.push(Binding::InputStrides(input_idx));
                 buffer += 1;
             }
             if spec.source.contains(&format!("{name}_ndim")) {
                 source.push_str(&format!(
                     "  const constant int& {name}_ndim [[buffer({buffer})]],\n"
                 ));
-                bindings.push(Binding::Ndim);
+                bindings.push(Binding::InputNdim(input_idx));
                 buffer += 1;
             }
         }
@@ -161,13 +166,27 @@ pub fn build(spec: &KernelSpec, inputs: &[Tensor], outputs: &[Tensor]) -> crate:
 
     let attributes = used_attributes(spec);
     let total = buffer + outputs.len();
-    for (i, (decl, tensor)) in spec.output_shapes.iter().zip(outputs).enumerate() {
-        source.push_str(&format!(
-            "  device {dtype}* {name} [[buffer({buffer})]]",
-            dtype = decl.dtype.msl_name(),
-            name = decl.name,
-        ));
-        bindings.push(Binding::Data);
+    for (i, (decl, _tensor)) in spec.output_shapes.iter().zip(outputs).enumerate() {
+        if spec.atomic_outputs {
+            let atomic_ty = decl.dtype.msl_atomic_name().ok_or_else(|| crate::Error::Compile {
+                name: spec.name.clone(),
+                message: format!(
+                    "output `{}` dtype {:?} does not support atomic_outputs",
+                    decl.name, decl.dtype
+                ),
+            })?;
+            source.push_str(&format!(
+                "  device atomic<{atomic_ty}>* {name} [[buffer({buffer})]]",
+                name = decl.name,
+            ));
+        } else {
+            source.push_str(&format!(
+                "  device {dtype}* {name} [[buffer({buffer})]]",
+                dtype = decl.dtype.msl_name(),
+                name = decl.name,
+            ));
+        }
+        bindings.push(Binding::OutputData(i));
         let last = i == spec.output_shapes.len() - 1 && attributes.is_empty();
         source.push_str(if last { ") {\n" } else { ",\n" });
         buffer += 1;

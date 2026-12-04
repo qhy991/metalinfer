@@ -12,6 +12,7 @@ pub enum DType {
     I32 = 3,
     U32 = 6,
     Bool = 7,
+    U8 = 8,
 }
 
 impl DType {
@@ -19,7 +20,7 @@ impl DType {
         match self {
             DType::F32 | DType::I32 | DType::U32 => 4,
             DType::F16 | DType::BF16 => 2,
-            DType::Bool => 1,
+            DType::Bool | DType::U8 => 1,
         }
     }
 
@@ -32,6 +33,17 @@ impl DType {
             DType::I32 => "int",
             DType::U32 => "uint",
             DType::Bool => "bool",
+            DType::U8 => "uint8_t",
+        }
+    }
+
+    /// Underlying MSL scalar name for `atomic<T>` output bindings.
+    pub fn msl_atomic_name(self) -> Option<&'static str> {
+        match self {
+            DType::U32 => Some("uint"),
+            DType::I32 => Some("int"),
+            DType::F32 => Some("float"),
+            _ => None,
         }
     }
 }
