@@ -17,27 +17,39 @@ that call them.
 
 ## Benchmarks
 
-All numbers strictly separate **isolated kernel receipts** (measured in this repo with 40 alternating AB/BA blocks and Metal GPU timestamps) from **engine/system-level results** (measured in `apxinf`). See [doc/measure.md](doc/measure.md) for the measurement contract.
+All headline comparisons benchmark **directly against stock MLX (`0.32.4`) and oMLX (`0.8.2`)** on Apple Silicon, strictly separating **isolated kernel receipts** from **engine-level reference results** per [doc/measure.md](doc/measure.md).
 
-### 1. Isolated Kernel Receipts (Paired ABBA, GPU Timestamps, `applegpu_g17d` / M5 Ultra)
+### 1. Isolated Kernels vs Stock MLX (Apple M5 Ultra, `applegpu_g17d`)
 
-| Kernel | Shape &amp; Dtype | Baseline | MetalInfer (Median) | Baseline (Median) | Speedup (Median / Mean) | Paired Wins | Parity | Receipt |
-| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
-| `multirow_gemv_qkv3` | `R=4, K=2048, OUT=6144` BF16 | 3× `multirow_gemv_bf16` | **33.29 us** | 61.52 us | **-45.89%** (`1.85×`) / `-38.09%` | 38/40 (`t=6.20`) | Bit exact (24,576/24,576) | [receipt](evidence/receipts/multirow_gemv_qkv3.md) |
-| `packed_residual_rmsnorm` | `width=2048` BF16 | `add_bf16` + `rmsnorm_bf16` | **8.42 us** | 11.33 us | **-25.6%** (`1.35×`) / `-21.5%` | 38/40 (`t=5.05`) | Bit exact (2,048/2,048) | [receipt](evidence/receipts/packed_residual_rmsnorm.md) |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/bench-vs-mlx-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/bench-vs-mlx-light.svg" />
+    <img alt="MetalInfer Isolated Kernel Speedup vs Stock MLX 0.32.4" src="./assets/bench-vs-mlx-light.svg" width="760" />
+  </picture>
+</p>
 
-### 2. Engine-Level &amp; System-Level Reference Results (Measured in `apxinf`)
+- Raw 40-block AB/BA receipts (exclusive GPU lock, parity checked before timing):
+  [`sample_gumbel`](evidence/receipts/sample_gumbel_vs_mlx.md) (`2.78×`),
+  [`xattn_verify`](evidence/receipts/xattn_verify_vs_mlx.md) (`1.41×`),
+  [`multirow_gemv_qkv3`](evidence/receipts/multirow_gemv_qkv3_vs_mlx.md) (`1.21×`; also [`1.85×` vs 3× separate GEMV](evidence/receipts/multirow_gemv_qkv3.md)),
+  [`sample_topkp`](evidence/receipts/sample_topkp_vs_mlx.md) (`1.19×`),
+  [`moe_slot_m4_qmv_swiglu`](evidence/receipts/moe_slot_m4_qmv_swiglu_vs_mlx.md) (`1.17×`).
+- Negative / architecture-gated receipts kept in the record for transparency:
+  [`packed_residual_rmsnorm`](evidence/receipts/packed_residual_rmsnorm_vs_mlx.md) (wins `-25.6%` vs two custom launches and `-4.8%` on M4 `applegpu_g16g`, gated off on M5 Ultra vs stock `mx.fast.rms_norm`),
+  [`moe_slot_m4_qmv`](evidence/receipts/moe_slot_m4_qmv_vs_mlx.md) (unfused standalone `w2` without shared plan amortization).
 
-> These rows reflect full-engine workloads combining multiple kernels and scheduling; per `doc/measure.md`, do not cite them as isolated single-kernel speedups.
+### 2. Long-Context Decode Scaling vs oMLX 0.8.2 (Engine-Level Reference)
 
-| Workload / Kernel Group | Device | Baseline | MetalInfer-backed Engine | Delta | Parity / Notes | Evidence |
-| --- | --- | --- | --- | ---: | --- | --- |
-| Inkling-2-Mini lossless BF16 decode (`moe_slot_m4` + `qkv3` + `xattn`) | M5 Ultra 96 GB | `apxinf` baseline `143.8 tok/s` / `megakernel-zoo` `149.5 tok/s` | **166.6 tok/s** (`6.001 ms/tok`), prefill **5,196 tok/s** (`2.6×` vs mkzoo) | **+15.9%** / **+11.4%** | Real OpenCode 7.3K–15.4K ctx (4 prompts × 512 tok), bit-identical | [inkling2.md](evidence/inkling2.md) |
-| Inkling-2-Mini exact MTP sampling (`sample_gumbel_p1` + `sample_topkp_collect`) | M5 Ultra 96 GB | 1-token sync fallback `~78–81 tok/s` | **151.4–161.0 tok/s** @ 7.3K ctx (`T=0.7`, `top_p=0.95`) | **~2.0×** | 100% token-for-token exact vs 1-token reference | [inkling2.md](evidence/inkling2.md) |
-| Inkling-2-Mini Dense Q8 decode (runtime Q8 + 3-way QKV) | M5 Ultra 96 GB | `megakernel-zoo` `149.5 tok/s` | **192.1 tok/s** (`5.205 ms/tok`), prefill **5,494 tok/s** | **+28.5%** | 54 ms load-time quant, OpenCode 7.3K–15.4K ctx | [inkling2.md](evidence/inkling2.md) |
-| `d3-lite` GDN `fused_prep` (conv + SiLU + q/k/v split + norm) | M4 | MLX stock `3,278.4 ms` | **2,705.2 ms** | **-17.5%** | Measured in `apxinf` | [apxinf.md](evidence/apxinf.md) |
-| `Qwen-Image` Metal 4 MPP BF16 GEMM (`mpp_bf16_gemm_nt`) | M4 | Quantized matmul | **1.09×** | **+9.0%** | Bit-exact parity | [apxinf.md](evidence/apxinf.md) |
-| `Clef` GPU+ANE tile exchange (`ane_tile_handoff` / `merge`) | M1 Pro class | `ANEForge` `10.57 ms` | **9.30 ms** | **-12.0%** | System result (Core ML partitioning + tile exchange) | [ane.md](evidence/ane.md) |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/bench-vs-omlx-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/bench-vs-omlx-light.svg" />
+    <img alt="Long-Context Decode Scaling: MetalInfer-backed Engine vs oMLX 0.8.2" src="./assets/bench-vs-omlx-light.svg" width="760" />
+  </picture>
+</p>
+
+> Additional MLX-baseline engine wins in [evidence/apxinf.md](evidence/apxinf.md) and [evidence/inkling2.md](evidence/inkling2.md): `d3-lite` GDN `fused_prep` **-17.5%** vs stock MLX on M4 (`2,705.2 ms` vs `3,278.4 ms`), `Qwen-Image` Metal 4 MPP BF16 GEMM **1.09×** on M4, and Inkling-2-Mini exact Gumbel-Max MTP sampling **~2.0×** (`151–161 tok/s` vs `~78–81 tok/s` sync fallback) at 100% token-for-token parity.
 
 ## What is here
 

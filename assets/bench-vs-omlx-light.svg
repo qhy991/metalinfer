@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 396" width="760" height="396" fill="none" role="img" aria-label="Long-Context Decode Throughput: MetalInfer Engine vs oMLX 0.8.2">
+  <rect x="0.5" y="0.5" width="759" height="395" rx="12" fill="#ffffff" stroke="#e4e4e7"/>
+  <text x="24" y="38" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="700" fill="#09090b">Long-Context Decode Scaling: MetalInfer Engine vs oMLX 0.8.2</text>
+  <text x="24" y="58" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#52525b">Apple M5 Ultra 96 GB · Inkling-2-Mini (1K → 240K ctx, tok/s, higher is better) · Engine-level reference</text>
+  <rect x="24" y="72" width="12" height="12" rx="3" fill="#ea580c"/>
+  <text x="42" y="82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="600" fill="#18181b">apxinf (MetalInfer kernels)</text>
+  <rect x="228" y="72" width="12" height="12" rx="3" fill="#a1a1aa"/>
+  <text x="246" y="82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#52525b">oMLX 0.8.2 + DSpark</text>
+  <line x1="64" y1="316.0" x2="732" y2="316.0" stroke="#d4d4d8" stroke-width="1"/>
+  <text x="54" y="320.0" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#71717a">0</text>
+  <line x1="64" y1="267.5" x2="732" y2="267.5" stroke="#f4f4f5" stroke-width="1"/>
+  <text x="54" y="271.5" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#71717a">40</text>
+  <line x1="64" y1="219.0" x2="732" y2="219.0" stroke="#f4f4f5" stroke-width="1"/>
+  <text x="54" y="223.0" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#71717a">80</text>
+  <line x1="64" y1="170.5" x2="732" y2="170.5" stroke="#f4f4f5" stroke-width="1"/>
+  <text x="54" y="174.5" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#71717a">120</text>
+  <line x1="64" y1="122.0" x2="732" y2="122.0" stroke="#f4f4f5" stroke-width="1"/>
+  <text x="54" y="126.0" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#71717a">160</text>
+  <text x="22" y="219.0" text-anchor="middle" transform="rotate(-90 22 219.0)" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#71717a">Decode (tok/s)</text>
+  <rect x="84.8" y="144.2" width="42" height="171.8" rx="5" fill="#ea580c"/>
+  <rect x="134.8" y="227.6" width="42" height="88.4" rx="5" fill="#a1a1aa" opacity="0.9"/>
+  <text x="105.8" y="138.2" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#c2410c">141.7</text>
+  <text x="155.8" y="221.6" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#52525b">72.9</text>
+  <rect x="105.8" y="110.2" width="50" height="19" rx="9.5" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="130.8" y="123.2" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">1.94×</text>
+  <text x="130.8" y="338" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="600" fill="#18181b">1K ctx</text>
+  <rect x="218.4" y="158.1" width="42" height="157.9" rx="5" fill="#ea580c"/>
+  <rect x="268.4" y="232.1" width="42" height="83.9" rx="5" fill="#a1a1aa" opacity="0.9"/>
+  <text x="239.4" y="152.1" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#c2410c">130.2</text>
+  <text x="289.4" y="226.1" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#52525b">69.2</text>
+  <rect x="239.4" y="124.1" width="50" height="19" rx="9.5" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="264.4" y="137.1" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">1.88×</text>
+  <text x="264.4" y="338" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="600" fill="#18181b">8K ctx</text>
+  <rect x="352.0" y="174.9" width="42" height="141.1" rx="5" fill="#ea580c"/>
+  <rect x="402.0" y="253.4" width="42" height="62.6" rx="5" fill="#a1a1aa" opacity="0.9"/>
+  <text x="373.0" y="168.9" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#c2410c">116.4</text>
+  <text x="423.0" y="247.4" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#52525b">51.6</text>
+  <rect x="373.0" y="140.9" width="50" height="19" rx="9.5" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="398.0" y="153.9" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">2.26×</text>
+  <text x="398.0" y="338" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="600" fill="#18181b">64K ctx</text>
+  <rect x="485.6" y="192.4" width="42" height="123.6" rx="5" fill="#ea580c"/>
+  <rect x="535.6" y="268.8" width="42" height="47.2" rx="5" fill="#a1a1aa" opacity="0.9"/>
+  <text x="506.6" y="186.4" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#c2410c">101.9</text>
+  <text x="556.6" y="262.8" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#52525b">38.9</text>
+  <rect x="506.6" y="158.4" width="50" height="19" rx="9.5" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="531.6" y="171.4" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">2.62×</text>
+  <text x="531.6" y="338" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="600" fill="#18181b">128K ctx</text>
+  <rect x="619.2" y="226.6" width="42" height="89.4" rx="5" fill="#ea580c"/>
+  <rect x="669.2" y="283.1" width="42" height="32.9" rx="5" fill="#a1a1aa" opacity="0.9"/>
+  <text x="640.2" y="220.6" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#c2410c">73.7</text>
+  <text x="690.2" y="277.1" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#52525b">27.1</text>
+  <rect x="640.2" y="192.6" width="50" height="19" rx="9.5" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="665.2" y="205.6" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">2.72×</text>
+  <text x="665.2" y="338" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="600" fill="#18181b">240K ctx</text>
+  <text x="24" y="382" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="10" fill="#71717a">240K prefill: 3,083 vs 834 tok/s (3.70×) · Repeated 240K TTFT: 0.211 s vs 294 s · Latest PR #270/#271 OpenCode: 166.6 BF16 / 192.1 Q8 tok/s</text>
+</svg>

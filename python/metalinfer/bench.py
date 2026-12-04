@@ -383,11 +383,102 @@ def bench_sample_topkp_sparse(blocks: int) -> dict:
     }
 
 
+def bench_sample_gumbel(blocks: int) -> dict:
+    mx.random.seed(21)
+    rows, vocab = 4, 131_072
+    temp = 0.7
+    inv_t = 1.0 / temp
+    logits = mx.random.normal((rows, vocab), dtype=mx.float32)
+    mx.eval(logits)
+
+    def cand():
+        return mi.sample_gumbel(logits, seed=42, base_pos=10, temperature=temp)
+
+    def base():
+        u = mx.random.uniform(low=1e-6, high=1.0 - 1e-6, shape=logits.shape, dtype=mx.float32)
+        return mx.argmax(logits * inv_t - mx.log(-mx.log(u)), axis=-1).astype(mx.int32)
+
+    def parity() -> str:
+        c1 = cand()
+        c2 = cand()
+        mx.eval(c1, c2)
+        assert bool(mx.array_equal(c1, c2).item()), "non-deterministic sample_gumbel"
+        assert c1.shape == (rows,)
+        return f"R={rows}, V={vocab}, T={temp}, deterministic exact GPU SplitMix64 Gumbel-Max"
+
+    return _paired_abba(
+        name="sample_gumbel_vs_mlx",
+        shape=f"R={rows}, V={vocab}, T={temp}, F32",
+        candidate_desc="metalinfer.sample_gumbel (zero-sync GPU SplitMix64 Gumbel-Max)",
+        baseline_desc="MLX stock (uniform + log-log Gumbel + argmax)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=8,
+    )
+
+
+def bench_xattn_verify(blocks: int) -> dict:
+    mx.random.seed(22)
+    hq, hkv, rows, base_len, d, rel_w, window = 32, 4, 4, 4092, 128, 16, 4096
+    seq = base_len + rows
+    scale = 1.0 / math.sqrt(d)
+    q = mx.random.normal((1, hq, rows, d), dtype=mx.bfloat16) * 0.1
+    k = mx.random.normal((1, hkv, seq, d), dtype=mx.bfloat16) * 0.1
+    v = mx.random.normal((1, hkv, seq, d), dtype=mx.bfloat16) * 0.1
+    rel = mx.random.normal((1, rows, hq, rel_w), dtype=mx.bfloat16) * 0.05
+    sinks = mx.random.normal((1, rows, hq), dtype=mx.bfloat16) * 0.2
+    # Broadcast same sink across rows so MLX SDPA (which supports per-head sinks) matches numerically.
+    sinks = mx.broadcast_to(sinks[:, :1, :], (1, rows, hq))
+    q_pos = mx.arange(base_len, base_len + rows)[:, None]
+    k_pos = mx.arange(seq)[None, :]
+    dist = q_pos - k_pos
+    valid = (dist >= 0) & (dist < window)
+    in_band = valid & (dist < rel_w)
+    gidx = mx.clip(dist, 0, rel_w - 1).reshape(1, 1, rows, seq)
+    zero_bf = mx.array(0.0, dtype=mx.bfloat16)
+    neg_bf = mx.array(-1e9, dtype=mx.bfloat16)
+    mx.eval(q, k, v, rel, sinks, valid, in_band, gidx)
+
+    def cand():
+        return mi.xattn_verify(q, k, v, rel, sinks, scale, base_len, window=window, blocks=32)
+
+    def base():
+        rel_t = rel.transpose(0, 2, 1, 3)
+        bias = mx.take_along_axis(rel_t, mx.broadcast_to(gidx, (1, hq, rows, seq)), axis=3)
+        near = mx.where(in_band.reshape(1, 1, rows, seq), bias, zero_bf)
+        mask = mx.where(valid.reshape(1, 1, rows, seq), near, neg_bf)
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask, sinks=sinks[0, 0])
+
+    def parity() -> str:
+        yc = cand()
+        yb = base()
+        mx.eval(yc, yb)
+        err = float(mx.max(mx.abs(yc.astype(mx.float32) - yb.astype(mx.float32))).item())
+        assert err <= 5e-2, f"xattn_verify max_abs={err}"
+        return f"ctx=4096, R={rows}, Hq={hq}, Hkv={hkv}, D={d}, max_abs={err:.6f}"
+
+    return _paired_abba(
+        name="xattn_verify_vs_mlx",
+        shape=f"ctx=4096, R={rows}, Hq={hq}, Hkv={hkv}, D={d}, rel={rel_w}, win={window}, BF16",
+        candidate_desc="metalinfer.xattn_verify (split-KV banded verify attention, zero mask alloc)",
+        baseline_desc="MLX stock (materialized banded mask + mx.fast.scaled_dot_product_attention)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=4,
+    )
+
+
 BENCHMARKS: dict[str, Callable[[int], dict]] = {
     "packed_residual_rmsnorm": bench_packed_residual_rmsnorm,
     "multirow_gemv_qkv3": bench_multirow_gemv_qkv3,
     "moe_slot_m4_qmv": bench_moe_slot_m4_qmv,
     "moe_slot_m4_qmv_swiglu": bench_moe_slot_m4_qmv_swiglu,
+    "xattn_verify": bench_xattn_verify,
+    "sample_gumbel": bench_sample_gumbel,
     "sample_topkp": bench_sample_topkp_sparse,
 }
 
