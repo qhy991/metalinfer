@@ -165,13 +165,3 @@ tools/extract_apxinf_inkling2.py from ApxInf PR #270 (commit a4a60e53) and
 PR #271 (commit 627cf094), building on PR #255 (commit 3ebc8933).
 Apache-2.0, with multirow GEMV reduction structure adapting Apple MLX 0.32.4
 gemv.h (Copyright (c) 2023-2024 Apple Inc., MIT License).
-
-The h3.c shader library and its Objective-C Metal host under
-kernels/vendor/h3c/ derive from antirez/h3.c revision
-8974cc055ea9c02fcd14cc27dfda3e1027c05153.
-Copyright (c) 2026 Salvatore Sanfilippo. MIT License; see
-kernels/vendor/h3c/LICENSE. The rectangular Morton decoder and the dynamic
-symmetric int8 quantization / Metal 4 TensorOps scheduling design in
-h3_shaders.metal adapt ccv's Metal FlashAttention NAMatMulKernel and
-NAInt8MatMulKernel, BSD-3-Clause, Copyright (c) 2010 Liu Liu; see
-kernels/vendor/h3c/THIRD_PARTY_NOTICES.md.

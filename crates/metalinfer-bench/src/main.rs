@@ -68,7 +68,6 @@ fn list() -> Result<(), String> {
     println!("  sample_topkp_stats / sample_topkp_collect GPU sparse nucleus compaction");
     println!("  markov_sample_p1 / markov_sample_p2       fused Markov draft sampling");
     println!("  accept_len                                GPU speculative accept prefix");
-    println!("MiniMax-H3 (evidence/minimax-h3.md): qk_norm_rope_stock, h3.c");
     Ok(())
 }
 

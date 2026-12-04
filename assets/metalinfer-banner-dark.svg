@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 80" width="360" height="80" fill="none" role="img" aria-label="metalinfer">
+  <style>
+    .mi-tile { transform-box: fill-box; transform-origin: center; }
+    @keyframes mi-l4 {
+      0%, 16%, 90%, 100% { transform: translate(0px, 0px) scale(1); }
+      38% { transform: translate(20.14px, 0px) scale(0.92); }
+      46%, 62% { transform: translate(19px, 0px) scale(1); }
+      82% { transform: translate(-0.95px, 0px) scale(1.03); }
+    }
+    @keyframes mi-l3 {
+      0%, 16%, 90%, 100% { transform: translate(0px, 0px) scale(1); }
+      38% { transform: translate(10.07px, 0px) scale(0.92); }
+      46%, 62% { transform: translate(9.5px, 0px) scale(1); }
+      82% { transform: translate(-0.48px, 0px) scale(1.03); }
+    }
+    @keyframes mi-l2 {
+      0%, 16%, 90%, 100% { transform: translate(0px, 0px) scale(1); }
+      38% { transform: translate(0px, 0px) scale(0.92); }
+      46%, 62% { transform: translate(0px, 0px) scale(1); }
+      82% { transform: translate(0px, 0px) scale(1.03); }
+    }
+    @keyframes mi-l1 {
+      0%, 16%, 90%, 100% { transform: translate(0px, 0px) scale(1); }
+      38% { transform: translate(10.07px, 10.07px) scale(0.92); }
+      46%, 62% { transform: translate(9.5px, 9.5px) scale(1); }
+      82% { transform: translate(-0.48px, -0.48px) scale(1.03); }
+    }
+    @keyframes mi-l0 {
+      0%, 16%, 90%, 100% { transform: translate(0px, 0px) scale(1); }
+      38% { transform: translate(20.14px, 0px) scale(0.92); }
+      46%, 62% { transform: translate(19px, 0px) scale(1); }
+      82% { transform: translate(-0.95px, 0px) scale(1.03); }
+    }
+    @keyframes mi-v1 {
+      0%, 16%, 90%, 100% { transform: translate(0px, 0px) scale(1); }
+      38% { transform: translate(0px, 0px) scale(0.92); }
+      46%, 62% { transform: translate(0px, 0px) scale(1); }
+      82% { transform: translate(0px, 0px) scale(1.03); }
+    }
+    @keyframes mi-c0 {
+      0%, 18%, 88%, 100% { transform: translate(0px, 0px) rotate(0deg) scale(1); fill: #f97316; }
+      44%, 62% { transform: translate(0px, 0px) rotate(135deg) scale(1.18); fill: #fdba74; }
+    }
+    @keyframes mi-v2 {
+      0%, 16%, 90%, 100% { transform: translate(0px, 0px) scale(1); }
+      38% { transform: translate(0px, 0px) scale(0.92); }
+      46%, 62% { transform: translate(0px, 0px) scale(1); }
+      82% { transform: translate(0px, 0px) scale(1.03); }
+    }
+    @keyframes mi-r0 {
+      0%, 16%, 90%, 100% { transform: translate(0px, 0px) scale(1); }
+      38% { transform: translate(-20.14px, 10.07px) scale(0.92); }
+      46%, 62% { transform: translate(-19px, 9.5px) scale(1); }
+      82% { transform: translate(0.95px, -0.48px) scale(1.03); }
+    }
+    @keyframes mi-r1 {
+      0%, 16%, 90%, 100% { transform: translate(0px, 0px) scale(1); }
+      38% { transform: translate(-10.07px, 10.07px) scale(0.92); }
+      46%, 62% { transform: translate(-9.5px, 9.5px) scale(1); }
+      82% { transform: translate(0.48px, -0.48px) scale(1.03); }
+    }
+    @keyframes mi-r2 {
+      0%, 16%, 90%, 100% { transform: translate(0px, 0px) scale(1); }
+      38% { transform: translate(0px, 0px) scale(0.92); }
+      46%, 62% { transform: translate(0px, 0px) scale(1); }
+      82% { transform: translate(0px, 0px) scale(1.03); }
+    }
+    @keyframes mi-r3 {
+      0%, 16%, 90%, 100% { transform: translate(0px, 0px) scale(1); }
+      38% { transform: translate(-10.07px, 0px) scale(0.92); }
+      46%, 62% { transform: translate(-9.5px, 0px) scale(1); }
+      82% { transform: translate(0.48px, 0px) scale(1.03); }
+    }
+    @keyframes mi-r4 {
+      0%, 16%, 90%, 100% { transform: translate(0px, 0px) scale(1); }
+      38% { transform: translate(-20.14px, -10.07px) scale(0.92); }
+      46%, 62% { transform: translate(-19px, -9.5px) scale(1); }
+      82% { transform: translate(0.95px, 0.48px) scale(1.03); }
+    }
+    @media (prefers-reduced-motion: reduce) { .mi-tile { animation: none !important; } }
+  </style>
+  <g transform="translate(8, 8)">
+    <rect class="mi-tile" style="animation: mi-l4 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0.14s infinite;" x="9.5" y="47.5" width="7" height="7" rx="1.5" fill="#fafafa"/>
+    <rect class="mi-tile" style="animation: mi-l3 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0.11s infinite;" x="9.5" y="38" width="7" height="7" rx="1.5" fill="#fafafa"/>
+    <rect class="mi-tile" style="animation: mi-l2 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0.09s infinite;" x="9.5" y="28.5" width="7" height="7" rx="1.5" fill="#fafafa"/>
+    <rect class="mi-tile" style="animation: mi-l1 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0.11s infinite;" x="9.5" y="19" width="7" height="7" rx="1.5" fill="#fafafa"/>
+    <rect class="mi-tile" style="animation: mi-l0 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0.14s infinite;" x="9.5" y="9.5" width="7" height="7" rx="1.5" fill="#fafafa"/>
+    <rect class="mi-tile" style="animation: mi-v1 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0.07s infinite;" x="19" y="19" width="7" height="7" rx="1.5" fill="#a1a1aa"/>
+    <rect class="mi-tile" style="animation: mi-c0 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0s infinite;" x="28.5" y="28.5" width="7" height="7" rx="1.5" fill="#f97316"/>
+    <rect class="mi-tile" style="animation: mi-v2 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0.07s infinite;" x="38" y="19" width="7" height="7" rx="1.5" fill="#a1a1aa"/>
+    <rect class="mi-tile" style="animation: mi-r0 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0.14s infinite;" x="47.5" y="9.5" width="7" height="7" rx="1.5" fill="#fafafa"/>
+    <rect class="mi-tile" style="animation: mi-r1 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0.11s infinite;" x="47.5" y="19" width="7" height="7" rx="1.5" fill="#fafafa"/>
+    <rect class="mi-tile" style="animation: mi-r2 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0.09s infinite;" x="47.5" y="28.5" width="7" height="7" rx="1.5" fill="#fafafa"/>
+    <rect class="mi-tile" style="animation: mi-r3 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0.11s infinite;" x="47.5" y="38" width="7" height="7" rx="1.5" fill="#fafafa"/>
+    <rect class="mi-tile" style="animation: mi-r4 4.2s cubic-bezier(0.34, 1.4, 0.64, 1) 0.14s infinite;" x="47.5" y="47.5" width="7" height="7" rx="1.5" fill="#fafafa"/>
+  </g>
+  <text x="86" y="51" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="38" letter-spacing="-1.2">
+    <tspan font-weight="700" fill="#fafafa">metal</tspan><tspan font-weight="400" fill="#a1a1aa">infer</tspan>
+  </text>
+</svg>

@@ -1,15 +1,19 @@
-# MetalInfer
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/metalinfer-banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/metalinfer-banner-light.svg" />
+    <img alt="MetalInfer" src="./assets/metalinfer-banner-light.svg" width="320" />
+  </picture>
+</p>
 
-High-performance inference kernels for Apple Silicon GPU and the Apple Neural
-Engine (ANE) — a standalone Metal kernel library and paired-benchmark suite
-(in the spirit of FlashInfer / CUTLASS for Apple Silicon). Each kernel ships
-with its correctness gate and its measured comparison against the stack it
-replaced.
+<p align="center">
+  High-performance inference kernels for Apple Silicon GPU (Metal) &amp; Apple Neural Engine (ANE) — a standalone Metal kernel library and paired-benchmark suite (in the spirit of FlashInfer / CUTLASS for Apple Silicon).
+</p>
 
-The kernels come from three engines: apxinf, the EngineTailor inkling2 native
-engine, and the EngineTailor MiniMax-H3 native engine. This repo holds the
-kernels and their bench receipts. The engines keep the model graphs that call
-them.
+Each kernel ships with its correctness gate and its measured comparison against
+the stack it replaced. The kernels come from apxinf and EngineTailor. This repo
+holds the kernels and their bench receipts. The engines keep the model graphs
+that call them.
 
 ## What is here
 
@@ -39,24 +43,23 @@ themselves are ML Program packages written by the apxinf `apxinf-coreml`
 crate. They are not Metal shaders. They stay with the engine that builds
 them.
 
-**inkling2 and MiniMax-H3 kernels.** Model-specific and speculative-decode
-kernels extracted from apxinf (`#255`, `#270`, `#271`) and EngineTailor:
+**inkling2 decode, verify &amp; sampling kernels.** Speculative-decode, MoE,
+attention, and exact sampling kernels extracted from apxinf (`#255`, `#270`,
+`#271`) and EngineTailor:
 
-- **inkling2**: M=4 shared-weight MoE deduplication QMV (`moe_slot_plan_m4`,
-  `moe_slot_m4_qmv`, `moe_slot_m4_qmv_swiglu`), multi-row exact BF16 GEMV &
-  3-way QKV (`multirow_gemv_bf16`, `multirow_gemv_qkv3`), certified Q8 g64
-  LM-head screen (`q8_screen_lm_head`, `q8_screen_select`), split-KV banded /
-  sliding-window verify attention (`xattn_pass1_rows`, `xattn_pass2`),
-  deterministic GPU SplitMix64 Gumbel-Max speculative sampling
+- M=4 shared-weight MoE deduplication QMV (`moe_slot_plan_m4`,
+  `moe_slot_m4_qmv`, `moe_slot_m4_qmv_swiglu`)
+- Multi-row exact BF16 GEMV &amp; 3-way QKV (`multirow_gemv_bf16`,
+  `multirow_gemv_qkv3`) and certified Q8 g64 LM-head screen
+  (`q8_screen_lm_head`, `q8_screen_select`)
+- Split-KV banded / sliding-window verify attention (`xattn_pass1_rows`,
+  `xattn_pass2`), flash banded attention, and top-k MoE router
+- Deterministic GPU SplitMix64 Gumbel-Max speculative sampling
   (`sample_gumbel_p1`, `argmax_p2`, `sample_topkp_stats`,
   `sample_topkp_collect`, `markov_sample_p1`, `markov_sample_p2`,
-  `accept_len`), plus flash banded attention, top-k MoE router, and attention-
-  residual depth mixing.
-- **MiniMax-H3**: `qwen3_tts` stock-boundary norm and RoPE kernel and the
-  vendored `h3.c` shader library, 4333 lines of MSL with an Objective-C host
-  and no MLX.
+  `accept_len`)
 
-See `evidence/inkling2.md` and `evidence/minimax-h3.md`.
+See `evidence/inkling2.md`.
 
 ## Quick start
 
@@ -95,15 +98,15 @@ tied to one engine's model.
 ## Layout
 
 ```
+assets/                     SVG brand kit (static & animated, dark/light/mono)
 crates/metalinfer/          host library: device, launcher, specs
 crates/metalinfer-bench/    bench binary and correctness gates
-kernels/gpu/                 MSL shaders for the GPU
-kernels/ane/                 MSL shaders for the GPU to ANE handoff
-kernels/include/             headers shared by shaders
-kernels/vendor/h3c/          vendored h3.c shader library and Metal host
-evidence/                    per engine measurement inventory
-evidence/receipts/           raw paired samples and local bench receipts
-tools/                       extraction scripts
+kernels/gpu/                MSL shaders for the GPU
+kernels/ane/                MSL shaders for the GPU to ANE handoff
+kernels/include/            headers shared by shaders
+evidence/                   per engine measurement inventory
+evidence/receipts/          raw paired samples and local bench receipts
+tools/                      extraction scripts
 ```
 
 ## Claims

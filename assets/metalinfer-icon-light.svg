@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-label="metalinfer logo">
+  <rect x="9.5" y="47.5" width="7" height="7" rx="1.5" fill="#18181b"/>
+  <rect x="9.5" y="38" width="7" height="7" rx="1.5" fill="#18181b"/>
+  <rect x="9.5" y="28.5" width="7" height="7" rx="1.5" fill="#18181b"/>
+  <rect x="9.5" y="19" width="7" height="7" rx="1.5" fill="#18181b"/>
+  <rect x="9.5" y="9.5" width="7" height="7" rx="1.5" fill="#18181b"/>
+  <rect x="19" y="19" width="7" height="7" rx="1.5" fill="#52525b"/>
+  <rect x="28.5" y="28.5" width="7" height="7" rx="1.5" fill="#ea580c"/>
+  <rect x="38" y="19" width="7" height="7" rx="1.5" fill="#52525b"/>
+  <rect x="47.5" y="9.5" width="7" height="7" rx="1.5" fill="#18181b"/>
+  <rect x="47.5" y="19" width="7" height="7" rx="1.5" fill="#18181b"/>
+  <rect x="47.5" y="28.5" width="7" height="7" rx="1.5" fill="#18181b"/>
+  <rect x="47.5" y="38" width="7" height="7" rx="1.5" fill="#18181b"/>
+  <rect x="47.5" y="47.5" width="7" height="7" rx="1.5" fill="#18181b"/>
+</svg>
