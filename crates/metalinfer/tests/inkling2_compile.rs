@@ -429,6 +429,31 @@ fn all_tier1_inkling2_kernels_compile_to_metal_pipelines() {
         launcher.compile(&gg, &gg_in, &gg_out).expect("compile loopmix_gates");
     }
 
+    // 18b. multirow_gemv_router16 + gather_qmv_tile_swiglu
+    {
+        let (r16, _, _) = specs::multirow_gemv_router16(4, 256, 128);
+        let r16_in = [
+            alloc(&launcher, &[128, 256], DType::BF16),
+            alloc(&launcher, &[4, 256], DType::F32),
+        ];
+        let r16_out = [alloc(&launcher, &[4, 128], DType::F32)];
+        launcher.compile(&r16, &r16_in, &r16_out).expect("compile multirow_gemv_router16");
+
+        let gqs = specs::gather_qmv_tile_swiglu(DType::BF16, 4, 2, 256, 512, 4, 16, true);
+        let gqs_in = [
+            alloc(&launcher, &[64, 256, 64], DType::U32),
+            alloc(&launcher, &[64, 256, 32], DType::U8),
+            alloc(&launcher, &[4, 512], DType::BF16),
+            alloc(&launcher, &[4, 2], DType::U32),
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let gqs_out = [alloc(&launcher, &[8, 1, 128], DType::BF16)];
+        launcher.compile(&gqs, &gqs_in, &gqs_out).expect("compile gather_qmv_tile_swiglu");
+    }
+
     // 19. conv_window + prefill_static_conv
     {
         let (cw, _, _) = specs::conv_window(5, 64);

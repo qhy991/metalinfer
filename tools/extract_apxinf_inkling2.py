@@ -349,6 +349,14 @@ def main() -> int:
             "    const device T* vecp = vec + size_t(sel) * R * in_vec_size;\n",
         ).replace("vec[r * in_vec_size + bn + tn]", "vecp[r * in_vec_size + bn + tn]")
     )
+    # multirow_gemv_router16: multirow body with `matp` forced to `bfloat`
+    # (router weight is BF16, vector is F32), TM=1.
+    multirow_router16 = multirow_gemv.replace(
+        "    const device T* matp = mat + size_t(out_row) * matrix_ld;\n",
+        "    const device bfloat* matp = mat + size_t(out_row) * matrix_ld;\n",
+        1,
+    )
+
     q8_screen = extract_const_raw_str(gemv_rs, "Q8_SCREEN_SOURCE")
     q8_screen_select = extract_const_raw_str(gemv_rs, "SCREEN_SELECT_SOURCE")
 
@@ -465,6 +473,55 @@ def main() -> int:
     # gather_qmv_tile: TILE_QMV_SOURCE with TILE_QMV_HEADER, plus the
     # swiglu and prefill variants and moe_swiglu_scaled.
     gather_qmv_tile = extract_const_raw_str_or_named(moe_rs, "TILE_QMV_SOURCE")
+    # gather_qmv_tile_swiglu: TILE_QMV_SOURCE with the final store replaced by
+    # the softcapped SwiGLU epilogue (same .replace pair as apxinf).
+    old_yp = "    device T* yp = y + size_t(p) * OUT + out_row;\n"
+    old_store = """    for (int row = 0; row < 4; row++) {
+      result[row] = simd_sum(result[row]);
+      if (simd_lid == 0) {
+        yp[row] = static_cast<T>(result[row]);
+      }
+    }
+"""
+    new_store = """    for (int row = 0; row < 4; row++) {
+      result[row] = simd_sum(result[row]);
+    }
+    if (simd_lid < 2) {
+#pragma clang fp contract(off)
+      const int jj = simd_lid;
+      const T yraw_g = static_cast<T>(result[2 * jj]);
+      const T yraw_u = static_cast<T>(result[2 * jj + 1]);
+      const float gc = static_cast<float>(gcap[0]);
+      const float uc = static_cast<float>(ucap[0]);
+      float g;
+      float u;
+      if (HAS_S) {
+        const float s13 = static_cast<float>(gs[e]) * static_cast<float>(c[0]);
+        const T sb = static_cast<T>(s13);
+        const T yg = yraw_g * sb;
+        const T yu = yraw_u * sb;
+        g = static_cast<float>(yg);
+        u = static_cast<float>(yu);
+      } else {
+        g = static_cast<float>(yraw_g);
+        u = static_cast<float>(yraw_u);
+      }
+      const float a0 = g / gc;
+      const float a1 = metal::precise::tanh(a0);
+      const float a2 = a1 * gc;
+      const float sy = 1 / (1 + metal::precise::exp(metal::abs(g)));
+      const float sg = (g < 0) ? sy : 1 - sy;
+      const float a3 = a2 * sg;
+      const float b0 = u / uc;
+      const float b1 = metal::precise::tanh(b0);
+      const float b2 = b1 * uc;
+      const float o = a3 * b2;
+      act[size_t(p) * (OUT / 2) + out_row / 2 + jj] = static_cast<T>(o);
+    }
+"""
+    if gather_qmv_tile.count(old_yp) != 1 or gather_qmv_tile.count(old_store) != 1:
+        raise ValueError("gather_qmv_swiglu replace anchors not unique")
+    gather_qmv_swiglu = gather_qmv_tile.replace(old_yp, "").replace(old_store, new_store)
     prefill_moe_swiglu_v4 = extract_const_raw_str_or_named(moe_rs, "PREFILL_MOE_SWIGLU_V4_SOURCE")
     moe_swiglu_scaled = extract_const_raw_str_or_named(moe_rs, "MOE_SWIGLU_SOURCE")
 
@@ -604,6 +661,8 @@ def main() -> int:
         "gather_qmv_tile.metal": gather_qmv_tile,
         "prefill_moe_swiglu_v4.metal": prefill_moe_swiglu_v4,
         "moe_swiglu_scaled.metal": moe_swiglu_scaled,
+        "multirow_gemv_router16.metal": multirow_router16,
+        "gather_qmv_tile_swiglu.metal": gather_qmv_swiglu,
         "markov_argmax_p1.metal": markov_argmax_p1,
         "markov_argmax_p2.metal": markov_argmax_p2,
         "loopmix_gemv_t.metal": loopmix_gemv_t,

@@ -1157,3 +1157,85 @@ pub fn moe_swiglu_scaled(
     }];
     (spec, [i_dim, pairs, 1], [i_dim.min(256), 1, 1])
 }
+
+/// F32 router GEMV over an exact BF16 weight copy
+/// (`kernels/gpu/multirow_gemv_router16.metal`). Body is the multirow kernel
+/// with `matp` forced to `bfloat`; `TM = 1`. Returns `(spec, grid, threadgroup)`.
+pub fn multirow_gemv_router16(
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let (bm, bn, sm, sn, _, tn) = gemv_params(out_dim, in_dim);
+    let tm = 1usize;
+    let per_tgp = bm * sm * tm;
+    let threads = 32 * bn * bm;
+    let n_tgp = out_dim.div_ceil(per_tgp);
+    let mut spec = KernelSpec::new("multirow_gemv_router16", gpu_body!("multirow_gemv_router16.metal"));
+    spec.inputs = vec!["mat".into(), "vec".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(DType::F32)),
+        ("R", TemplateArg::Int(rows as i32)),
+        ("IN", TemplateArg::Int(in_dim as i32)),
+        ("OUT", TemplateArg::Int(out_dim as i32)),
+        ("BM", TemplateArg::Int(bm as i32)),
+        ("BN", TemplateArg::Int(bn as i32)),
+        ("SM", TemplateArg::Int(sm as i32)),
+        ("SN", TemplateArg::Int(sn as i32)),
+        ("TM", TemplateArg::Int(tm as i32)),
+        ("TN", TemplateArg::Int(tn as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![rows, out_dim],
+        dtype: DType::F32,
+    }];
+    (spec, [n_tgp * threads, 1, 1], [threads, 1, 1])
+}
+
+/// Gather QMV tile with fused softcapped SwiGLU
+/// (`kernels/gpu/gather_qmv_tile_swiglu.metal`). Output `[rows*top_k, n_out/2]`.
+/// Dispatch with `grid = [32, 2 * tiles * rows * top_k, 1]`,
+/// `threadgroup = [32, 2, 1]`.
+pub fn gather_qmv_tile_swiglu(
+    dtype: DType,
+    rows: usize,
+    top_k: usize,
+    n_out: usize,
+    k: usize,
+    bits: i32,
+    group_size: i32,
+    has_s: bool,
+) -> KernelSpec {
+    let fast = n_out % 8 == 0 && k % (32 * (32 / bits as usize) * 2) == 0;
+    let mut spec = KernelSpec::new("gather_qmv_tile_swiglu", gpu_body!("gather_qmv_tile_swiglu.metal"));
+    spec.header = include_hdr!("moe_slot_m4_lut.h").to_string();
+    spec.inputs = vec![
+        "w".into(),
+        "scales".into(),
+        "x".into(),
+        "idx".into(),
+        "gs".into(),
+        "c".into(),
+        "gcap".into(),
+        "ucap".into(),
+    ];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("BITS", TemplateArg::Int(bits)),
+        ("GS", TemplateArg::Int(group_size)),
+        ("IN", TemplateArg::Int(k as i32)),
+        ("OUT", TemplateArg::Int(n_out as i32)),
+        ("LR", TemplateArg::Int(rows as i32)),
+        ("TOPK", TemplateArg::Int(top_k as i32)),
+        ("XPER", TemplateArg::Int(1)),
+        ("FAST", TemplateArg::Bool(fast)),
+        ("HAS_S", TemplateArg::Bool(has_s)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "act".into(),
+        shape: vec![rows * top_k, 1, n_out / 2],
+        dtype,
+    }];
+    spec
+}

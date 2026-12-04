@@ -164,9 +164,8 @@ Still pending extraction:
 - `nax_full_attention`: `NAX_KERNEL_FN` (namespace) + `NAX_BODY`, needs the
   MLX 0.32.4 `steel/attn/nax.h` and `steel/utils.h` headers inlined.
 - `multirow_gemv_router16`: `WIDE_GEMV_SOURCE` reuse.
-- Remaining `loop_glue` prefill/decode fusion set and the swiglu variant of
-  `gather_qmv_tile` (apxinf builds it with a `.replace` patch, not a named
-  const, so it is not yet in the extractor).
+- Remaining `loop_glue` prefill/decode fusion set (the conv_fused and
+  epilogue families assembled from `CONVF_SOURCE` and friends).
 
 Closed on 2026-12-04 (extracted, specs, and compile-verified):
 
@@ -180,6 +179,10 @@ Closed on 2026-12-04 (extracted, specs, and compile-verified):
   `PREFILL_STATIC_CONV_SOURCE`, strided, no-FMA header.
 - `gather_qmv_tile`, `prefill_moe_swiglu_v4`, `moe_swiglu_scaled`: verbatim
   `TILE_QMV_SOURCE`, `PREFILL_MOE_SWIGLU_V4_SOURCE`, `MOE_SWIGLU_SOURCE`.
+- `multirow_gemv_router16`: `MULTIROW_GEMV_SOURCE` with `matp` forced to
+  `bfloat`, `TM = 1`.
+- `gather_qmv_tile_swiglu`: `TILE_QMV_SOURCE` with the final store replaced by
+  the softcapped SwiGLU epilogue, same `.replace` pair as apxinf.
 
 Until every gap above is closed, do not describe this repo as containing the
 full apxinf Metal backend. Kernels already present are byte-identical to the
