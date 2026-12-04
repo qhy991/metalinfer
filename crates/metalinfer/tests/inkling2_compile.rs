@@ -506,6 +506,218 @@ fn all_tier1_inkling2_kernels_compile_to_metal_pipelines() {
 
         let (ms, _, _) = specs::moe_swiglu_scaled(DType::BF16, 8, 512, true);
         launcher.compile(&ms, &v4_in, &v4_out).expect("compile moe_swiglu_scaled");
+    }
+}
+
+#[test]
+fn all_remaining_apxinf_loop_glue_and_attn_kernels_compile() {
+    let launcher = Launcher::system_default().expect("metal device");
+
+    // 1. xattn_xr_probe: simd_sum butterfly parity probe
+    {
+        let spec = specs::xattn_xr_probe(1 << 15);
+        let inputs = [alloc(&launcher, &[1], DType::U32)];
+        let outputs = [alloc(&launcher, &[1 << 15], DType::U32)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile xattn_xr_probe");
+    }
+
+    // 2. xattn_pass2_gate: gated reduction epilogue
+    {
+        let spec = specs::xattn_pass2_gate(DType::BF16, 128, 4, 3, 32);
+        let inputs = [
+            alloc(&launcher, &[12, 32, 128], DType::BF16),
+            alloc(&launcher, &[12, 32], DType::F32),
+            alloc(&launcher, &[12, 32], DType::BF16),
+            alloc(&launcher, &[1, 4, 128], DType::BF16),
+        ];
+        let outputs = [alloc(&launcher, &[1, 512], DType::BF16)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile xattn_pass2_gate");
+    }
+
+    // 3. nax_full_attention: NAX_KERNEL_FN calls the steel kernel from the
+    //    namespace, so the MSL body must sit *inside* the [[kernel]] wrapper
+    //    (the namespace body already lives in the header). Also pull in
+    //    limits.h for Limits<AccumType>. Two compile-time arms: GQA=1 (one
+    //    simdgroup per head, R=1) and GQA=4 (four simdgroups per head, R=4).
+    {
+        for (hq, hk, gqa, rel_width) in [(4usize, 4usize, 1usize, 1usize), (32, 4, 8, 4)] {
+            let spec = specs::nax_full_attention(DType::BF16, 128, hq, hk, 1, 64, rel_width, 64, 32);
+            let inputs = [
+                alloc(&launcher, &[1, 64, hq, 128], DType::BF16),
+                alloc(&launcher, &[1, 64, hk, 128], DType::BF16),
+                alloc(&launcher, &[1, 64, hk, 128], DType::BF16),
+                alloc(&launcher, &[1, 64, hq, rel_width], DType::BF16),
+                alloc(&launcher, &[1, hq], DType::BF16),
+                alloc(&launcher, &[64], DType::I32),
+                alloc(&launcher, &[64], DType::F32),
+            ];
+            let outputs = [alloc(&launcher, &[1, 64, hq, 128], DType::BF16)];
+            launcher.compile(&spec, &inputs, &outputs)
+                .unwrap_or_else(|e| panic!("compile nax_full_attention hq={hq} hk={hk} gqa={gqa}: {e:?}"));
+        }
+    }
+
+    // 4. l2_clip_fused
+    {
+        let spec = specs::l2_clip_fused(4096, 8, 32, 2, true, true);
+        let inputs = [
+            alloc(&launcher, &[1, 2, 32, 4096], DType::F32),
+            alloc(&launcher, &[32], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+            alloc(&launcher, &[2], DType::F32),
+        ];
+        let outputs = [alloc(&launcher, &[1, 2, 32, 4096], DType::F32)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile l2_clip_fused");
+    }
+
+    // 5. rms_fused
+    {
+        let spec = specs::rms_fused(DType::BF16, DType::BF16, DType::BF16, 4096, true);
+        let inputs = [
+            alloc(&launcher, &[4, 4096], DType::BF16),
+            alloc(&launcher, &[4096], DType::BF16),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs = [alloc(&launcher, &[4, 4096], DType::BF16)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile rms_fused");
+    }
+
+    // 6. conv_fused: static/none, dyn/residual-start, and dyn/residual-out
+    {
+        // mode 0 static
+        let (spec, _, _) = specs::conv_fused(DType::F32, DType::F32, 5, 64, 4, false, 0);
+        let inputs = [
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[64, 4], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs = [
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[1, 8, 64], DType::F32),
+        ];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile conv_fused static none");
+
+        // mode 1 dyn, BOUNDARY false -> uses h input and strides
+        let (spec1, _, _) = specs::conv_fused(DType::F32, DType::F32, 5, 64, 4, true, 1);
+        let inputs1 = [
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[4, 64], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+        ];
+        let outputs1 = [
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[1, 8, 64], DType::F32),
+        ];
+        launcher.compile(&spec1, &inputs1, &outputs1).expect("compile conv_fused dyn residual-start");
+
+        // mode 2 dyn, TH=BF16
+        let (spec2, _, _) = specs::conv_fused(DType::F32, DType::F32, 5, 64, 4, true, 2);
+        let inputs2 = [
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[4, 64], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+        ];
+        let outputs2 = [
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[1, 8, 64], DType::F32),
+        ];
+        launcher.compile(&spec2, &inputs2, &outputs2).expect("compile conv_fused dyn residual-out");
+    }
+
+    // 7. prefill_dynamic_conv
+    {
+        let spec = specs::prefill_dynamic_conv(5, 64, 4, 8);
+        let inputs = [
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[4, 64], DType::F32),
+            alloc(&launcher, &[1, 3, 64], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs = [
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[1, 3, 64], DType::F32),
+        ];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile prefill_dynamic_conv");
+    }
+
+    // 8. prefill_mix_head + prefill_mix_head_opt
+    {
+        let spec = specs::prefill_mix_head(2, 5, 128);
+        let inputs = [
+            alloc(&launcher, &[2, 4, 5, 128], DType::F32),
+            alloc(&launcher, &[2, 4, 5, 128], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs = [alloc(&launcher, &[4, 20, 128], DType::F32)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile prefill_mix_head");
+
+        let spec_opt = specs::prefill_mix_head_opt(2, 5, 128, true);
+        launcher.compile(&spec_opt, &inputs, &outputs).expect("compile prefill_mix_head_opt");
+    }
+
+    // 9. prefill_mix_tail + prefill_mix_tail_rms
+    {
+        let spec = specs::prefill_mix_tail(2, 5, 128);
+        let inputs = [
+            alloc(&launcher, &[2, 4, 5, 256], DType::F32),
+            alloc(&launcher, &[2, 4, 5, 128], DType::F32),
+            alloc(&launcher, &[2, 4, 5, 128], DType::F32),
+        ];
+        let outputs = [alloc(&launcher, &[2, 4, 5, 128], DType::F32)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile prefill_mix_tail");
+
+        let spec_rms = specs::prefill_mix_tail_rms(DType::BF16, 2, 5, 128, true);
+        let inputs_rms = [
+            alloc(&launcher, &[2, 4, 5, 256], DType::F32),
+            alloc(&launcher, &[2, 4, 5, 128], DType::F32),
+            alloc(&launcher, &[2, 4, 5, 128], DType::F32),
+            alloc(&launcher, &[128], DType::BF16),
+            alloc(&launcher, &[128], DType::BF16),
+            alloc(&launcher, &[128], DType::BF16),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs_rms = [alloc(&launcher, &[2, 4, 5, 128], DType::BF16)];
+        launcher.compile(&spec_rms, &inputs_rms, &outputs_rms).expect("compile prefill_mix_tail_rms");
+    }
+
+    // 10. prefill_gate_out
+    {
+        let spec = specs::prefill_gate_out(DType::BF16, 4, 5, 128);
+        let inputs = [
+            alloc(&launcher, &[1, 4, 5, 128], DType::BF16),
+            alloc(&launcher, &[1, 5, 512], DType::BF16),
+        ];
+        let outputs = [alloc(&launcher, &[1, 5, 512], DType::BF16)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile prefill_gate_out");
+    }
+
+    // 11. attn_res (regs=false, blocks=2, queries=32)
+    {
+        let spec = specs::attn_res(2, 32, 4096, 3, 256, false);
+        let inputs = [
+            alloc(&launcher, &[3, 4096], DType::F32),
+            alloc(&launcher, &[3, 4096], DType::F32),
+            alloc(&launcher, &[3, 4096], DType::F32),
+            alloc(&launcher, &[32, 4096], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs = [alloc(&launcher, &[3, 32, 4096], DType::F32)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile attn_res");
+    }
 }
 
 #[test]
@@ -518,5 +730,4 @@ fn host_gumbel_noise_is_deterministic_and_finite() {
     assert_eq!(a.to_bits(), b.to_bits());
     assert_ne!(a.to_bits(), c.to_bits());
     assert_ne!(a.to_bits(), d.to_bits());
-    }
 }

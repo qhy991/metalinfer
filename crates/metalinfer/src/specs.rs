@@ -1239,3 +1239,762 @@ pub fn gather_qmv_tile_swiglu(
     }];
     spec
 }
+
+/// GPU simd_sum butterfly parity probe (`kernels/gpu/xattn_xr_probe.metal`).
+/// Dispatch with `grid = [n, 1, 1]`, `threadgroup = [256, 1, 1]`.
+pub fn xattn_xr_probe(n: usize) -> KernelSpec {
+    let mut spec = KernelSpec::new("xattn_xr_probe", gpu_body!("xattn_xr_probe.metal"));
+    spec.inputs = vec!["dummy".into()];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![n],
+        dtype: DType::U32,
+    }];
+    spec
+}
+
+/// Gated verify-attention reduction pass 2 (`kernels/gpu/xattn_pass2_gate.metal`).
+/// Dispatch with `grid = [hq * rows * 1024, 1, 1]`, `threadgroup = [1024, 1, 1]`.
+#[allow(clippy::too_many_arguments)]
+pub fn xattn_pass2_gate(
+    dtype: DType,
+    head_dim: usize,
+    hq: usize,
+    rows: usize,
+    blocks: usize,
+) -> KernelSpec {
+    let mut spec = KernelSpec::new("xattn_pass2_gate", gpu_body!("xattn_pass2_gate.metal")).strided();
+    spec.header = include_hdr!("limits.h").to_string();
+    spec.inputs = vec!["partials".into(), "sums".into(), "maxs".into(), "gate".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("D", TemplateArg::Int(head_dim as i32)),
+        ("L", TemplateArg::Int(rows as i32)),
+        ("HQ", TemplateArg::Int(hq as i32)),
+        ("BLOCKS", TemplateArg::Int(blocks as i32)),
+        ("GT", TemplateArg::DType(dtype)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, hq * rows * head_dim],
+        dtype,
+    }];
+    spec
+}
+
+/// NAX full attention (header-only; `kernels/include/nax_kernel.h` +
+/// `nax_kernel_body.h`). Header is the inlined MLX 0.32.4
+/// `steel/attn/nax.h` + `steel/utils.h` in `steel_attn_nax.h`, reproduced
+/// from apxinf's `build.rs inline_header()` during extraction.
+/// Dispatch with `grid = [length.div_ceil(BQ) * 128, hq, b]`,
+/// `threadgroup = [128, 1, 1]`.
+#[allow(clippy::too_many_arguments)]
+pub fn nax_full_attention(
+    dtype: DType,
+    head_dim: usize,
+    hq: usize,
+    hkv: usize,
+    b: usize,
+    length: usize,
+    rel_width: usize,
+    bq: usize,
+    bk: usize,
+) -> KernelSpec {
+    // The namespace body (NAX_KERNEL_FN) is inlined into the header; NAX_BODY
+    // is the call site and must sit inside the [[kernel]] wrapper so it can see
+    // the template parameters and builtin attribute parameters.
+    let mut spec = KernelSpec::new("nax_full_attention", include_hdr!("nax_kernel_body.h")).strided();
+    spec.header = include_hdr!("limits.h").to_string()
+        + include_hdr!("steel_attn_nax.h")
+        + include_hdr!("nax_kernel.h");
+    spec.inputs = vec![
+        "q".into(),
+        "k".into(),
+        "v".into(),
+        "rel".into(),
+        "sink".into(),
+        "dims".into(),
+        "scale".into(),
+    ];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("BQ", TemplateArg::Int(bq as i32)),
+        ("BK", TemplateArg::Int(bk as i32)),
+        ("HQ", TemplateArg::Int(hq as i32)),
+        ("HKV", TemplateArg::Int(hkv as i32)),
+        ("R", TemplateArg::Int(rel_width as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![b, length, hq, head_dim],
+        dtype,
+    }];
+    spec
+}
+
+/// Fused L2 clip on `[B, L, H, D]` (`kernels/gpu/l2_clip_fused.metal`), strided.
+#[allow(clippy::too_many_arguments)]
+pub fn l2_clip_fused(
+    d: usize,
+    heads: usize,
+    length: usize,
+    rows: usize,
+    d_is_simd: bool,
+    scale_full: bool,
+) -> KernelSpec {
+    let nrows = rows * length * heads;
+    let mut spec = KernelSpec::new("l2_clip_fused", gpu_body!("l2_clip_fused.metal")).strided();
+    spec.inputs = vec!["x".into(), "scale".into(), "threshold".into(), "tau".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(DType::F32)),
+        ("D", TemplateArg::Int(d as i32)),
+        ("D_IS_SIMD", TemplateArg::Bool(d_is_simd)),
+        ("HEADS", TemplateArg::Int(heads as i32)),
+        ("NROWS", TemplateArg::Int(nrows as i32)),
+        ("LROWS", TemplateArg::Int(length as i32)),
+        ("HAS_TAU", TemplateArg::Bool(true)),
+        ("SCALE_FULL", TemplateArg::Bool(scale_full)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![rows, length, heads, d],
+        dtype: DType::F32,
+    }];
+    spec
+}
+
+/// Fused RMS norm with register casts (`kernels/gpu/rms_fused.metal`).
+/// Dispatch with `grid = [rows * tg, 1, 1]`, `threadgroup = [tg, 1, 1]` where
+/// `tg = 32 * d.div_ceil(4).div_ceil(32)`.
+pub fn rms_fused(
+    tx: DType,
+    tc: DType,
+    to: DType,
+    d: usize,
+    has_w: bool,
+) -> KernelSpec {
+    let mut spec = KernelSpec::new("rms_fused", gpu_body!("rms_fused.metal"));
+    spec.inputs = vec!["x".into(), "w".into(), "eps".into()];
+    spec.templates = vec![
+        ("TX", TemplateArg::DType(tx)),
+        ("TC", TemplateArg::DType(tc)),
+        ("TO", TemplateArg::DType(to)),
+        ("D", TemplateArg::Int(d as i32)),
+        ("HAS_W", TemplateArg::Bool(has_w)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, 1, 1, d],
+        dtype: to,
+    }];
+    spec
+}
+
+/// Decode/verify fused short causal conv (`kernels/gpu/conv_fused.metal`),
+/// strided, no-FMA header. `mode`: 0 none, 1 residual-start, 2 residual-out.
+/// `is_dyn`: adds the `dyn` input and uses DYN=1. Returns `(out, xp)`.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_fused(
+    to: DType,
+    tw: DType,
+    length: usize,
+    c: usize,
+    k: usize,
+    is_dyn: bool,
+    mode: u8,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut inputs = vec!["s0".into(), "s1".into(), "s2".into(), "x".into(), "w".into(), "scale".into()];
+    if is_dyn {
+        inputs.push("dyn".into());
+    }
+    if mode == 1 {
+        inputs.push("h".into());
+    } else if mode == 2 {
+        inputs.push("res".into());
+    }
+    let mut spec = KernelSpec::new("conv_fused", gpu_body!("conv_fused.metal")).strided();
+    spec.header = NO_FMA.to_string();
+    spec.inputs = inputs;
+    spec.templates = vec![
+        ("C", TemplateArg::Int(c as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("TO", TemplateArg::DType(to)),
+        ("TW", TemplateArg::DType(tw)),
+        ("BOUNDARY", TemplateArg::Bool(false)),
+        ("TH", TemplateArg::DType(to)),
+    ];
+    let y_dtype = if mode == 1 { DType::F32 } else { to };
+    spec.output_shapes = vec![
+        OutputSpec { name: "out".into(), shape: vec![1, length, c], dtype: y_dtype },
+        OutputSpec { name: "xp".into(), shape: vec![1, k - 1 + length, c], dtype: DType::F32 },
+    ];
+    let grid = [c, length, 1];
+    let threadgroup = [c.min(256), 1, 1];
+    (spec, grid, threadgroup)
+}
+
+/// Prefill dynamic causal conv (`kernels/gpu/prefill_dynamic_conv.metal`),
+/// strided, no-FMA header. Dispatch `grid = [c, length, 1]`,
+/// `threadgroup = [c.min(256), 1, 1]`.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_dynamic_conv(length: usize, c: usize, k: usize, heads: usize) -> KernelSpec {
+    let mut spec = KernelSpec::new("prefill_dynamic_conv", gpu_body!("prefill_dynamic_conv.metal")).strided();
+    spec.header = NO_FMA.to_string();
+    spec.inputs = vec!["x".into(), "dyn".into(), "sw".into(), "state".into(), "scale".into()];
+    spec.templates = vec![
+        ("C", TemplateArg::Int(c as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("D", TemplateArg::Int((c / heads) as i32)),
+        ("TO", TemplateArg::DType(DType::F32)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec { name: "out".into(), shape: vec![1, length, c], dtype: DType::F32 },
+        OutputSpec { name: "nstate".into(), shape: vec![1, k - 1, c], dtype: DType::F32 },
+    ];
+    spec
+}
+
+/// Prefill unit-RMS stack of `x` and `msg` (`kernels/gpu/prefill_mix_head.metal`),
+/// strided. Dispatch `grid = [2 * n * rows * tg, 1, 1]`, `threadgroup = [tg, 1, 1]`.
+pub fn prefill_mix_head(n: usize, length: usize, d: usize) -> KernelSpec {
+    let rows = length;
+    let tg = 32 * d.div_ceil(4).div_ceil(32);
+    let _ = tg;
+    let mut spec = KernelSpec::new("prefill_mix_head", gpu_body!("prefill_mix_head.metal")).strided();
+    spec.inputs = vec!["x".into(), "msg".into(), "eps".into()];
+    spec.templates = vec![
+        ("D", TemplateArg::Int(d as i32)),
+        ("TB", TemplateArg::DType(DType::BF16)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![2 * n, rows, d],
+        dtype: DType::F32,
+    }];
+    spec
+}
+
+/// Vectorized float4 + optional dedup `x` variant of `prefill_mix_head`
+/// (`kernels/gpu/prefill_mix_head_opt.metal`), strided.
+pub fn prefill_mix_head_opt(n: usize, length: usize, d: usize, dedup_x: bool) -> KernelSpec {
+    let mut spec = KernelSpec::new("prefill_mix_head_opt", gpu_body!("prefill_mix_head_opt.metal")).strided();
+    spec.inputs = vec!["x".into(), "msg".into(), "eps".into()];
+    spec.templates = vec![
+        ("D", TemplateArg::Int(d as i32)),
+        ("TB", TemplateArg::DType(DType::BF16)),
+        ("DEDUP_X", TemplateArg::Bool(dedup_x)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![2 * n, length, d],
+        dtype: DType::F32,
+    }];
+    spec
+}
+
+/// Prefill loop-message tail mix (`kernels/gpu/prefill_mix_tail.metal`),
+/// strided, no-FMA header. `gates` has width `2 * d`.
+pub fn prefill_mix_tail(n: usize, length: usize, d: usize) -> KernelSpec {
+    let mut spec = KernelSpec::new("prefill_mix_tail", gpu_body!("prefill_mix_tail.metal")).strided();
+    spec.header = NO_FMA.to_string();
+    spec.inputs = vec!["gates".into(), "x".into(), "msg".into()];
+    spec.templates = vec![("H", TemplateArg::Int(d as i32))];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![n, 1, length, d],
+        dtype: DType::F32,
+    }];
+    spec
+}
+
+/// Prefill loop-message tail mix fused with RMS norm
+/// (`kernels/gpu/prefill_mix_tail_rms.metal`), strided.
+pub fn prefill_mix_tail_rms(to: DType, n: usize, length: usize, d: usize, multi_w: bool) -> KernelSpec {
+    let mut spec = KernelSpec::new("prefill_mix_tail_rms", gpu_body!("prefill_mix_tail_rms.metal")).strided();
+    spec.header = include_hdr!("mix_tail_rms.h").to_string();
+    spec.inputs = vec!["gates".into(), "x".into(), "msg".into(), "w0".into(), "w1".into(), "w2".into(), "eps".into()];
+    spec.templates = vec![
+        ("D", TemplateArg::Int(d as i32)),
+        ("TW", TemplateArg::DType(DType::BF16)),
+        ("TO", TemplateArg::DType(to)),
+        ("MULTI_W", TemplateArg::Bool(multi_w)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![n, 1, length, d],
+        dtype: to,
+    }];
+    spec
+}
+
+/// Prefill attention output gate (`kernels/gpu/prefill_gate_out.metal`),
+/// strided, no-FMA header. `attn` is `[B, nh, L, hd]`, `gate` is `[B, L, nh*hd]`.
+pub fn prefill_gate_out(to: DType, nh: usize, length: usize, hd: usize) -> KernelSpec {
+    let c = nh * hd;
+    let mut spec = KernelSpec::new("prefill_gate_out", gpu_body!("prefill_gate_out.metal")).strided();
+    spec.header = NO_FMA.to_string();
+    spec.inputs = vec!["attn".into(), "gate".into()];
+    spec.templates = vec![
+        ("C", TemplateArg::Int(c as i32)),
+        ("HD", TemplateArg::Int(hd as i32)),
+        ("T", TemplateArg::DType(to)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, length, c],
+        dtype: to,
+    }];
+    spec
+}
+
+/// Fused attention-residual depth mixing (`kernels/gpu/attn_res.metal`).
+/// `blocks` + `partial_n` are `[B, L, H]`; `query` is `[Q, H]`; output is
+/// `[B, L, Q, H]` F32. Dispatch `grid = [B * L, 1, 1]`, `threadgroup = [tg, 1, 1]`.
+pub fn attn_res(blocks: usize, queries: usize, h: usize, batch_length: usize, tg: usize, regs: bool) -> KernelSpec {
+    let mut spec = KernelSpec::new("attn_res", gpu_body!("attn_res.metal"));
+    // apxinf names the mixed source `p` (the accumulated partial); the blocks
+    // themselves are `b0..b{blocks-1}`.
+    spec.inputs = (0..blocks).map(|i| format!("b{i}")).chain([
+        "p".into(),
+        "query".into(),
+        "scale".into(),
+    ]).collect();
+    spec.templates = vec![
+        ("Q", TemplateArg::Int(queries as i32)),
+        ("H", TemplateArg::Int(h as i32)),
+        ("TG", TemplateArg::Int(tg as i32)),
+        ("REGS", TemplateArg::Bool(regs)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, batch_length, queries, h],
+        dtype: DType::F32,
+    }];
+    spec
+}
+
+// ---------------------------------------------------------------------------
+// General lane (apxinf native/ bare bodies). Contracts read from apxinf's
+// actual call sites; see kernels/gpu/README.md. Geometry is returned alongside
+// the spec because these kernels take their dispatch size from input shapes.
+// ---------------------------------------------------------------------------
+
+/// Affine Q4 group-64 transpose decode, FP16 arithmetic
+/// (`kernels/gpu/q4_transpose_decode_f16.metal`). Inputs `weight` U32
+/// `[N, K/8]`, `scales`/`biases` BF16 `[N, K/64]`; output `out` F16 `[K, rows]`
+/// (the [K, N] block at `row0`). Dispatch `grid = [K/64*256, rows/32, 1]`,
+/// `threadgroup = [256, 1, 1]`.
+pub fn q4_transpose_decode_f16(
+    n: usize,
+    k: usize,
+    row0: usize,
+    rows: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("q4_transpose_decode_f16", gpu_body!("q4_transpose_decode_f16.metal"));
+    spec.inputs = vec!["weight".into(), "scales".into(), "biases".into()];
+    spec.templates = vec![
+        ("N", TemplateArg::Int(rows as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("R0", TemplateArg::Int(row0 as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![k, rows],
+        dtype: DType::F16,
+    }];
+    let _ = n;
+    (spec, [k / 64 * 256, rows / 32, 1], [256, 1, 1])
+}
+
+/// Affine Q4 group-64 transpose decode, BF16 arithmetic widened to FP16
+/// (`kernels/gpu/q4_transpose_decode_bf16.metal`). Same contract as the FP16
+/// variant; needs `mlx_preamble.h` for `bfloat16_t`.
+pub fn q4_transpose_decode_bf16(
+    n: usize,
+    k: usize,
+    row0: usize,
+    rows: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let (mut spec, grid, tgp) = q4_transpose_decode_f16(n, k, row0, rows);
+    spec.name = "q4_transpose_decode_bf16".into();
+    spec.source = gpu_body!("q4_transpose_decode_bf16.metal").to_string();
+    spec.header = include_hdr!("mlx_preamble.h").to_string();
+    (spec, grid, tgp)
+}
+
+/// Affine Q4 row decode, FP16 scales (`kernels/gpu/q4_row_decode_f16.metal`).
+/// Inputs `weight` U32 `[N, K/8]`, `scales`/`biases` BF16 `[N, K/64]`; output
+/// `out` F16 `[N, K]`. Dispatch `grid = [N*K/8, 1, 1]`,
+/// `threadgroup = [256, 1, 1]`.
+pub fn q4_row_decode_f16(
+    n: usize,
+    k: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("q4_row_decode_f16", gpu_body!("q4_row_decode_f16.metal"));
+    spec.inputs = vec!["weight".into(), "scales".into(), "biases".into()];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![n, k],
+        dtype: DType::F16,
+    }];
+    (spec, [n * k / 8, 1, 1], [256, 1, 1])
+}
+
+/// Cast BF16 `[1, T, D]` to FP16 `[1, P, D]` and zero padded rows
+/// (`kernels/gpu/pad_rows_f16.metal`). Dispatch
+/// `grid = [P*D, 1, 1]`, `threadgroup = [256, 1, 1]`.
+pub fn pad_rows_f16(
+    t: usize,
+    d: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let padded = t.div_ceil(64) * 64;
+    let mut spec = KernelSpec::new("pad_rows_f16", gpu_body!("pad_rows_f16.metal"));
+    spec.inputs = vec!["h".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::Int(t as i32)),
+        ("D", TemplateArg::Int(d as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, padded, d],
+        dtype: DType::F16,
+    }];
+    (spec, [padded * d, 1, 1], [256, 1, 1])
+}
+
+/// FP16 gate GEMM with SwiGLU epilogue (`kernels/gpu/f16_gate_swiglu.metal`).
+/// Inputs `x` F16 `[1, P, K]`, `weight` F16 `[N, K]`, `up` F16 `[1, P, N]`,
+/// `iterations` I32 `[1] = K/32`; output `out` F16 `[1, P, N]`. Dispatch
+/// `grid = [N, P/64*4, 1]`, `threadgroup = [32, 4, 1]`.
+pub fn f16_gate_swiglu(
+    k: usize,
+    n: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("f16_gate_swiglu", gpu_body!("f16_gate_swiglu.metal"));
+    spec.header = include_hdr!("mlx_complex.h").to_string()
+        + include_hdr!("steel_gate_swiglu.h");
+    spec.inputs = vec!["x".into(), "weight".into(), "up".into(), "iterations".into()];
+    spec.templates = vec![
+        ("K", TemplateArg::Int(k as i32)),
+        ("N", TemplateArg::Int(n as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, 64, n],
+        dtype: DType::F16,
+    }];
+    (spec, [n, 4, 1], [32, 4, 1])
+}
+
+/// Interleaved Q/K RMSNorm + pair RoPE
+/// (`kernels/gpu/interleaved_qk_norm_rope.metal`). Strided (reads `*_strides`
+/// on q, k, wq, wk, cos_t, sin_t). Templates `TQ`/`TK` DType plus
+/// `B`/`L`/`H`/`D` Int. Dispatch `grid = [B*L*H*32, 1, 1]`,
+/// `threadgroup = [256, 1, 1]`.
+#[allow(clippy::too_many_arguments)]
+pub fn interleaved_qk_norm_rope(
+    dtype: DType,
+    b: usize,
+    l: usize,
+    h: usize,
+    d: usize,
+) -> KernelSpec {
+    let mut spec = KernelSpec::new("interleaved_qk_norm_rope", gpu_body!("interleaved_qk_norm_rope.metal")).strided();
+    spec.inputs = vec![
+        "q".into(),
+        "k".into(),
+        "wq".into(),
+        "wk".into(),
+        "cos_t".into(),
+        "sin_t".into(),
+    ];
+    spec.templates = vec![
+        ("TQ", TemplateArg::DType(dtype)),
+        ("TK", TemplateArg::DType(dtype)),
+        ("B", TemplateArg::Int(b as i32)),
+        ("L", TemplateArg::Int(l as i32)),
+        ("H", TemplateArg::Int(h as i32)),
+        ("D", TemplateArg::Int(d as i32)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec { name: "out_q".into(), shape: vec![b, h, l, d], dtype },
+        OutputSpec { name: "out_k".into(), shape: vec![b, h, l, d], dtype },
+    ];
+    spec
+}
+
+/// One row, row4-packed down projection
+/// (`kernels/gpu/swiglu_down_m1_packed.metal`). Inputs `packed_down` BF16
+/// `[256, 3072, 4]`, `activation` BF16 `[3072]`; output `output` BF16 `[1024]`.
+/// Dispatch `grid = [2048, 1, 4]`, `threadgroup = [32, 1, 4]`.
+pub fn swiglu_down_m1_packed() -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("swiglu_down_m1_packed", gpu_body!("swiglu_down_m1_packed.metal"));
+    spec.header = include_hdr!("mlx_preamble.h").to_string();
+    spec.inputs = vec!["packed_down".into(), "activation".into()];
+    spec.output_shapes = vec![OutputSpec {
+        name: "output".into(),
+        shape: vec![1024],
+        dtype: DType::BF16,
+    }];
+    (spec, [2048, 1, 4], [32, 1, 4])
+}
+
+/// Two rows, fused gate/up projection
+/// (`kernels/gpu/swiglu_gate_up_m2.metal`). Inputs `w_gate`/`w_up` BF16
+/// `[3072, 1024]`, `x` BF16 `[1, 2, 1024]`; output `activation` BF16
+/// `[1, 2, 3072]`. Dispatch `grid = [32, 3072, 1]`,
+/// `threadgroup = [32, 4, 1]`.
+pub fn swiglu_gate_up_m2() -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("swiglu_gate_up_m2", gpu_body!("swiglu_gate_up_m2.metal"));
+    spec.header = format!(
+        "{}{}",
+        include_hdr!("mlx_preamble.h"),
+        include_hdr!("swiglu_activation.h")
+    );
+    spec.inputs = vec!["w_gate".into(), "w_up".into(), "x".into()];
+    spec.output_shapes = vec![OutputSpec {
+        name: "activation".into(),
+        shape: vec![1, 2, 3072],
+        dtype: DType::BF16,
+    }];
+    (spec, [32, 3072, 1], [32, 4, 1])
+}
+
+/// FP16 GEMM, FP32 accumulate, BF16 output (`kernels/gpu/f16_gemm_bf16.metal`).
+/// Unreferenced in apxinf's Rust; contract inferred from the body: inputs
+/// `x` F16 `[1, P, K]`, `weight` F16 `[K, N]`; output `out` BF16 `[1, T, N]`.
+/// Dispatch `grid = [N/64*128, P/64, 1]`, `threadgroup = [128, 1, 1]`.
+pub fn f16_gemm_bf16(
+    t: usize,
+    k: usize,
+    n: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let padded = t.div_ceil(64) * 64;
+    let mut spec = KernelSpec::new("f16_gemm_bf16", gpu_body!("f16_gemm_bf16.metal"));
+    spec.header = format!(
+        "{}{}",
+        include_hdr!("mlx_preamble.h"),
+        include_hdr!("simdgroup_mma.h")
+    );
+    spec.inputs = vec!["x".into(), "weight".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::Int(t as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("N", TemplateArg::Int(n as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, t, n],
+        dtype: DType::BF16,
+    }];
+    (spec, [n / 64 * 128, padded / 64, 1], [128, 1, 1])
+}
+
+/// High-half FP16 GEMM plus low-half output copy
+/// (`kernels/gpu/f16_gemm_bf16_high.metal`). Unreferenced in apxinf's Rust;
+/// contract inferred from the body: inputs `weight` F16 `[K, NW]`, `lo` BF16
+/// `[1, T, NW]`, `x` F16 `[1, P, K]`; output `out` BF16 `[1, T, N]` with
+/// `N = 2*NW`. Dispatch `grid = [NW/64*128, P/64, 1]`,
+/// `threadgroup = [128, 1, 1]`.
+pub fn f16_gemm_bf16_high(
+    t: usize,
+    k: usize,
+    nw: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let padded = t.div_ceil(64) * 64;
+    let n = nw * 2;
+    let mut spec = KernelSpec::new("f16_gemm_bf16_high", gpu_body!("f16_gemm_bf16_high.metal"));
+    spec.header = format!(
+        "{}{}",
+        include_hdr!("mlx_preamble.h"),
+        include_hdr!("simdgroup_mma.h")
+    );
+    spec.inputs = vec!["weight".into(), "lo".into(), "x".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::Int(t as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("NW", TemplateArg::Int(nw as i32)),
+        ("N", TemplateArg::Int(n as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, t, n],
+        dtype: DType::BF16,
+    }];
+    (spec, [nw / 64 * 128, padded / 64, 1], [128, 1, 1])
+}
+
+/// Steel unpipelined-K FP16 GEMM (`kernels/gpu/f16_gemm_bf16_steel.metal`).
+/// apxinf `F16Gemm::new`: inputs `x` F16 `[1, P, K]`, `weight` F16 `[K, N]`;
+/// output `out` BF16 `[1, T, N]`. Dispatch `grid = [N/64*128, P/64, 1]`,
+/// `threadgroup = [128, 1, 1]`.
+pub fn f16_gemm_bf16_steel(
+    t: usize,
+    k: usize,
+    n: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let padded = t.div_ceil(64) * 64;
+    let mut spec = KernelSpec::new("f16_gemm_bf16_steel", gpu_body!("f16_gemm_bf16_steel.metal"));
+    spec.header = format!(
+        "{}{}",
+        include_hdr!("mlx_preamble.h"),
+        include_hdr!("simdgroup_mma.h")
+    );
+    spec.inputs = vec!["x".into(), "weight".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::Int(t as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("N", TemplateArg::Int(n as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, t, n],
+        dtype: DType::BF16,
+    }];
+    (spec, [n / 64 * 128, padded / 64, 1], [128, 1, 1])
+}
+
+/// MLX class-g FP16 NN tile, low half (`kernels/gpu/f16_gemm_bf16_wn2.metal`).
+/// apxinf `SplitF16Gemm::low` prefixes the body with
+/// `constexpr int WS = N, OFF = 0;`. Inputs `x` F16 `[1, P, K]`, `weight` F16
+/// `[K, NW]`; output `out` BF16 `[1, T, NW]`. Dispatch
+/// `grid = [NW/64*64, P/64, 1]`, `threadgroup = [64, 1, 1]`.
+pub fn f16_gemm_bf16_wn2(
+    t: usize,
+    k: usize,
+    nw: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let padded = t.div_ceil(64) * 64;
+    let source = format!("    constexpr int WS = N, OFF = 0;\n{}", gpu_body!("f16_gemm_bf16_wn2.metal"));
+    let mut spec = KernelSpec::new("f16_gemm_bf16_wn2", source);
+    spec.header = format!(
+        "{}{}",
+        include_hdr!("mlx_preamble.h"),
+        include_hdr!("simdgroup_mma.h")
+    );
+    spec.inputs = vec!["x".into(), "weight".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::Int(t as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("N", TemplateArg::Int(nw as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, t, nw],
+        dtype: DType::BF16,
+    }];
+    (spec, [nw / 64 * 64, padded / 64, 1], [64, 1, 1])
+}
+
+/// High-half FP16 GEMM with low-half copy prologue
+/// (`kernels/gpu/f16_gemm_bf16_wn2_copy_low.metal`). apxinf
+/// `SplitF16Gemm::high` concatenates the copy body then
+/// `constexpr int WS = NW, OFF = NW;` then the wn2 body. Inputs `weight` F16
+/// `[K, NW]`, `lo` BF16 `[1, T, NW]`, `x` F16 `[1, P, K]`; output `out` BF16
+/// `[1, T, 2*NW]`. Dispatch `grid = [NW/64*64, P/64, 1]`,
+/// `threadgroup = [64, 1, 1]`.
+pub fn f16_gemm_bf16_wn2_copy_low(
+    t: usize,
+    k: usize,
+    nw: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let padded = t.div_ceil(64) * 64;
+    let n = nw * 2;
+    let source = format!(
+        "{}    constexpr int WS = NW, OFF = NW;\n{}",
+        gpu_body!("f16_gemm_bf16_wn2_copy_low.metal"),
+        gpu_body!("f16_gemm_bf16_wn2.metal")
+    );
+    let mut spec = KernelSpec::new("f16_gemm_bf16_wn2_copy_low", source);
+    spec.header = format!(
+        "{}{}",
+        include_hdr!("mlx_preamble.h"),
+        include_hdr!("simdgroup_mma.h")
+    );
+    spec.inputs = vec!["weight".into(), "lo".into(), "x".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::Int(t as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("NW", TemplateArg::Int(nw as i32)),
+        ("N", TemplateArg::Int(n as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, t, n],
+        dtype: DType::BF16,
+    }];
+    (spec, [nw / 64 * 64, padded / 64, 1], [64, 1, 1])
+}
+
+/// Metal 4 MPP FP16 GEMM, low half (`kernels/gpu/mpp_f16_gemm_bf16.metal`).
+/// apxinf `SplitMppF16Gemm::low` prefixes `constexpr int WS = N, OFF = 0;`.
+/// Inputs `x` F16 `[1, P, K]`, `weight` F16 `[K, NW]`; output `out` BF16
+/// `[1, T, NW]`. Dispatch `grid = [NW/64*128, P/64, 1]`,
+/// `threadgroup = [128, 1, 1]`. Reads `x_shape`, so the wrapper injects the
+/// `x_shape` metadata binding.
+pub fn mpp_f16_gemm_bf16(
+    t: usize,
+    k: usize,
+    n: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let padded = t.div_ceil(64) * 64;
+    let source = format!("    constexpr int WS = N, OFF = 0;\n{}", gpu_body!("mpp_f16_gemm_bf16.metal"));
+    let mut spec = KernelSpec::new("mpp_f16_gemm_bf16", source);
+    spec.header = format!(
+        "{}{}",
+        include_hdr!("mlx_preamble.h"),
+        include_hdr!("metal_tensor_mpp.h")
+    );
+    spec.inputs = vec!["x".into(), "weight".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::Int(t as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("N", TemplateArg::Int(n as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, t, n],
+        dtype: DType::BF16,
+    }];
+    (spec, [n / 64 * 128, padded / 64, 1], [128, 1, 1])
+}
+
+/// Metal 4 MPP FP16 GEMM high half with low-half copy prologue
+/// (`kernels/gpu/mpp_f16_gemm_bf16_copy_low.metal`). apxinf
+/// `SplitMppF16Gemm::high` concatenates the copy body then
+/// `constexpr int WS = NW, OFF = NW;` then the mpp body. Inputs `weight` F16
+/// `[K, NW]`, `lo` BF16 `[1, T, NW]`, `x` F16 `[1, P, K]`; output `out` BF16
+/// `[1, T, 2*NW]`. Dispatch `grid = [NW/64*128, P/64, 1]`,
+/// `threadgroup = [128, 1, 1]`.
+pub fn mpp_f16_gemm_bf16_copy_low(
+    t: usize,
+    k: usize,
+    nw: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let padded = t.div_ceil(64) * 64;
+    let n = nw * 2;
+    let source = format!(
+        "{}    constexpr int WS = NW, OFF = NW;\n{}",
+        gpu_body!("mpp_f16_gemm_bf16_copy_low.metal"),
+        gpu_body!("mpp_f16_gemm_bf16.metal")
+    );
+    let mut spec = KernelSpec::new("mpp_f16_gemm_bf16_copy_low", source);
+    spec.header = format!(
+        "{}{}",
+        include_hdr!("mlx_preamble.h"),
+        include_hdr!("metal_tensor_mpp.h")
+    );
+    spec.inputs = vec!["weight".into(), "lo".into(), "x".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::Int(t as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("NW", TemplateArg::Int(nw as i32)),
+        ("N", TemplateArg::Int(n as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, t, n],
+        dtype: DType::BF16,
+    }];
+    (spec, [nw / 64 * 128, padded / 64, 1], [128, 1, 1])
+}

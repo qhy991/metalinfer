@@ -1,0 +1,12 @@
+    uint gid = thread_position_in_grid.x;
+    uint hsh = gid * 2654435761u + 0x9e3779b9u;
+    hsh ^= hsh >> 15; hsh *= 2246822519u; hsh ^= hsh >> 13;
+    float x = (float(hsh & 0xffffu) / 65536.0f - 0.5f) * metal::exp2(float(int((hsh >> 16) % 40u)) - 20.0f);
+    float s0 = simd_sum(x);
+    float b = x;
+    b = b + simd_shuffle_xor(b, 1);
+    b = b + simd_shuffle_xor(b, 2);
+    b = b + simd_shuffle_xor(b, 4);
+    b = b + simd_shuffle_xor(b, 8);
+    b = b + simd_shuffle_xor(b, 16);
+    out[gid] = (as_type<uint>(s0) == as_type<uint>(b)) ? 0 : 1;

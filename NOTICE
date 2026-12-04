@@ -178,3 +178,20 @@ SwiGLU epilogue structure derives from Apple MLX 0.32.3/0.32.4
 (Copyright (c) 2023-2024 Apple Inc., MIT License); the EngineTailor
 adaptation is MIT, Copyright 2026 Haiyan Qin; interleaved_qk_norm_rope
 adapts mflux revision f0bf9cf0 (MIT, Copyright 2026 Filip Strand).
+
+The inkling2 loop_glue fusion set extracted on 2026-12-04 (conv_fused,
+prefill_dynamic_conv, prefill_mix_head, prefill_mix_head_opt, prefill_mix_tail,
+prefill_mix_tail_rms, prefill_gate_out, l2_clip_fused, rms_fused) and the
+attention extras (nax_full_attention, xattn_xr_probe, xattn_pass2_gate,
+attn_res) come from ApxInf PR #271 head 627cf094. Apache-2.0. nax_full_attention
+is header-only: kernels/include/steel_attn_nax.h inlines MLX 0.32.4
+mlx/backend/metal/kernels/steel/attn/nax.h and steel/utils.h
+(Copyright (c) 2023-2024 Apple Inc., MIT License), and kernels/include/nax_kernel.h
+and nax_kernel_body.h hold apxinf's NAX_KERNEL_FN and NAX_BODY.
+
+The general-lane compilation repairs on 2026-12-04 added
+kernels/include/mlx_complex.h, an inlining of MLX 0.32.4
+mlx/backend/metal/kernels/complex.h (with its quoted bf16.h dependency
+expanded), so f16_gate_swiglu and the Steel GEMM bodies resolve
+complex64_t and bfloat16_t outside MLX's implicit preamble.
+Copyright (c) 2023 Apple Inc. MIT License.

@@ -1,13 +1,18 @@
 """Extract Tier-1 Inkling-2 MSL kernels and headers from an apxinf git revision.
 
 Usage:
-    python3 tools/extract_apxinf_inkling2.py <apxinf_repo> <git_rev> <metalinfer_root>
+    python3 tools/extract_apxinf_inkling2.py <apxinf_repo> <git_rev> <metalinfer_root> [mlx_include_root]
 
 Reads `crates/apxinf-mlx/src/*.rs` from `<git_rev>` via `git show` and writes
 static `.h` headers under `kernels/include/` and `.metal` kernel bodies under
 `kernels/gpu/`. Exact `&str` const bodies are copied verbatim. Bodies built by
 Rust `format!` or `.replace` assembly are reassembled by this tool, mirroring
 the apxinf construction.
+
+`[mlx_include_root]` points at an MLX 0.32.4 `include/` tree (containing
+`mlx/backend/metal/kernels/steel/`). It is only used to reproduce apxinf's
+`build.rs inline_header()` for the NAX full-attention kernel. The other
+kernel families need no MLX headers.
 """
 
 import pathlib
@@ -26,6 +31,135 @@ def git_show(repo: pathlib.Path, rev: str, relpath: str) -> str:
     return res.stdout
 
 
+def inline_mlx_header(include_root: pathlib.Path, rel: str) -> str:
+    """Reproduce apxinf `build.rs` `inline_header()`: expand quoted includes.
+
+    Reads `include_root/rel`, skips `#pragma once`, and recursively inlines
+    every `"..."` include. Angle-bracket includes are left for the Metal
+    compiler. Includes already visited are skipped, so diamond includes do
+    not duplicate text.
+    """
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def walk(path_rel: str) -> None:
+        if path_rel in seen:
+            return
+        seen.add(path_rel)
+        path = include_root / path_rel
+        if not path.is_file():
+            raise ValueError(f"MLX header not found: {path}")
+        for line in path.read_text(encoding="utf-8").splitlines():
+            trimmed = line.strip()
+            if trimmed == "#pragma once":
+                continue
+            if trimmed.startswith("#include"):
+                rest = trimmed[len("#include"):].strip()
+                if len(rest) >= 2 and rest[0] == '"' and rest[-1] == '"':
+                    walk(rest[1:-1])
+                    continue
+            out.append(line)
+
+    walk(rel)
+    return "\n".join(out) + "\n"
+
+
+def extract_build_attn_res_source(blocks: int, regs: bool) -> str:
+    """Reproduce apxinf's `build_attn_res_source(blocks, regs)` format! assembly."""
+    srcs = [f"b{i}" for i in range(blocks)] + ["p"]
+    ns = len(srcs)
+    loads = "\n".join(
+        f"        float s{i} = {name}[base + h];" for i, name in enumerate(srcs)
+    )
+    dots = "\n".join(
+        f"        acc[{i} * Q + qi] += s{i} * qv;" for i in range(ns)
+    )
+    mix = " + ".join(f"w[{i} * Q + qi] * s{i}" for i in range(ns))
+    if regs:
+        ld = "\n".join(
+            f"        sv[{i}][j] = {name}[base + h];" for i, name in enumerate(srcs)
+        )
+        sreg = "\n".join(f"        float s{i} = sv[{i}][j];" for i in range(ns))
+        phase1 = (
+            f"    constexpr uint HI = H / TG;\n"
+            f"    float sv[NS][HI];\n"
+            f"    float qq[Q][HI];\n"
+            f"    for (uint j = 0; j < HI; ++j) {{\n"
+            f"        uint h = tid + j * TG;\n"
+            f"{ld}\n"
+            f"        for (uint qi = 0; qi < Q; ++qi) qq[qi][j] = query[qi * H + h];\n"
+            f"    }}\n"
+            f"    for (uint j = 0; j < HI; ++j) {{\n"
+            f"{sreg}\n"
+            f"        for (uint qi = 0; qi < Q; ++qi) {{\n"
+            f"            float qv = qq[qi][j];\n"
+            f"{dots}\n"
+            f"        }}\n"
+            f"    }}"
+        )
+        phase2 = (
+            f"    for (uint j = 0; j < HI; ++j) {{\n"
+            f"        uint h = tid + j * TG;\n"
+            f"{sreg}\n"
+            f"        for (uint qi = 0; qi < Q; ++qi) {{\n"
+            f"            out[((size_t)row * Q + qi) * H + h] = {mix};\n"
+            f"        }}\n"
+            f"    }}"
+        )
+    else:
+        phase1 = (
+            f"    for (uint h = tid; h < H; h += TG) {{\n"
+            f"{loads}\n"
+            f"        for (uint qi = 0; qi < Q; ++qi) {{\n"
+            f"            float qv = query[qi * H + h];\n"
+            f"{dots}\n"
+            f"        }}\n"
+            f"    }}"
+        )
+        phase2 = (
+            f"    for (uint h = tid; h < H; h += TG) {{\n"
+            f"{loads}\n"
+            f"        for (uint qi = 0; qi < Q; ++qi) {{\n"
+            f"            out[((size_t)row * Q + qi) * H + h] = {mix};\n"
+            f"        }}\n"
+            f"    }}"
+        )
+    return (
+        f"    constexpr uint NS = {ns};\n"
+        f"    uint row = threadgroup_position_in_grid.x;\n"
+        f"    uint tid = thread_position_in_threadgroup.x;\n"
+        f"    uint lane = thread_index_in_simdgroup;\n"
+        f"    uint sg = simdgroup_index_in_threadgroup;\n"
+        f"    size_t base = (size_t)row * H;\n"
+        f"    float acc[NS * Q];\n"
+        f"    for (uint i = 0; i < NS * Q; ++i) acc[i] = 0.0f;\n"
+        f"{phase1}\n"
+        f"    threadgroup float red[NS * Q][TG / 32];\n"
+        f"    for (uint i = 0; i < NS * Q; ++i) {{\n"
+        f"        float v = simd_sum(acc[i]);\n"
+        f"        if (lane == 0) red[i][sg] = v;\n"
+        f"    }}\n"
+        f"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        f"    float w[NS * Q];\n"
+        f"    for (uint i = 0; i < NS * Q; ++i) {{\n"
+        f"        float t = 0.0f;\n"
+        f"        for (uint j = 0; j < TG / 32; ++j) t += red[i][j];\n"
+        f"        w[i] = t * scale[0];\n"
+        f"    }}\n"
+        f"    for (uint qi = 0; qi < Q; ++qi) {{\n"
+        f"        float m = -INFINITY;\n"
+        f"        for (uint n = 0; n < NS; ++n) m = max(m, w[n * Q + qi]);\n"
+        f"        float z = 0.0f;\n"
+        f"        for (uint n = 0; n < NS; ++n) {{\n"
+        f"            w[n * Q + qi] = metal::exp(w[n * Q + qi] - m);\n"
+        f"            z += w[n * Q + qi];\n"
+        f"        }}\n"
+        f"        for (uint n = 0; n < NS; ++n) w[n * Q + qi] /= z;\n"
+        f"    }}\n"
+        f"{phase2}\n"
+    )
+
+
 def extract_const_raw_str(src: str, const_name: str, after: str | None = None) -> str:
     haystack = src
     if after is not None:
@@ -40,7 +174,11 @@ def extract_const_raw_str(src: str, const_name: str, after: str | None = None) -
     m = pat.search(haystack)
     if not m:
         raise ValueError(f"const {const_name!r} not found")
-    return m.group(2).lstrip("\n")
+    body = m.group(2).lstrip("\n")
+    # A greedy match would swallow every later const in the file. Guard that.
+    if "const " in body and body.count("\n") > 400:
+        raise ValueError(f"const {const_name!r} matched past its closing delimiter")
+    return body
 
 
 def build_slot_m4_lut_header(tile_qmv_header: str) -> str:
@@ -297,12 +435,13 @@ def build_slot_m4_qmv_source(with_swiglu: bool) -> str:
 
 
 def main() -> int:
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in (4, 5):
         print(__doc__)
         return 2
     repo = pathlib.Path(sys.argv[1])
     rev = sys.argv[2]
     dest_root = pathlib.Path(sys.argv[3])
+    mlx_include = pathlib.Path(sys.argv[4]) if len(sys.argv) == 5 else None
     inc_dir = dest_root / "kernels" / "include"
     gpu_dir = dest_root / "kernels" / "gpu"
     inc_dir.mkdir(parents=True, exist_ok=True)
@@ -313,6 +452,19 @@ def main() -> int:
     attn_rs = git_show(repo, rev, "crates/apxinf-mlx/src/banded_attn.rs")
     loop_rs = git_show(repo, rev, "crates/apxinf-mlx/src/loop_glue.rs")
 
+    # Loop-glue prefill/decode fusion set and attention extras (verbatim consts).
+    conv_fused = extract_const_raw_str(loop_rs, "CONVF_SOURCE")
+    prefill_dynamic_conv = extract_const_raw_str(loop_rs, "PREFILL_DYNAMIC_CONV_SOURCE")
+    prefill_mix_head = extract_const_raw_str(loop_rs, "PREFILL_MIX_HEAD_SOURCE")
+    prefill_mix_head_opt = extract_const_raw_str(loop_rs, "PREFILL_MIX_HEAD_OPT_SOURCE")
+    prefill_mix_tail = extract_const_raw_str(loop_rs, "PREFILL_MIX_TAIL_SOURCE")
+    prefill_mix_tail_rms = extract_const_raw_str(loop_rs, "PREFILL_MIX_TAIL_RMS_SOURCE")
+    prefill_gate_out = extract_const_raw_str(loop_rs, "PREFILL_GATE_OUT_SOURCE")
+    mix_tail_rms_header = extract_const_raw_str(loop_rs, "PREFILL_MIX_TAIL_RMS_HEADER")
+    xattn_xr_probe = extract_const_raw_str(attn_rs, "XATTN_XR_PROBE")
+    l2_clip_fused = extract_const_raw_str(loop_rs, "L2_CLIP_SOURCE")
+    rms_fused = extract_const_raw_str(loop_rs, "RMS_SOURCE")
+
     # 1. Headers
     tile_qmv_header = extract_const_raw_str(moe_rs, "TILE_QMV_HEADER")
     gumbel_header = extract_const_raw_str(gemv_rs, "GUMBEL_HEADER")
@@ -322,6 +474,7 @@ def main() -> int:
     headers = {
         "moe_slot_m4_lut.h": build_slot_m4_lut_header(tile_qmv_header),
         "gumbel_splitmix64.h": argmax_better.rstrip("\n") + "\n\n" + gumbel_header.rstrip("\n") + "\n",
+        "mix_tail_rms.h": mix_tail_rms_header,
         "limits.h": (
             "template <typename T>\n"
             "struct Limits;\n\n"
@@ -335,6 +488,27 @@ def main() -> int:
             "};\n"
         ),
     }
+
+    # NAX full attention: inline the MLX 0.32.4 steel headers exactly as
+    # apxinf's build.rs inline_header(), then emit NAX_KERNEL_FN + NAX_BODY.
+    # Requires an MLX 0.32.4 include/ tree as arg 5.
+    nax_body = extract_const_raw_str(attn_rs, "NAX_BODY")
+    if mlx_include is not None:
+        steel_nax = inline_mlx_header(
+            mlx_include, "mlx/backend/metal/kernels/steel/attn/nax.h"
+        )
+        steel_utils = inline_mlx_header(
+            mlx_include, "mlx/backend/metal/kernels/steel/utils.h"
+        )
+        headers["steel_attn_nax.h"] = steel_nax + steel_utils
+        nax_fn = extract_const_raw_str(attn_rs, "NAX_KERNEL_FN")
+        # NAX_KERNEL_FN is a bare namespace definition. NAX_BODY is the call
+        # site that apxinf splices into the `[[kernel]]` wrapper. Both belong
+        # in the shared header so the body file stays a single call site.
+        headers["nax_kernel.h"] = nax_fn
+        headers["nax_kernel_body.h"] = nax_body
+    else:
+        print("skip NAX: pass an MLX 0.32.4 include/ root as arg 5")
 
     # 2. MoE slot_m4 kernels
     slot_plan_m4 = extract_const_raw_str(moe_rs, "SLOT_PLAN_M4_SOURCE")
@@ -387,6 +561,32 @@ def main() -> int:
         "    const device T* mp = maxs + q_offset * BLOCKS;\n",
         1,
     )
+
+    # xattn_pass2_gate: pass2 with the final store replaced by the
+    # sigmoid-gate epilogue (same .replace pair apxinf uses).
+    _op_decl = "    device T* op = out + q_offset * D + simd_gid * elem_per_thread;\n"
+    _old_write = """    if (simd_lid == 0) {
+      for (int i = 0; i < elem_per_thread; i++) {
+        op[i] = static_cast<T>(o[i]);
+      }
+    }
+"""
+    _new_write = """    if (simd_lid == 0) {
+      const int hh = q_offset / L;
+      const int rr = q_offset - hh * L;
+      for (int i = 0; i < elem_per_thread; i++) {
+        const int c = hh * D + simd_gid * elem_per_thread + i;
+        const float ov = static_cast<float>(static_cast<T>(o[i]));
+        const float gv = static_cast<float>(gate[rr * gate_strides[1] + c * gate_strides[2]]);
+        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
+        const float sg = (gv < 0) ? y : 1.0f - y;
+        out[rr * (HQ * D) + c] = static_cast<GT>(ov * sg);
+      }
+    }
+"""
+    if xattn_pass2.count(_op_decl) != 1 or xattn_pass2.count(_old_write) != 1:
+        raise ValueError("xattn_pass2_gate replace anchors not unique")
+    xattn_pass2_gate = xattn_pass2.replace(_op_decl, "", 1).replace(_old_write, _new_write, 1)
 
     # 5. Deterministic GPU Gumbel-Max speculative sampling family
     value_expr = (
@@ -669,6 +869,18 @@ def main() -> int:
         "loopmix_down.metal": loopmix_down,
         "loopmix_down_perm.metal": loopmix_down_perm,
         "loopmix_gates.metal": loopmix_gates,
+        "conv_fused.metal": conv_fused,
+        "prefill_dynamic_conv.metal": prefill_dynamic_conv,
+        "prefill_mix_head.metal": prefill_mix_head,
+        "prefill_mix_head_opt.metal": prefill_mix_head_opt,
+        "prefill_mix_tail.metal": prefill_mix_tail,
+        "prefill_mix_tail_rms.metal": prefill_mix_tail_rms,
+        "prefill_gate_out.metal": prefill_gate_out,
+        "l2_clip_fused.metal": l2_clip_fused,
+        "rms_fused.metal": rms_fused,
+        "xattn_xr_probe.metal": xattn_xr_probe,
+        "xattn_pass2_gate.metal": xattn_pass2_gate,
+        "attn_res.metal": extract_build_attn_res_source(2, False),
     }
 
     for name, body in headers.items():

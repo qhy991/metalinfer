@@ -159,15 +159,6 @@ Closed on 2026-12-04 (extracted, specs, and compile-verified):
   `q4_transpose_decode_f16`, plus `steel_gate_swiglu.h`. All byte identical
   to apxinf `native/`.
 
-Still pending extraction:
-
-- `nax_full_attention`: `NAX_KERNEL_FN` (namespace) + `NAX_BODY`, needs the
-  MLX 0.32.4 `steel/attn/nax.h` and `steel/utils.h` headers inlined.
-- Remaining `loop_glue` prefill/decode fusion set (the conv_fused and
-  epilogue families assembled from `CONVF_SOURCE` and friends).
-
-Closed on 2026-12-04 (extracted, specs, and compile-verified):
-
 - `markov_argmax_p1`, `markov_argmax_p2`: verbatim `SRC` consts inside
   `markov_argmax_prob`.
 - `loopmix_gemv_t`: verbatim `LOOPMIX_GEMV_T_SOURCE`.
@@ -182,7 +173,23 @@ Closed on 2026-12-04 (extracted, specs, and compile-verified):
   `bfloat`, `TM = 1`.
 - `gather_qmv_tile_swiglu`: `TILE_QMV_SOURCE` with the final store replaced by
   the softcapped SwiGLU epilogue, same `.replace` pair as apxinf.
+- `nax_full_attention`: `NAX_KERNEL_FN` (namespace) + `NAX_BODY`. The
+  MLX 0.32.4 `steel/attn/nax.h` and `steel/utils.h` headers are inlined into
+  `kernels/include/steel_attn_nax.h`. Header-only, no `.metal` file.
+- `loop_glue` prefill/decode fusion set: `conv_fused` (`CONVF_SOURCE`, three
+  `mode` arms), `prefill_dynamic_conv`, `prefill_mix_head`,
+  `prefill_mix_head_opt`, `prefill_mix_tail`, `prefill_mix_tail_rms`,
+  `prefill_gate_out` (all verbatim consts), plus `l2_clip_fused`
+  (`L2_CLIP_SOURCE`) and `rms_fused` (`RMS_SOURCE`).
+- Attention extras: `xattn_xr_probe` (`XATTN_XR_PROBE`),
+  `xattn_pass2_gate` (`xattn_pass2` with the sigmoid-gate store replacement),
+  `attn_res` (`build_attn_res_source(blocks, regs)` format! assembly, `p` +
+  `b0..b{n-1}` inputs, two-phase softmax).
 
-Until every gap above is closed, do not describe this repo as containing the
-full apxinf Metal backend. Kernels already present are byte-identical to the
-apxinf `#271` head at the pinned revisions.
+All compile-verified in
+`tests/inkling2_compile.rs::all_remaining_apxinf_loop_glue_and_attn_kernels_compile`.
+This closes every verbatim and single-template `MetalKernel::new` call site in
+the apxinf #271 head. Remaining work is `MetalKernel::new_strided` call sites
+and multi-template `format!` generators (dynamic grid/K/epilogue combinations
+per layer), which are parameterized by the specs above rather than extracted as
+fixed sources.

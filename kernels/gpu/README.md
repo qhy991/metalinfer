@@ -75,6 +75,26 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | `mpp_f16_gemm_bf16_copy_low.metal` | apxinf | 128-thread high-half prologue copying low output into `[0, NW)` |
 | `rmsnorm_bf16.metal` | this repo | Baseline arm, BF16 RMSNorm with weight, 256 threads, bit-exact vs `packed_residual_rmsnorm` |
 | `add_bf16.metal` | this repo | Baseline arm, elementwise BF16 add |
+| `conv_fused.metal` | apxinf (#271) | Fused causal conv + epilogue, modes `None`/`ResidualStart`/`ResidualOut`, static or dynamic K |
+| `prefill_dynamic_conv.metal` | apxinf (#271) | Dynamic-K prefill causal conv, strided, no-FMA |
+| `prefill_mix_head.metal` | apxinf (#271) | Prefill mix head, BF16 output |
+| `prefill_mix_head_opt.metal` | apxinf (#271) | Optimized mix head, optional `DEDUP_X` |
+| `prefill_mix_tail.metal` | apxinf (#271) | Prefill mix tail with head mixing, no-FMA |
+| `prefill_mix_tail_rms.metal` | apxinf (#271) | Mix tail with fused RMSNorm, optional multi-weight |
+| `prefill_gate_out.metal` | apxinf (#271) | Prefill gate output epilogue, no-FMA |
+| `l2_clip_fused.metal` | apxinf (#271) | Fused L2-norm clip attention epilogue, `HAS_TAU` |
+| `rms_fused.metal` | apxinf (#271) | Fused RMSNorm attention epilogue, optional weight |
+| `xattn_xr_probe.metal` | apxinf (#271) | Cross-attention XR probe |
+| `xattn_pass2_gate.metal` | apxinf (#271) | Verify attention pass 2 with sigmoid-gate store |
+| `attn_res.metal` | apxinf (#271) | Attention-residual mix, two-phase softmax over blocks, `REGS` variant |
+
+## NAX full attention
+
+`nax_full_attention` is header-only. There is no `nax_full_attention.metal`.
+The kernel body is the `inkling2_nax` namespace (`kernels/include/nax_kernel.h`)
+plus the `NAX_BODY` call site (`kernels/include/nax_kernel_body.h`). The
+banded-attention template comes from MLX 0.32.4 `steel/attn/nax.h` and
+`steel/utils.h`, inlined into `kernels/include/steel_attn_nax.h`.
 
 ## Shape driven geometry
 
@@ -87,6 +107,10 @@ two at most 32 that does not exceed `L`.
 
 `flash_source` uses `grid = [((L + 31) / 32) * 128, HQ, B]` and
 `threadgroup = [128, 1, 1]`. Its `dims` input is `[L, S, left_padding...]`.
+
+`conv_fused` uses `grid = [C, L, 1]` and `threadgroup = [min(C, 256), 1, 1]`.
+Its `mode` template selects the epilogue: `0` outputs `T` directly, `1`
+outputs F32 residual start, `2` adds residual and casts to output dtype.
 
 ## MPP headers
 

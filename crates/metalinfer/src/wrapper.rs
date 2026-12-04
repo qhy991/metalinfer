@@ -11,10 +11,6 @@
 
 use crate::{KernelSpec, TemplateArg, Tensor};
 
-/// Inputs with fewer elements are passed in the constant address space.
-/// Matches MLX's `max_constant_array_size`.
-const MAX_CONSTANT_ARRAY_SIZE: usize = 8;
-
 /// Built-in Metal attributes that the wrapper may inject. The value is the MSL
 /// type of the attribute.
 const BUILTIN_ATTRIBUTES: &[(&str, &str)] = &[
@@ -126,11 +122,12 @@ pub fn build(spec: &KernelSpec, inputs: &[Tensor], outputs: &[Tensor]) -> crate:
     let mut bindings = Vec::new();
     let mut buffer = 0usize;
     for (input_idx, (name, tensor)) in spec.inputs.iter().zip(inputs).enumerate() {
-        let location = if tensor.elements() < MAX_CONSTANT_ARRAY_SIZE {
-            "constant"
-        } else {
-            "device"
-        };
+        // Always bind input data in the `device` address space. MLX's
+        // constant-array optimization (small tensors in `constant`) cannot
+        // work here: launcher.encode() always calls set_buffer(), and Metal
+        // rejects a buffer-backed pointer declared `constant`. apxinf's
+        // MetalKernel passes every input as `device`.
+        let location = "device";
         let dtype = tensor.dtype.msl_name();
         let reference = if tensor.shape.is_empty() { "&" } else { "*" };
         source.push_str(&format!(
