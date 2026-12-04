@@ -1,4 +1,4 @@
-# metal-kernels
+# MetalInfer
 
 High-performance inference kernels for Apple Silicon GPU and the Apple Neural
 Engine (ANE) — a standalone Metal kernel library and paired-benchmark suite
@@ -65,15 +65,15 @@ See `evidence/inkling2.md` and `evidence/minimax-h3.md`.
 cargo test --workspace
 
 # List registered kernels and lanes
-cargo run --release -p metal-kernels-bench -- list
+cargo run --release -p metalinfer-bench -- list
 
 # Run a correctness gate against a host reference
-cargo run --release -p metal-kernels-bench -- gate multirow_gemv_qkv3
-cargo run --release -p metal-kernels-bench -- gate sample_topkp_collect
-cargo run --release -p metal-kernels-bench -- gate xattn_verify
+cargo run --release -p metalinfer-bench -- gate multirow_gemv_qkv3
+cargo run --release -p metalinfer-bench -- gate sample_topkp_collect
+cargo run --release -p metalinfer-bench -- gate xattn_verify
 
 # Run a paired ABBA GPU-timestamp benchmark and write a receipt
-cargo run --release -p metal-kernels-bench -- bench multirow_gemv_qkv3
+cargo run --release -p metalinfer-bench -- bench multirow_gemv_qkv3
 ```
 
 ## Design
@@ -95,8 +95,8 @@ tied to one engine's model.
 ## Layout
 
 ```
-crates/metal-kernels/       host library: device, launcher, specs
-crates/metal-kernels-bench/  bench binary and correctness gates
+crates/metalinfer/          host library: device, launcher, specs
+crates/metalinfer-bench/    bench binary and correctness gates
 kernels/gpu/                 MSL shaders for the GPU
 kernels/ane/                 MSL shaders for the GPU to ANE handoff
 kernels/include/             headers shared by shaders

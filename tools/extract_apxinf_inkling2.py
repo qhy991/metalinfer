@@ -1,7 +1,7 @@
 """Extract Tier-1 Inkling-2 MSL kernels and headers from an apxinf git revision.
 
 Usage:
-    python3 tools/extract_apxinf_inkling2.py <apxinf_repo> <git_rev> <metal_kernels_root>
+    python3 tools/extract_apxinf_inkling2.py <apxinf_repo> <git_rev> <metalinfer_root>
 
 Reads `crates/apxinf-mlx/src/{moe_qmv,exact_gemv,banded_attn}.rs` from `<git_rev>`
 via `git show` and writes static `.h` headers under `kernels/include/` and `.metal`

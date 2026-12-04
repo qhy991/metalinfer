@@ -4,9 +4,9 @@
 //! compilation only — zero GPU dispatches), so it is safe to run even while the
 //! GPU is busy with other workloads.
 
-use metal_kernels::specs;
-use metal_kernels::wrapper::{self, Binding};
-use metal_kernels::{DType, Launcher, Tensor};
+use metalinfer::specs;
+use metalinfer::wrapper::{self, Binding};
+use metalinfer::{DType, Launcher, Tensor};
 
 fn alloc(launcher: &Launcher, shape: &[usize], dtype: DType) -> Tensor {
     Tensor::allocate(launcher.device().device(), shape, dtype).expect("allocate tensor")

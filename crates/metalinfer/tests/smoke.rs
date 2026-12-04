@@ -1,7 +1,7 @@
 //! End to end smoke test: compile a real kernel through the raw Metal
 //! launcher and compare against a host reference bit for bit.
 
-use metal_kernels::{DType, Device, KernelSpec, Launcher, TemplateArg, Tensor};
+use metalinfer::{DType, Device, KernelSpec, Launcher, TemplateArg, Tensor};
 
 const CONV: &str = include_str!("../../../kernels/gpu/causal_depthwise_conv.metal");
 
@@ -67,7 +67,7 @@ fn causal_depthwise_conv_matches_host() {
         "length".to_string(),
         "kernel_size".to_string(),
     ];
-    spec.output_shapes = vec![metal_kernels::OutputSpec {
+    spec.output_shapes = vec![metalinfer::OutputSpec {
         name: "out".to_string(),
         shape: vec![1, length, channels],
         dtype: DType::BF16,

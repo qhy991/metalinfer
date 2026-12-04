@@ -117,7 +117,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "metal-kernels"
+name = "metalinfer"
 version = "0.1.0"
 dependencies = [
  "metal",
@@ -127,11 +127,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "metal-kernels-bench"
+name = "metalinfer-bench"
 version = "0.1.0"
 dependencies = [
  "metal",
- "metal-kernels",
+ "metalinfer",
  "serde",
  "serde_json",
 ]

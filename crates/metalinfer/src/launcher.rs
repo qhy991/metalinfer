@@ -68,7 +68,7 @@ impl Launcher {
     }
 
     fn compile_source(&self, source: &str, entry: &str, name: &str) -> Result<metal::ComputePipelineState> {
-        if std::env::var_os("METAL_KERNELS_DUMP_SOURCE").is_some() {
+        if std::env::var_os("METALINFER_DUMP_SOURCE").is_some() {
             eprintln!("=== entry: {entry} ===\n{source}");
         }
         let options = metal::CompileOptions::new();
@@ -128,7 +128,7 @@ impl Launcher {
         encoder.set_compute_pipeline_state(&launch.pipeline);
 
         let mut buffer = 0usize;
-        if std::env::var_os("METAL_KERNELS_TRACE_BINDING").is_some() {
+        if std::env::var_os("METALINFER_TRACE_BINDING").is_some() {
             eprintln!(
                 "encode: bindings={} inputs={} outputs={}",
                 launch.built.bindings.len(),
@@ -140,7 +140,7 @@ impl Launcher {
             match binding {
                 Binding::InputData(idx) => {
                     let tensor = &inputs[idx];
-                    if std::env::var_os("METAL_KERNELS_TRACE_BINDING").is_some() {
+                    if std::env::var_os("METALINFER_TRACE_BINDING").is_some() {
                         let ptr = metal::foreign_types::ForeignType::as_ptr(&tensor.buffer);
                         eprintln!("iter={i} binding={binding:?} buf_idx={buffer} ptr={ptr:?}");
                     }
@@ -178,7 +178,7 @@ impl Launcher {
                 }
                 Binding::OutputData(idx) => {
                     let tensor = &outputs[idx];
-                    if std::env::var_os("METAL_KERNELS_TRACE_BINDING").is_some() {
+                    if std::env::var_os("METALINFER_TRACE_BINDING").is_some() {
                         let ptr = metal::foreign_types::ForeignType::as_ptr(&tensor.buffer);
                         eprintln!("iter={i} binding={binding:?} buf_idx={buffer} ptr={ptr:?}");
                     }

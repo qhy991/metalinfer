@@ -40,6 +40,6 @@ upstream file is the reference for what changed.
 ## How this sits in the repo
 
 The shaders are self-contained. The host in `h3_gpu.m` is the launch contract.
-A `metal-kernels` spec can drive these kernels, but the host is the authority
+A `metalinfer` spec can drive these kernels, but the host is the authority
 on geometry and buffer layout for each of the roughly 100 entry points. Do not
 re-derive geometry from the shader bodies when the host already states it.

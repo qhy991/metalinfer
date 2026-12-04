@@ -58,8 +58,8 @@ the lane these kernels belong to, not the kernels in isolation.
 Extracted from ApxInf PR `#270` (`a4a60e53`) and PR `#271` (`627cf094`) via
 `tools/extract_apxinf_inkling2.py`. All 16 kernel bodies and 3 shared headers
 (`kernels/include/{moe_slot_m4_lut,gumbel_splitmix64,limits}.h`) compile to
-native `MTLComputePipelineState` pipelines through `crates/metal-kernels`
-without MLX (`crates/metal-kernels/tests/inkling2_compile.rs`).
+native `MTLComputePipelineState` pipelines through `crates/metalinfer`
+without MLX (`crates/metalinfer/tests/inkling2_compile.rs`).
 
 ### Kernel Groups
 
@@ -95,7 +95,7 @@ without MLX (`crates/metal-kernels/tests/inkling2_compile.rs`).
     (~2x vs ~80 tok/s 1-token sync fallback), 100% token-for-token exact match
     on `T=0.7`, `T=0.7 + top_p=0.95`, and `T=1.0 + top_k=40 + top_p=0.95`.
 - **Per-kernel gates & paired ABBA receipts (verified on `applegpu_g17d`)**:
-  - All 7 registered correctness gates pass on `applegpu_g17d` (`metal-kernels-bench gate <name>`):
+  - All 7 registered correctness gates pass on `applegpu_g17d` (`metalinfer-bench gate <name>`):
     - `moe_slot_plan_m4`: `E=64 NP=32 slots=25`, bit exact
     - `multirow_gemv_bf16`: `4x256->128`, `max_abs=0.003880`
     - `multirow_gemv_qkv3`: `4x256->256`, `max_abs=0.003865`

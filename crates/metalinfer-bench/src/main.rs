@@ -1,18 +1,18 @@
-//! Correctness gates and paired timing for `metal-kernels`.
+//! Correctness gates and paired timing for `metalinfer`.
 //!
 //! Usage:
 //!
 //! ```text
-//! metal-kernels-bench gate <kernel>   # run a kernel's correctness gate
-//! metal-kernels-bench bench <kernel>  # paired ABBA timing, writes a receipt
-//! metal-kernels-bench list            # list kernels with specs and evidence
+//! metalinfer-bench gate <kernel>   # run a kernel's correctness gate
+//! metalinfer-bench bench <kernel>  # paired ABBA timing, writes a receipt
+//! metalinfer-bench list            # list kernels with specs and evidence
 //! ```
 //!
 //! The `bench` command follows the contract in `doc/measure.md`: raw paired
 //! samples, exact source and environment binding, no cross-run arithmetic.
 
-use metal_kernels::specs;
-use metal_kernels::{DType, Launcher, TemplateArg, Tensor};
+use metalinfer::specs;
+use metalinfer::{DType, Launcher, TemplateArg, Tensor};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -42,7 +42,7 @@ fn main() {
 
 fn arg(args: &[String], i: usize, usage: &str) -> String {
     args.get(i).cloned().unwrap_or_else(|| {
-        eprintln!("usage: metal-kernels-bench {usage}");
+        eprintln!("usage: metalinfer-bench {usage}");
         std::process::exit(2);
     })
 }

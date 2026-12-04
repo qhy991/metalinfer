@@ -23,7 +23,7 @@ here. The two shaders that do come here carry the tile exchange.
 | `kernels/ane/ane_tile_handoff.metal` | One pass: the GPU share's FP16 rows padded to `ROWS`, plus every ANE tile channels first, zero past the `N` real tokens, written to the packed layout |
 | `kernels/ane/ane_tile_merge.metal` | Merge ANE tile shards back into the row layout |
 
-Both are pure MSL. They compile through the `metal-kernels` launcher. The
+Both are pure MSL. They compile through the `metalinfer` launcher. The
 handoff kernel is generated per `(C, TILE, ROWS)` config in the source engine.
 
 ## Measured results

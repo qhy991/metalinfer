@@ -1,7 +1,7 @@
 # GPU lane kernels
 
 MSL sources for the GPU lane. Each file is a kernel body only. The host
-library in `crates/metal-kernels` builds the full `[[kernel]]` wrapper: it
+library in `crates/metalinfer` builds the full `[[kernel]]` wrapper: it
 adds the parameter list, the `metal_stdlib` preamble, and any
 `<name>_shape`/`<name>_strides`/`<name>_ndim` parameters the body references.
 
