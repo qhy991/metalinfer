@@ -97,7 +97,7 @@
     }
     if (simd_lid == 0) {
       sums[o_offset * BLOCKS + block_idx] = sum_exp_score;
-      maxs[o_offset * BLOCKS + block_idx] = max_score;
+      maxs[o_offset * BLOCKS + block_idx] = static_cast<T>(max_score);
     }
     for (int j = 0; j < v_per_thread; j++) {
       outp[j] = static_cast<T>(o[j]);

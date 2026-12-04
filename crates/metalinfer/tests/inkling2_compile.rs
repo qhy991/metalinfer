@@ -193,7 +193,7 @@ fn all_tier1_inkling2_kernels_compile_to_metal_pipelines() {
         let p1_out = [
             alloc(&launcher, &[128, 32, 128], DType::BF16),
             alloc(&launcher, &[128, 32], DType::F32),
-            alloc(&launcher, &[128, 32], DType::F32),
+            alloc(&launcher, &[128, 32], DType::BF16),
         ];
         launcher.compile(&p1, &p1_in, &p1_out).expect("compile xattn_pass1_rows");
 

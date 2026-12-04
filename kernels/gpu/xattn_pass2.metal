@@ -9,7 +9,7 @@
     const uint simd_lid = thread_index_in_simdgroup;
     const device T* pp = partials + q_offset * BLOCKS * D + simd_gid * D + simd_lid * elem_per_thread;
     const device float* sp = sums + q_offset * BLOCKS;
-    const device float* mp = maxs + q_offset * BLOCKS;
+    const device T* mp = maxs + q_offset * BLOCKS;
     device T* op = out + q_offset * D + simd_gid * elem_per_thread;
 
     U sum_exp_score = 0.0;

@@ -935,7 +935,7 @@ fn gate_xattn_verify() -> Result<(), String> {
 
     let partials = Tensor::allocate(dev, &[hq * rows, blocks, d], DType::BF16).map_err(|e| e.to_string())?;
     let sums = Tensor::allocate(dev, &[hq * rows, blocks], DType::F32).map_err(|e| e.to_string())?;
-    let maxs = Tensor::allocate(dev, &[hq * rows, blocks], DType::F32).map_err(|e| e.to_string())?;
+    let maxs = Tensor::allocate(dev, &[hq * rows, blocks], DType::BF16).map_err(|e| e.to_string())?;
     let out = Tensor::allocate(dev, &[hq * rows, d], DType::BF16).map_err(|e| e.to_string())?;
 
     let p1 = specs::xattn_pass1_rows(DType::BF16, d, hq, gqa, rows, rel_w, window, blocks);

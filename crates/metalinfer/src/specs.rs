@@ -455,7 +455,7 @@ pub fn xattn_pass1_rows(
         OutputSpec {
             name: "maxs".into(),
             shape: vec![hq * rows, blocks],
-            dtype: DType::F32,
+            dtype,
         },
     ];
     spec
@@ -463,6 +463,7 @@ pub fn xattn_pass1_rows(
 
 /// Split-KV verify attention reduction pass 2 (`kernels/gpu/xattn_pass2.metal`).
 /// Dispatch with `grid = [hq * rows * 1024, 1, 1]`, `threadgroup = [1024, 1, 1]`.
+/// `maxs` is BF16 in apxinf. `sums` is F32.
 pub fn xattn_pass2(dtype: DType, head_dim: usize, hq: usize, rows: usize, blocks: usize) -> KernelSpec {
     let mut spec = KernelSpec::new("xattn_pass2", gpu_body!("xattn_pass2.metal"));
     spec.header = include_hdr!("limits.h").to_string();
