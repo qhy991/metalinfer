@@ -163,13 +163,20 @@ Still pending extraction:
 
 - `nax_full_attention`: `NAX_KERNEL_FN` (namespace) + `NAX_BODY`, needs the
   MLX 0.32.4 `steel/attn/nax.h` and `steel/utils.h` headers inlined.
-- `multirow_gemv_router16`, `loopmix_gemv_t`, `loopmix_down`,
-  `loopmix_down_perm`, `loopmix_gates_mix`: `WIDE_GEMV_SOURCE` reuse and the
-  `LOOPMIX_*` assembled bodies.
+- `multirow_gemv_router16`: `WIDE_GEMV_SOURCE` reuse.
 - `conv_window`, `prefill_static_conv`: `CONV_WINDOW_SOURCE`,
   `PREFILL_STATIC_CONV_SOURCE`.
 - `gather_qmv_tile`, `gather_qmv_tile_swiglu`, `prefill_moe_swiglu_v4`,
-  `moe_swiglu_scaled`, and the `loop_glue` prefill/decode fusion set.
+  `moe_swiglu_scaled`, and the remaining `loop_glue` prefill/decode fusion set.
+
+Closed on 2026-12-04 (extracted, specs, and compile-verified):
+
+- `markov_argmax_p1`, `markov_argmax_p2`: verbatim `SRC` consts inside
+  `markov_argmax_prob`.
+- `loopmix_gemv_t`: verbatim `LOOPMIX_GEMV_T_SOURCE`.
+- `loopmix_down`, `loopmix_down_perm`, `loopmix_gates`: `format!` assemblies
+  over `LOOPMIX_PAIR_HEAD`, the `loopmix_acc_slice` of gemv_t,
+  `LOOPMIX_PAIR_SWAP`, and `LOOPMIX_ACC_PERM`, matching apxinf's construction.
 
 Until every gap above is closed, do not describe this repo as containing the
 full apxinf Metal backend. Kernels already present are byte-identical to the

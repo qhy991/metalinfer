@@ -368,6 +368,66 @@ fn all_tier1_inkling2_kernels_compile_to_metal_pipelines() {
             .compile(&out_spec, &o_in, &o_out)
             .expect("compile prefill_residual_out");
     }
+
+    // 17. markov_argmax_p1 + markov_argmax_p2
+    {
+        let nc = 131_072usize.div_ceil(2048);
+        let p1 = specs::markov_argmax_p1(131_072, 2048, 256, true);
+        let p1_in = [
+            alloc(&launcher, &[131_072], DType::BF16),
+            alloc(&launcher, &[131_072], DType::BF16),
+            alloc(&launcher, &[131_072], DType::BF16),
+            alloc(&launcher, &[131_072], DType::BF16),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let p1_out = [alloc(&launcher, &[nc * 3], DType::U32)];
+        launcher.compile(&p1, &p1_in, &p1_out).expect("compile markov_argmax_p1");
+
+        let p2 = specs::markov_argmax_p2(nc, 256);
+        let p2_out = [alloc(&launcher, &[2], DType::U32)];
+        launcher.compile(&p2, &p1_out, &p2_out).expect("compile markov_argmax_p2");
+    }
+
+    // 18. loopmix family
+    {
+        // gemv_t: R=4, K=2048, N=1024; loopmix_launch yields u=8 tn=1 sgs=4 sgs_total=256
+        let (gt, _, _) = specs::loopmix_gemv_t(4, 2048, 1024, 8, 1, 4, 256);
+        let gt_in = [
+            alloc(&launcher, &[1, 2048, 1024], DType::BF16),
+            alloc(&launcher, &[1, 4, 2048], DType::F32),
+        ];
+        let gt_out = [alloc(&launcher, &[4, 1024], DType::F32)];
+        launcher.compile(&gt, &gt_in, &gt_out).expect("compile loopmix_gemv_t");
+
+        // down: paired halves, same params
+        let (dn, _, _) = specs::loopmix_down(4, 2048, 1024, 8, 1, 4, 256);
+        let dn_in = [
+            alloc(&launcher, &[2, 2048, 1024], DType::BF16),
+            alloc(&launcher, &[2, 4, 2048], DType::F32),
+        ];
+        let dn_out = [alloc(&launcher, &[4, 1024], DType::F32)];
+        launcher.compile(&dn, &dn_in, &dn_out).expect("compile loopmix_down");
+
+        // down_perm: U=6 SGS=2
+        let (dp, _, _) = specs::loopmix_down_perm(4, 2048, 1024, 256);
+        let dp_in = [
+            alloc(&launcher, &[2, 256, 1024], DType::U32),
+            alloc(&launcher, &[2, 4, 2048], DType::F32),
+        ];
+        let dp_out = [alloc(&launcher, &[4, 1024], DType::F32)];
+        launcher.compile(&dp, &dp_in, &dp_out).expect("compile loopmix_down_perm");
+
+        // gates: strided, HH=128
+        let (gg, _, _) = specs::loopmix_gates(4, 2048, 128, 8, 1, 4, 32);
+        let gg_in = [
+            alloc(&launcher, &[1, 2048, 128], DType::BF16),
+            alloc(&launcher, &[1, 4, 2048], DType::F32),
+            alloc(&launcher, &[1, 4, 1, 128], DType::F32),
+            alloc(&launcher, &[1, 4, 1, 128], DType::F32),
+        ];
+        let gg_out = [alloc(&launcher, &[4, 128], DType::F32)];
+        launcher.compile(&gg, &gg_in, &gg_out).expect("compile loopmix_gates");
+    }
 }
 
 #[test]

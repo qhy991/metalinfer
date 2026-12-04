@@ -443,10 +443,11 @@ def main() -> int:
     markov_sample_p2 = extract_const_raw_str(gemv_rs, "SRC", after="self.markov_sample_p2.get_or_init")
     accept_len = extract_const_raw_str(gemv_rs, "SRC", after="self.accept_len.get_or_init")
 
-    # 6. inkling2 gap kernels: wide GEMV, MoE combine, screen middle/final arms,
-    #    prefill residual fusions, and the loop_glue fusions. Bodies carried as
-    #    `const ...: &str` are copied verbatim. Bodies assembled by apxinf with
-    #    `format!` or `.replace` are reassembled here with the same pieces.
+    # 6. inkling2 gap kernels: wide GEMV, MoE combine, screen middle/final
+    #    arms, prefill residual fusions, and the loopmix family. Bodies
+    #    carried as `const ...: &str` are copied verbatim. Bodies assembled by
+    #    apxinf with `format!` or `.replace` are reassembled here with the same
+    #    pieces.
     wide_gemv = extract_const_raw_str_or_named(gemv_rs, "WIDE_GEMV_SOURCE")
     screen_lstar = extract_const_raw_str_or_named(gemv_rs, "SCREEN_LSTAR_SOURCE")
 
@@ -455,6 +456,91 @@ def main() -> int:
 
     prefill_residual_rms = extract_const_raw_str_or_named(loop_rs, "PREFILL_RESIDUAL_RMS_SOURCE")
     prefill_residual_out = extract_const_raw_str_or_named(loop_rs, "PREFILL_RESIDUAL_OUT_SOURCE")
+
+    # markov_argmax pass 1 and 2: SRC consts inside the markov_argmax_prob body.
+    markov_argmax_p1 = extract_const_raw_str(gemv_rs, "SRC", after="self.markov_argmax_p1.get_or_init")
+    markov_argmax_p2 = extract_const_raw_str(gemv_rs, "SRC", after="self.markov_argmax_p2.get_or_init")
+
+    # loopmix family: gemv_t is a verbatim const; down, down_perm, and
+    # gates_mix are `format!` assemblies over LOOPMIX_PAIR_HEAD, the acc slice
+    # of gemv_t, LOOPMIX_PAIR_SWAP, and LOOPMIX_ACC_PERM.
+    loopmix_gemv_t = extract_const_raw_str_or_named(gemv_rs, "LOOPMIX_GEMV_T_SOURCE")
+    loopmix_pair_head = extract_const_raw_str_or_named(gemv_rs, "LOOPMIX_PAIR_HEAD")
+    loopmix_pair_swap = extract_const_raw_str_or_named(gemv_rs, "LOOPMIX_PAIR_SWAP")
+    loopmix_acc_perm = extract_const_raw_str_or_named(gemv_rs, "LOOPMIX_ACC_PERM")
+    acc_start = loopmix_gemv_t.find("    thread float result[TN];")
+    acc_end = loopmix_gemv_t.find("    if (thrM == 0) {")
+    if acc_start < 0 or acc_end < 0 or acc_end <= acc_start:
+        raise ValueError("loopmix acc slice markers not found")
+    loopmix_acc_slice = loopmix_gemv_t[acc_start:acc_end]
+
+    # apxinf's loopmix_down_pair_source format! body. `{{`/`}}` are the
+    # literal braces of the MSL body; `{LOOPMIX_*}` are substituted.
+    loopmix_down_template = (
+        "{pair_head}"
+        "    const int p = prow / R;\n"
+        "    const int r_ = prow - p * R;\n"
+        "    const int b = 2 * p + half_;\n"
+        "    const int out_col = sg * (SN * TN) + thrN * TN;\n"
+        "    const device bfloat* matp = mat + size_t(b) * K * N + out_col;\n"
+        "    const device float* vecp = vec + size_t(b * R + r_) * K;\n"
+        "{acc_slice}{pair_swap}"
+        "    if (half_ == 0 && thrM == 0) {{\n"
+        "      device float* outp = out + size_t(prow) * N + out_col;\n"
+        "      for (int tn = 0; tn < TN; tn++) {{\n"
+        "        float s = 0.0f;\n"
+        "        s = s + result[tn];\n"
+        "        s = s + partner[lcol + tn];\n"
+        "        outp[tn] = static_cast<float>(static_cast<bfloat>(s));\n"
+        "      }}\n"
+        "    }}\n"
+    )
+    loopmix_down = loopmix_down_template.format(
+        pair_head=loopmix_pair_head,
+        acc_slice=loopmix_acc_slice,
+        pair_swap=loopmix_pair_swap,
+    )
+    loopmix_down_perm = (
+        loopmix_down.replace(
+            "const device bfloat* matp = mat + size_t(b) * K * N + out_col;\n",
+            "    const device uint4* pp = (const device uint4*)(mat) + (size_t(b) * (N / 4) + sg) * (K / 64) * 32 + simd_lid;\n",
+            1,
+        )
+        .replace(loopmix_acc_slice, loopmix_acc_perm, 1)
+    )
+
+    loopmix_gates_template = (
+        "{pair_head}"
+        "    const int b = prow / R;\n"
+        "    const int jcol = sg * (SN * TN) + thrN * TN;\n"
+        "    const int out_col = half_ * HH + jcol;\n"
+        "    const device bfloat* matp = mat + size_t(b) * K * N + out_col;\n"
+        "    const device float* vecp = vec + size_t(prow) * K;\n"
+        "{acc_slice}{pair_swap}"
+        "    if (half_ == 0 && thrM == 0) {{\n"
+        "#pragma clang fp contract(off)\n"
+        "      const int L = int(x_shape[2]);\n"
+        "      const int ri = prow - b * R;\n"
+        "      const int bi = ri / L;\n"
+        "      const int li = ri - bi * L;\n"
+        "      for (int tn = 0; tn < TN; tn++) {{\n"
+        "        const int ji = jcol + tn;\n"
+        "        const float gain = metal::precise::tanh(result[tn]);\n"
+        "        const float forget = metal::precise::tanh(partner[lcol + tn]);\n"
+        "        const float xv = x[b * int(x_strides[0]) + bi * int(x_strides[1]) + li * int(x_strides[2]) + ji * int(x_strides[3])];\n"
+        "        const float mv = msg[b * int(msg_strides[0]) + bi * int(msg_strides[1]) + li * int(msg_strides[2]) + ji * int(msg_strides[3])];\n"
+        "        const float a = 1.0f - forget;\n"
+        "        const float bx = a * xv;\n"
+        "        const float c = gain * mv;\n"
+        "        out[size_t(prow) * HH + ji] = bx + c;\n"
+        "      }}\n"
+        "    }}\n"
+    )
+    loopmix_gates = loopmix_gates_template.format(
+        pair_head=loopmix_pair_head,
+        acc_slice=loopmix_acc_slice,
+        pair_swap=loopmix_pair_swap,
+    )
 
     # screen_gather: multirow GEMV with the mat-row reads replaced by
     # candidate-indexed reads (same six `.replace` calls apxinf makes).
@@ -502,6 +588,12 @@ def main() -> int:
         "screen_final.metal": screen_final,
         "prefill_residual_rms.metal": prefill_residual_rms,
         "prefill_residual_out.metal": prefill_residual_out,
+        "markov_argmax_p1.metal": markov_argmax_p1,
+        "markov_argmax_p2.metal": markov_argmax_p2,
+        "loopmix_gemv_t.metal": loopmix_gemv_t,
+        "loopmix_down.metal": loopmix_down,
+        "loopmix_down_perm.metal": loopmix_down_perm,
+        "loopmix_gates.metal": loopmix_gates,
     }
 
     for name, body in headers.items():

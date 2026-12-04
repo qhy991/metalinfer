@@ -857,3 +857,165 @@ pub fn prefill_residual_out(dtype: DType, n: usize) -> KernelSpec {
     }];
     spec
 }
+
+/// Markov argmax pass 1 (`kernels/gpu/markov_argmax_p1.metal`): draft logit
+/// + softcap + optional VB + per-chunk Gumbel-Max, writes `[nc * 3]` U32
+/// `[bv_bits, bi, gs_bits]` chunks.
+/// Dispatch with `grid = [nc * TG, 1, 1]`, `threadgroup = [TG, 1, 1]`.
+pub fn markov_argmax_p1(vocab: usize, chunk_size: usize, tg: usize, has_vb: bool) -> KernelSpec {
+    let nc = vocab.div_ceil(chunk_size);
+    let mut spec = KernelSpec::new("markov_argmax_p1", gpu_body!("markov_argmax_p1.metal"));
+    spec.inputs = vec!["base".into(), "delta".into(), "fbias".into(), "vb".into(), "cap_arr".into()];
+    spec.templates = vec![
+        ("N", TemplateArg::Int(vocab as i32)),
+        ("CH", TemplateArg::Int(chunk_size as i32)),
+        ("TG", TemplateArg::Int(tg as i32)),
+        ("HAS_VB", TemplateArg::Bool(has_vb)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "chunks".into(),
+        shape: vec![nc * 3],
+        dtype: DType::U32,
+    }];
+    spec
+}
+
+/// Markov argmax pass 2 (`kernels/gpu/markov_argmax_p2.metal`): exact
+/// per-chunk winner with exact probability, writes `[2]` U32 `[tok_id, prob_bits]`.
+/// Dispatch with `grid = [TG, 1, 1]`, `threadgroup = [TG, 1, 1]`.
+pub fn markov_argmax_p2(n_chunks: usize, tg: usize) -> KernelSpec {
+    let mut spec = KernelSpec::new("markov_argmax_p2", gpu_body!("markov_argmax_p2.metal"));
+    spec.inputs = vec!["chunks".into()];
+    spec.templates = vec![
+        ("NC", TemplateArg::Int(n_chunks as i32)),
+        ("TG", TemplateArg::Int(tg as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![2],
+        dtype: DType::U32,
+    }];
+    spec
+}
+
+/// Loopmix GEMV_T (`kernels/gpu/loopmix_gemv_t.metal`): `[B, rows, K]` x
+/// `[B, K, N]` BF16 with FP32 accumulation and float output.
+/// Returns `(spec, grid, threadgroup)`; `u`, `tn`, `sgs`, `sgs_total` come from
+/// `loopmix_launch(k, n)` in apxinf.
+pub fn loopmix_gemv_t(
+    rows: usize,
+    k: usize,
+    n: usize,
+    u: usize,
+    tn: usize,
+    sgs: usize,
+    sgs_total: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("loopmix_gemv_t", gpu_body!("loopmix_gemv_t.metal"));
+    spec.inputs = vec!["mat".into(), "vec".into()];
+    spec.templates = vec![
+        ("R", TemplateArg::Int(rows as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("N", TemplateArg::Int(n as i32)),
+        ("U", TemplateArg::Int(u as i32)),
+        ("TN", TemplateArg::Int(tn as i32)),
+        ("SGS", TemplateArg::Int(sgs as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![rows, n],
+        dtype: DType::F32,
+    }];
+    (spec, [sgs_total * 32, rows, 1], [32 * sgs, 1, 1])
+}
+
+/// Loopmix fused down pair (`kernels/gpu/loopmix_down.metal`): two batch
+/// halves paired through threadgroup `partner`, FP32 output.
+/// Returns `(spec, grid, threadgroup)`.
+pub fn loopmix_down(
+    rows: usize,
+    k: usize,
+    n_cols: usize,
+    u: usize,
+    tn: usize,
+    sgs: usize,
+    sgs_total: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("loopmix_down", gpu_body!("loopmix_down.metal"));
+    spec.inputs = vec!["mat".into(), "vec".into()];
+    spec.templates = vec![
+        ("R", TemplateArg::Int(rows as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("N", TemplateArg::Int(n_cols as i32)),
+        ("U", TemplateArg::Int(u as i32)),
+        ("TN", TemplateArg::Int(tn as i32)),
+        ("SGS", TemplateArg::Int(sgs as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![rows, n_cols],
+        dtype: DType::F32,
+    }];
+    (spec, [sgs_total * 64, rows, 1], [64 * sgs, 1, 1])
+}
+
+/// Loopmix fused down pair over pre-permuted weight
+/// (`kernels/gpu/loopmix_down_perm.metal`). `U = LOOPMIX_PERM_U = 6`,
+/// `SGS = LOOPMIX_PERM_SGS = 2`.
+/// Returns `(spec, grid, threadgroup)`.
+pub fn loopmix_down_perm(
+    rows: usize,
+    k: usize,
+    n_cols: usize,
+    sgs_total: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("loopmix_down_perm", gpu_body!("loopmix_down_perm.metal"));
+    spec.inputs = vec!["mat".into(), "vec".into()];
+    spec.templates = vec![
+        ("R", TemplateArg::Int(rows as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("N", TemplateArg::Int(n_cols as i32)),
+        ("U", TemplateArg::Int(6)),
+        ("TN", TemplateArg::Int(1)),
+        ("SGS", TemplateArg::Int(2)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![rows, n_cols],
+        dtype: DType::F32,
+    }];
+    (spec, [sgs_total * 64, rows, 1], [128, 1, 1])
+}
+
+/// Loopmix gain/forget gates mix
+/// (`kernels/gpu/loopmix_gates.metal`, strided): gain/forget GEMV_T plus
+/// `(1 - tanh(forget)) * x + tanh(gain) * msg`. Requires `x_shape` and
+/// `x_strides` / `msg_strides`, so the spec is strided.
+/// Returns `(spec, grid, threadgroup)`.
+pub fn loopmix_gates(
+    rows: usize,
+    k: usize,
+    hh: usize,
+    u: usize,
+    tn: usize,
+    sgs: usize,
+    sgs_half: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("loopmix_gates", gpu_body!("loopmix_gates.metal")).strided();
+    spec.inputs = vec!["mat".into(), "vec".into(), "x".into(), "msg".into()];
+    spec.templates = vec![
+        ("R", TemplateArg::Int(rows as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("N", TemplateArg::Int((2 * hh) as i32)),
+        ("HH", TemplateArg::Int(hh as i32)),
+        ("U", TemplateArg::Int(u as i32)),
+        ("TN", TemplateArg::Int(tn as i32)),
+        ("SGS", TemplateArg::Int(sgs as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![rows, hh],
+        dtype: DType::F32,
+    }];
+    (spec, [sgs_half * 64, rows, 1], [64 * sgs, 1, 1])
+}

@@ -45,6 +45,12 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | `screen_final.metal` | apxinf (#271) | Screen final exact argmax with `ARGMAX_BETTER` tie-break |
 | `prefill_residual_rms.metal` | apxinf (#271) | Prefill residual add + RMSNorm, two F32 outputs |
 | `prefill_residual_out.metal` | apxinf (#271) | Prefill `(residual + f32(m)).astype(out_dtype)`, no-FMA |
+| `markov_argmax_p1.metal` | apxinf (#271) | Markov argmax pass 1: draft logit + softcap + VB + per-chunk Gumbel-Max |
+| `markov_argmax_p2.metal` | apxinf (#271) | Markov argmax pass 2: exact per-chunk winner and probability |
+| `loopmix_gemv_t.metal` | apxinf (#271) | Loopmix GEMV_T over `[B, K, N]` BF16, FP32 accumulate, float out |
+| `loopmix_down.metal` | apxinf (#271) | Loopmix fused down pair with threadgroup partner exchange |
+| `loopmix_down_perm.metal` | apxinf (#271) | Loopmix down pair over pre-permuted uint4 weight, U=6 SGS=2 |
+| `loopmix_gates.metal` | apxinf (#271) | Loopmix gain/forget gates mix, strided `x`/`msg` |
 | `f16_gate_swiglu.metal` | apxinf | Steel FP16 gate GEMM with SwiGLU epilogue; body of `steel_gate_swiglu.h` |
 | `f16_gemm_bf16.metal` | apxinf | FP16 GEMM, FP32 accumulate, BF16 output rows `< T`, unpipelined K |
 | `f16_gemm_bf16_high.metal` | apxinf | High-half GEMM plus low-half output copy, columns `[NW, N)` |
