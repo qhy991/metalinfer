@@ -51,6 +51,11 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | `loopmix_down.metal` | apxinf (#271) | Loopmix fused down pair with threadgroup partner exchange |
 | `loopmix_down_perm.metal` | apxinf (#271) | Loopmix down pair over pre-permuted uint4 weight, U=6 SGS=2 |
 | `loopmix_gates.metal` | apxinf (#271) | Loopmix gain/forget gates mix, strided `x`/`msg` |
+| `conv_window.metal` | apxinf (#271) | Concatenate three F32 state rows and `x` into `[1, 3+L, C]`, strided |
+| `prefill_static_conv.metal` | apxinf (#271) | Static-K prefill causal conv, returns `(out, nstate)`, strided, no-FMA |
+| `gather_qmv_tile.metal` | apxinf (#271) | NVFP4/MXFP8 tile-major QMV with expert gather, U8 scales |
+| `prefill_moe_swiglu_v4.metal` | apxinf (#271) | Prefill MoE softcapped SwiGLU v4, optional NVFP4 post-scale, no-FMA |
+| `moe_swiglu_scaled.metal` | apxinf (#271) | Scaled MoE SwiGLU, one thread per output element, no-FMA |
 | `f16_gate_swiglu.metal` | apxinf | Steel FP16 gate GEMM with SwiGLU epilogue; body of `steel_gate_swiglu.h` |
 | `f16_gemm_bf16.metal` | apxinf | FP16 GEMM, FP32 accumulate, BF16 output rows `< T`, unpipelined K |
 | `f16_gemm_bf16_high.metal` | apxinf | High-half GEMM plus low-half output copy, columns `[NW, N)` |

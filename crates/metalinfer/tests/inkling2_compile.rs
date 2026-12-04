@@ -428,6 +428,59 @@ fn all_tier1_inkling2_kernels_compile_to_metal_pipelines() {
         let gg_out = [alloc(&launcher, &[4, 128], DType::F32)];
         launcher.compile(&gg, &gg_in, &gg_out).expect("compile loopmix_gates");
     }
+
+    // 19. conv_window + prefill_static_conv
+    {
+        let (cw, _, _) = specs::conv_window(5, 64);
+        let cw_in = [
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[64], DType::F32),
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+        ];
+        let cw_out = [alloc(&launcher, &[1, 8, 64], DType::F32)];
+        launcher.compile(&cw, &cw_in, &cw_out).expect("compile conv_window");
+
+        let (sc, _, _) = specs::prefill_static_conv(DType::F32, 5, 64, 4);
+        let sc_in = [
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[64, 4], DType::F32),
+            alloc(&launcher, &[1, 3, 64], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let sc_out = [
+            alloc(&launcher, &[1, 5, 64], DType::F32),
+            alloc(&launcher, &[1, 3, 64], DType::F32),
+        ];
+        launcher.compile(&sc, &sc_in, &sc_out).expect("compile prefill_static_conv");
+    }
+
+    // 20. gather_qmv_tile + prefill_moe_swiglu_v4 + moe_swiglu_scaled
+    {
+        let gq = specs::gather_qmv_tile(DType::BF16, 4, 2, 256, 512, 4, 16, false);
+        let gq_in = [
+            alloc(&launcher, &[64, 256, 64], DType::U32),
+            alloc(&launcher, &[64, 256, 32], DType::U8),
+            alloc(&launcher, &[4, 512], DType::BF16),
+            alloc(&launcher, &[4, 2], DType::U32),
+        ];
+        let gq_out = [alloc(&launcher, &[8, 1, 256], DType::BF16)];
+        launcher.compile(&gq, &gq_in, &gq_out).expect("compile gather_qmv_tile");
+
+        let (v4, _, _) = specs::prefill_moe_swiglu_v4(DType::BF16, 8, 512, true);
+        let v4_in = [
+            alloc(&launcher, &[8, 1024], DType::BF16),
+            alloc(&launcher, &[8], DType::U32),
+            alloc(&launcher, &[8], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let v4_out = [alloc(&launcher, &[8, 512], DType::BF16)];
+        launcher.compile(&v4, &v4_in, &v4_out).expect("compile prefill_moe_swiglu_v4");
+
+        let (ms, _, _) = specs::moe_swiglu_scaled(DType::BF16, 8, 512, true);
+        launcher.compile(&ms, &v4_in, &v4_out).expect("compile moe_swiglu_scaled");
 }
 
 #[test]
@@ -440,4 +493,5 @@ fn host_gumbel_noise_is_deterministic_and_finite() {
     assert_eq!(a.to_bits(), b.to_bits());
     assert_ne!(a.to_bits(), c.to_bits());
     assert_ne!(a.to_bits(), d.to_bits());
+    }
 }

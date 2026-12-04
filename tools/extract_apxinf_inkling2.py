@@ -457,6 +457,17 @@ def main() -> int:
     prefill_residual_rms = extract_const_raw_str_or_named(loop_rs, "PREFILL_RESIDUAL_RMS_SOURCE")
     prefill_residual_out = extract_const_raw_str_or_named(loop_rs, "PREFILL_RESIDUAL_OUT_SOURCE")
 
+    # conv_window concatenates three state rows and x; prefill_static_conv is
+    # the static-K causal conv with next-state output. Both are strided.
+    conv_window = extract_const_raw_str_or_named(loop_rs, "CONV_WINDOW_SOURCE")
+    prefill_static_conv = extract_const_raw_str_or_named(loop_rs, "PREFILL_STATIC_CONV_SOURCE")
+
+    # gather_qmv_tile: TILE_QMV_SOURCE with TILE_QMV_HEADER, plus the
+    # swiglu and prefill variants and moe_swiglu_scaled.
+    gather_qmv_tile = extract_const_raw_str_or_named(moe_rs, "TILE_QMV_SOURCE")
+    prefill_moe_swiglu_v4 = extract_const_raw_str_or_named(moe_rs, "PREFILL_MOE_SWIGLU_V4_SOURCE")
+    moe_swiglu_scaled = extract_const_raw_str_or_named(moe_rs, "MOE_SWIGLU_SOURCE")
+
     # markov_argmax pass 1 and 2: SRC consts inside the markov_argmax_prob body.
     markov_argmax_p1 = extract_const_raw_str(gemv_rs, "SRC", after="self.markov_argmax_p1.get_or_init")
     markov_argmax_p2 = extract_const_raw_str(gemv_rs, "SRC", after="self.markov_argmax_p2.get_or_init")
@@ -588,6 +599,11 @@ def main() -> int:
         "screen_final.metal": screen_final,
         "prefill_residual_rms.metal": prefill_residual_rms,
         "prefill_residual_out.metal": prefill_residual_out,
+        "conv_window.metal": conv_window,
+        "prefill_static_conv.metal": prefill_static_conv,
+        "gather_qmv_tile.metal": gather_qmv_tile,
+        "prefill_moe_swiglu_v4.metal": prefill_moe_swiglu_v4,
+        "moe_swiglu_scaled.metal": moe_swiglu_scaled,
         "markov_argmax_p1.metal": markov_argmax_p1,
         "markov_argmax_p2.metal": markov_argmax_p2,
         "loopmix_gemv_t.metal": loopmix_gemv_t,

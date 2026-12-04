@@ -1019,3 +1019,141 @@ pub fn loopmix_gates(
     }];
     (spec, [sgs_half * 64, rows, 1], [64 * sgs, 1, 1])
 }
+
+/// Concatenate three `[1, 1, C]` F32 state rows and `[1, L, C]` `x` (cast to
+/// F32) into `[1, 3 + L, C]` (`kernels/gpu/conv_window.metal`, strided).
+/// Dispatch with `grid = [C, 3 + L, 1]`, `threadgroup = [min(C, 256), 1, 1]`.
+pub fn conv_window(length: usize, c: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("conv_window", gpu_body!("conv_window.metal")).strided();
+    spec.inputs = vec!["s0".into(), "s1".into(), "s2".into(), "x".into()];
+    spec.templates = vec![("C", TemplateArg::Int(c as i32))];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, 3 + length, c],
+        dtype: DType::F32,
+    }];
+    (spec, [c, 3 + length, 1], [c.min(256), 1, 1])
+}
+
+/// Static-K prefill causal conv (`kernels/gpu/prefill_static_conv.metal`,
+/// strided). Returns `(out, nstate)`; `nstate` is `[1, K - 1, C]` F32.
+/// Dispatch with `grid = [C, L, 1]`, `threadgroup = [min(C, 256), 1, 1]`.
+pub fn prefill_static_conv(
+    dtype: DType,
+    length: usize,
+    c: usize,
+    k: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("prefill_static_conv", gpu_body!("prefill_static_conv.metal"))
+        .strided()
+        .header(NO_FMA);
+    spec.inputs = vec!["x".into(), "w".into(), "state".into(), "scale".into()];
+    spec.templates = vec![
+        ("C", TemplateArg::Int(c as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("TW", TemplateArg::DType(dtype)),
+        ("TO", TemplateArg::DType(dtype)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec {
+            name: "out".into(),
+            shape: vec![1, length, c],
+            dtype,
+        },
+        OutputSpec {
+            name: "nstate".into(),
+            shape: vec![1, k - 1, c],
+            dtype: DType::F32,
+        },
+    ];
+    (spec, [c, length, 1], [c.min(256), 1, 1])
+}
+
+/// Gather QMV tile (`kernels/gpu/gather_qmv_tile.metal`). NVFP4/MXFP8
+/// tile-major QMV with expert gather, output `[rows * top_k, n_out]`.
+/// Dispatch with `grid = [32, 2 * tiles * rows * top_k, 1]`,
+/// `threadgroup = [32, 2, 1]`.
+pub fn gather_qmv_tile(
+    dtype: DType,
+    rows: usize,
+    top_k: usize,
+    n_out: usize,
+    k: usize,
+    bits: i32,
+    group_size: i32,
+    x_per_pair: bool,
+) -> KernelSpec {
+    let fast = n_out % 8 == 0 && k % (32 * (32 / bits as usize) * 2) == 0;
+    let mut spec = KernelSpec::new("gather_qmv_tile", gpu_body!("gather_qmv_tile.metal"));
+    spec.header = include_hdr!("moe_slot_m4_lut.h").to_string();
+    spec.inputs = vec!["w".into(), "scales".into(), "x".into(), "idx".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("BITS", TemplateArg::Int(bits)),
+        ("GS", TemplateArg::Int(group_size)),
+        ("IN", TemplateArg::Int(k as i32)),
+        ("OUT", TemplateArg::Int(n_out as i32)),
+        ("LR", TemplateArg::Int(rows as i32)),
+        ("TOPK", TemplateArg::Int(top_k as i32)),
+        ("XPER", TemplateArg::Int(if x_per_pair { top_k as i32 } else { 1 })),
+        ("FAST", TemplateArg::Bool(fast)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "y".into(),
+        shape: vec![rows * top_k, 1, n_out],
+        dtype,
+    }];
+    spec
+}
+
+/// Prefill MoE SwiGLU v4 (`kernels/gpu/prefill_moe_swiglu_v4.metal`): fused
+/// softcapped SwiGLU over `[pairs, 2 * I]`, optional NVFP4 post-scale.
+/// Dispatch with `grid = [I/4, pairs, 1]`, `threadgroup = [tg_x, 1, 1]`.
+pub fn prefill_moe_swiglu_v4(
+    dtype: DType,
+    pairs: usize,
+    i_dim: usize,
+    has_s: bool,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let gx = i_dim / 4;
+    let tg_x = if gx % 144 == 0 { 144 } else { gx.min(256) };
+    let mut spec = KernelSpec::new("prefill_moe_swiglu_v4", gpu_body!("prefill_moe_swiglu_v4.metal"))
+        .header(NO_FMA);
+    spec.inputs = vec!["y".into(), "idx".into(), "gs".into(), "c".into(), "gcap".into(), "ucap".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("I", TemplateArg::Int(i_dim as i32)),
+        ("HAS_S", TemplateArg::Bool(has_s)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "act".into(),
+        shape: vec![pairs, i_dim],
+        dtype,
+    }];
+    (spec, [gx, pairs, 1], [tg_x, 1, 1])
+}
+
+/// Scaled MoE SwiGLU (`kernels/gpu/moe_swiglu_scaled.metal`): one thread per
+/// output element, softcapped SwiGLU with optional NVFP4 post-scale.
+/// Dispatch with `grid = [I, pairs, 1]`, `threadgroup = [min(I, 256), 1, 1]`.
+pub fn moe_swiglu_scaled(
+    dtype: DType,
+    pairs: usize,
+    i_dim: usize,
+    has_s: bool,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("moe_swiglu_scaled", gpu_body!("moe_swiglu_scaled.metal"))
+        .header(NO_FMA);
+    spec.inputs = vec!["y".into(), "idx".into(), "gs".into(), "c".into(), "gcap".into(), "ucap".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("I", TemplateArg::Int(i_dim as i32)),
+        ("HAS_S", TemplateArg::Bool(has_s)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "act".into(),
+        shape: vec![pairs, i_dim],
+        dtype,
+    }];
+    (spec, [i_dim, pairs, 1], [i_dim.min(256), 1, 1])
+}
