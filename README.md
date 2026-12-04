@@ -15,6 +15,30 @@ the stack it replaced. The kernels come from apxinf and EngineTailor. This repo
 holds the kernels and their bench receipts. The engines keep the model graphs
 that call them.
 
+## Benchmarks
+
+All numbers strictly separate **isolated kernel receipts** (measured in this repo with 40 alternating AB/BA blocks and Metal GPU timestamps) from **engine/system-level results** (measured in `apxinf`). See [doc/measure.md](doc/measure.md) for the measurement contract.
+
+### 1. Isolated Kernel Receipts (Paired ABBA, GPU Timestamps, `applegpu_g17d` / M5 Ultra)
+
+| Kernel | Shape &amp; Dtype | Baseline | MetalInfer (Median) | Baseline (Median) | Speedup (Median / Mean) | Paired Wins | Parity | Receipt |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| `multirow_gemv_qkv3` | `R=4, K=2048, OUT=6144` BF16 | 3× `multirow_gemv_bf16` | **33.29 us** | 61.52 us | **-45.89%** (`1.85×`) / `-38.09%` | 38/40 (`t=6.20`) | Bit exact (24,576/24,576) | [receipt](evidence/receipts/multirow_gemv_qkv3.md) |
+| `packed_residual_rmsnorm` | `width=2048` BF16 | `add_bf16` + `rmsnorm_bf16` | **8.42 us** | 11.33 us | **-25.6%** (`1.35×`) / `-21.5%` | 38/40 (`t=5.05`) | Bit exact (2,048/2,048) | [receipt](evidence/receipts/packed_residual_rmsnorm.md) |
+
+### 2. Engine-Level &amp; System-Level Reference Results (Measured in `apxinf`)
+
+> These rows reflect full-engine workloads combining multiple kernels and scheduling; per `doc/measure.md`, do not cite them as isolated single-kernel speedups.
+
+| Workload / Kernel Group | Device | Baseline | MetalInfer-backed Engine | Delta | Parity / Notes | Evidence |
+| --- | --- | --- | --- | ---: | --- | --- |
+| Inkling-2-Mini lossless BF16 decode (`moe_slot_m4` + `qkv3` + `xattn`) | M5 Ultra 96 GB | `apxinf` baseline `143.8 tok/s` / `megakernel-zoo` `149.5 tok/s` | **166.6 tok/s** (`6.001 ms/tok`), prefill **5,196 tok/s** (`2.6×` vs mkzoo) | **+15.9%** / **+11.4%** | Real OpenCode 7.3K–15.4K ctx (4 prompts × 512 tok), bit-identical | [inkling2.md](evidence/inkling2.md) |
+| Inkling-2-Mini exact MTP sampling (`sample_gumbel_p1` + `sample_topkp_collect`) | M5 Ultra 96 GB | 1-token sync fallback `~78–81 tok/s` | **151.4–161.0 tok/s** @ 7.3K ctx (`T=0.7`, `top_p=0.95`) | **~2.0×** | 100% token-for-token exact vs 1-token reference | [inkling2.md](evidence/inkling2.md) |
+| Inkling-2-Mini Dense Q8 decode (runtime Q8 + 3-way QKV) | M5 Ultra 96 GB | `megakernel-zoo` `149.5 tok/s` | **192.1 tok/s** (`5.205 ms/tok`), prefill **5,494 tok/s** | **+28.5%** | 54 ms load-time quant, OpenCode 7.3K–15.4K ctx | [inkling2.md](evidence/inkling2.md) |
+| `d3-lite` GDN `fused_prep` (conv + SiLU + q/k/v split + norm) | M4 | MLX stock `3,278.4 ms` | **2,705.2 ms** | **-17.5%** | Measured in `apxinf` | [apxinf.md](evidence/apxinf.md) |
+| `Qwen-Image` Metal 4 MPP BF16 GEMM (`mpp_bf16_gemm_nt`) | M4 | Quantized matmul | **1.09×** | **+9.0%** | Bit-exact parity | [apxinf.md](evidence/apxinf.md) |
+| `Clef` GPU+ANE tile exchange (`ane_tile_handoff` / `merge`) | M1 Pro class | `ANEForge` `10.57 ms` | **9.30 ms** | **-12.0%** | System result (Core ML partitioning + tile exchange) | [ane.md](evidence/ane.md) |
+
 ## What is here
 
 Four sections. The first three are kernel lanes. The fourth is evidence.
@@ -142,6 +166,9 @@ kernels/ane/                MSL shaders for the GPU to ANE handoff
 kernels/include/            headers shared by shaders
 evidence/                   per engine measurement inventory
 evidence/receipts/          raw paired samples and local bench receipts
+doc/measure.md              paired benchmark and qualification contract
+CONTRIBUTING.md             contributor principles and new-kernel checklist
+AGENTS.md                   invariants and verification rules for AI agents
 tools/                      extraction scripts
 ```
 
@@ -154,6 +181,11 @@ arithmetic is out. See `doc/measure.md` for the contract.
 Do not compare these kernels against Accelerate, the AMX, or llama.cpp unless
 the comparison is same condition. No measurement of that kind exists in this
 repo today.
+
+## Contributing &amp; Principles
+
+- Human contributors: read [CONTRIBUTING.md](CONTRIBUTING.md) and [doc/measure.md](doc/measure.md) for the kernel acceptance contract, coding standards, and step-by-step checklist.
+- AI coding agents (Claude Code, Codex, Antigravity, Cursor, etc.): read [AGENTS.md](AGENTS.md) before modifying kernels, launcher code, or benchmark receipts.
 
 ## License
 
