@@ -56,10 +56,13 @@ the lane these kernels belong to, not the kernels in isolation.
 ## Tier-1 Decode, Verify, and Speculative Sampling Kernels (ApxInf PR #270 & #271)
 
 Extracted from ApxInf PR `#270` (`a4a60e53`) and PR `#271` (`627cf094`) via
-`tools/extract_apxinf_inkling2.py`. All 16 kernel bodies and 3 shared headers
-(`kernels/include/{moe_slot_m4_lut,gumbel_splitmix64,limits}.h`) compile to
-native `MTLComputePipelineState` pipelines through `crates/metalinfer`
-without MLX (`crates/metalinfer/tests/inkling2_compile.rs`).
+`tools/extract_apxinf_inkling2.py`. Both PRs are OPEN and unmerged; their
+heads are unchanged since extraction, and no newer Metal GPU kernel work
+exists on `infinigence/ApxInf` main or in any later PR. The extraction
+covers the MoE slot_m4, multirow GEMV/QKV, Q8 screen, banded verify
+attention, and speculative sampling families. It does not cover every
+Metal kernel the apxinf engine dispatches. See `kernels/gpu/README.md` for
+the per-kernel inventory and each file's extraction status.
 
 ### Kernel Groups
 
@@ -86,14 +89,33 @@ without MLX (`crates/metalinfer/tests/inkling2_compile.rs`).
   `cargo test --test inkling2_compile`.
 - **Engine-level reference (NOT a per-kernel receipt)**: measured in `apxinf`
   on Apple M5 Ultra 96 GB over 4 real OpenCode prompts (7.3K–15.4K ctx, 512 gen
-  tokens):
-  - Lossless BF16 decode (`#270`): `166.6 tok/s` (`6.001 ms/tok`, +15.9% vs
-    `apxinf` baseline `143.8 tok/s`, +11.4% vs `megakernel-zoo` `149.5 tok/s`).
-  - Dense Q8 decode (`#271`): `192.1 tok/s` (`5.205 ms/tok`, +28.5% vs
-    `megakernel-zoo`).
-  - Exact Gumbel-Max MTP sampling (`#271`, 7.3K ctx): `151.4–161.0 tok/s`
-    (~2x vs ~80 tok/s 1-token sync fallback), 100% token-for-token exact match
-    on `T=0.7`, `T=0.7 + top_p=0.95`, and `T=1.0 + top_k=40 + top_p=0.95`.
+  tokens), same-condition run against `apxinf` baseline and `megakernel-zoo`
+  default (`NGRAM=1`). Per-prompt decode:
+
+  | prompt | baseline | mkzoo | #270 BF16 | #271 Q8 | #271 Q4 |
+  | --- | --- | --- | --- | --- | --- |
+  | opencode-edit-5k (7.3K) | 149.6 | 150.2 | 172.0 | 190.2 | 192.5 |
+  | agent-pi-9k (9.4K) | 141.7 | 126.6 | 149.4 | 223.1 | 173.2 |
+  | agent-cc-14k (14.0K) | 160.6 | 206.8 | 211.5 | 198.8 | 237.4 |
+  | opencode-code-16k (15.4K) | 127.5 | 136.0 | 147.7 | 165.2 | 159.2 |
+
+  All values are `tok/s`. 4-prompt means:
+
+  | arm | decode | prefill |
+  | --- | --- | --- |
+  | `apxinf` baseline | 143.8 tok/s (6.953 ms/tok) | 4,552 tok/s |
+  | `megakernel-zoo` default | 149.5 tok/s (6.687 ms/tok) | 1,996 tok/s |
+  | `#270` BF16 lossless | 166.6 tok/s (6.001 ms/tok, +11.4% vs mkzoo) | 5,196 tok/s (2.6x vs mkzoo) |
+  | `#271` Dense Q8 | 192.1 tok/s (5.205 ms/tok, +28.5% vs mkzoo) | 5,494 tok/s (2.75x vs mkzoo) |
+  | `#271` Dense Q4 | 186.4 tok/s (5.366 ms/tok, +24.7% vs mkzoo) | 5,536 tok/s (2.77x vs mkzoo) |
+
+  Non-greedy sampling at 7.3K ctx (`T=0.7` / `T=0.7, p=0.95`): baseline,
+  mkzoo and `#270` fall back to `~78–81 tok/s` (1-token sync). `#271` exact
+  Gumbel-Max MTP sampling reaches `151.4` and `159.1–161.0 tok/s` with 100%
+  token-for-token parity across `T=0.7`, `T=0.7 + top_p=0.95`, and
+  `T=1.0 + top_k=40 + top_p=0.95`. BF16 is bit-exact at `0 ms` load cost.
+  Runtime Q8/Q4 quantization adds `+54 ms` at load. mkzoo does not support
+  sampling MTP.
 - **Per-kernel gates & paired ABBA receipts (verified on `applegpu_g17d`)**:
   - All 7 registered correctness gates pass on `applegpu_g17d` (`metalinfer-bench gate <name>`):
     - `moe_slot_plan_m4`: `E=64 NP=32 slots=25`, bit exact
@@ -112,3 +134,38 @@ without MLX (`crates/metalinfer/tests/inkling2_compile.rs`).
     `moe_slot_m4_qmv` vs MLX `gather_qmm`, `sample_gumbel_gpu` vs MLX
     categorical) remain pending. Per `doc/measure.md`, do not cite the
     engine-level numbers above as isolated per-kernel speedups.
+
+### Known Extraction Gaps
+
+An inventory of `MetalKernel::new` call sites in the apxinf PR `#271` head
+shows kernel families that this repo has not yet extracted. These are real
+dispatches in the engine, not dead code. The engine-level results above
+exercise them.
+
+Inkling-2 lane, pending extraction:
+
+- `nax_full_attention`: `NAX_KERNEL_FN` (namespace) + `NAX_BODY`.
+- `wide_gemv` and `multirow_gemv_router16`: `WIDE_GEMV_SOURCE`.
+- `loopmix_gemv_t`, `loopmix_down`, `loopmix_down_perm`,
+  `loopmix_gates_mix`: `LOOPMIX_GEMV_T_SOURCE` assembled with
+  `LOOPMIX_PAIR_HEAD`, `LOOPMIX_PAIR_SWAP`, `LOOPMIX_ACC_PERM`.
+- `moe_combine_sorted`, `moe_combine_rows`: `MOE_COMBINE_*_SOURCE`.
+- `conv_window`, `prefill_static_conv`: `CONV_WINDOW_SOURCE`,
+  `PREFILL_STATIC_CONV_SOURCE`.
+- `screen_argmax` middle and final arms: `SCREEN_LSTAR_SOURCE`,
+  `gather_gemv_source()`, `screen_final_source()`. The repo holds the
+  `screen_q8` and `screen_select` arms only.
+- `prefill_residual_rms`, `prefill_residual_out`:
+  `PREFILL_RESIDUAL_RMS_SOURCE`, `PREFILL_RESIDUAL_OUT_SOURCE`.
+
+General lane, pending extraction:
+
+- `f16_gate_swiglu`, `f16_gemm_bf16_steel`, `f16_gemm_bf16_wn2`,
+  `f16_gemm_bf16_wn2_high`, `q4_row_decode_f16`, `pad_rows_f16`,
+  `interleaved_qk_norm_rope`, `swiglu_down_m1_packed`,
+  `swiglu_gate_up_m2`, `mpp_f16_gemm_bf16` variants,
+  `q4_transpose_decode_bf16`, `q4_transpose_decode_f16`.
+
+Until a gap is closed, do not describe this repo as containing the full
+apxinf Metal backend. Kernels already present are byte-identical to the
+apxinf `#271` head at the pinned revisions.

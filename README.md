@@ -39,6 +39,25 @@ All headline comparisons benchmark **directly against stock MLX (`0.32.4`) and o
   [`packed_residual_rmsnorm`](evidence/receipts/packed_residual_rmsnorm_vs_mlx.md) (wins `-25.6%` vs two custom launches and `-4.8%` on M4 `applegpu_g16g`, gated off on M5 Ultra vs stock `mx.fast.rms_norm`),
   [`moe_slot_m4_qmv`](evidence/receipts/moe_slot_m4_qmv_vs_mlx.md) (unfused standalone `w2` without shared plan amortization).
 
+### 3. Engine-Level Reference: OpenCode Production Workload (Apple M5 Ultra 96 GB)
+
+4 prompts, 7.3K–15.4K ctx, 512 gen tokens, same-condition run in apxinf.
+These are engine results, not isolated kernel receipts.
+
+| arm | decode mean | prefill mean |
+| --- | --- | --- |
+| apxinf baseline | 143.8 tok/s (6.953 ms/tok) | 4,552 tok/s |
+| megakernel-zoo default (NGRAM=1) | 149.5 tok/s (6.687 ms/tok) | 1,996 tok/s |
+| apxinf PR #270 BF16 lossless | 166.6 tok/s (+11.4% vs mkzoo) | 5,196 tok/s |
+| apxinf PR #271 Dense Q8 | 192.1 tok/s (+28.5% vs mkzoo) | 5,494 tok/s |
+| apxinf PR #271 Dense Q4 | 186.4 tok/s (+24.7% vs mkzoo) | 5,536 tok/s |
+
+At 7.3K ctx with non-greedy sampling, baseline and #270 fall back to
+`~78–81 tok/s` (1-token sync). #271 exact Gumbel-Max MTP sampling reaches
+`151.4–161.0 tok/s` at 100% token-for-token parity. Full per-prompt table
+and the quantization load cost (`+54 ms` for Q8/Q4, `0 ms` for BF16) are in
+[evidence/inkling2.md](evidence/inkling2.md).
+
 ### 2. Long-Context Decode Scaling vs oMLX 0.8.2 (Engine-Level Reference)
 
 <p align="center">
@@ -94,6 +113,11 @@ attention, and exact sampling kernels extracted from apxinf (`#255`, `#270`,
   (`sample_gumbel_p1`, `argmax_p2`, `sample_topkp_stats`,
   `sample_topkp_collect`, `markov_sample_p1`, `markov_sample_p2`,
   `accept_len`)
+
+The inventory covers these families. It is not yet the full apxinf Metal
+backend. `evidence/inkling2.md` lists the kernel families still pending
+extraction. Each `.metal` file in `kernels/gpu/` is byte-identical to the
+apxinf `#271` head at the pinned revisions.
 
 See `evidence/inkling2.md`.
 
