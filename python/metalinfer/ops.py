@@ -476,7 +476,9 @@ def xattn_verify(
         grid=(32 * hkv, gqa * length, blocks),
         threadgroup=(32, gqa * length, 1),
         output_shapes=[(hq * length, blocks, d), (hq * length, blocks), (hq * length, blocks)],
-        output_dtypes=[q.dtype, mx.float32, mx.float32],
+        # partials and maxs carry dtype T (BF16); sums is F32. maxs is not
+        # F32, which would misalign pass 2's `const device T* mp` load.
+        output_dtypes=[q.dtype, mx.float32, q.dtype],
     )
     out = p2(
         inputs=[partials, sums, maxs],
