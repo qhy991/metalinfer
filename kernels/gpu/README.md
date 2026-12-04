@@ -10,7 +10,6 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | File | From | Contract |
 | --- | --- | --- |
 | `mpp_bf16_gemm_nt.metal` | apxinf | BF16 `[1,M,K]` x `[N,K]`, M/N/K multiple of 64, Metal 4 MPP |
-| `mpp_f16_gemm_bf16.metal` | apxinf | FP16 output GEMM over BF16 weights, MPP |
 | `gated_delta_eight_lanes.metal` | apxinf, MLX-VLM | Gated-DeltaNet recurrence, `Dv` multiple of 32 |
 | `gated_delta_four_values.metal` | apxinf, MLX-VLM | Same, `Dv` multiple of 16, slower layout |
 | `gdn_fused_prep.metal` | apxinf, Graft | Causal conv + SiLU + q/k/v split + qk norm in one launch |
@@ -38,6 +37,31 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | `markov_sample_p1.metal` | apxinf (#271) | Fused Markov draft logit + softcap + bias + Gumbel-Max + normalizer pass 1 |
 | `markov_sample_p2.metal` | apxinf (#271) | Fused Markov draft Gumbel-Max token + exact probability pass 2 |
 | `accept_len.metal` | apxinf (#271) | GPU-side speculative acceptance prefix counter |
+| `wide_gemv.metal` | apxinf (#271) | Exact wide GEMV for looped-pass `in_proj`, one SIMD group per row |
+| `moe_combine_sorted.metal` | apxinf (#271) | Sorted MoE combine through `inv`, optional `s2`, no-FMA |
+| `moe_combine_rows.metal` | apxinf (#271) | Unsorted MoE combine with optional NVFP4 `gs`/`c` gather, no-FMA |
+| `screen_lstar.metal` | apxinf (#271) | Q8 screen L* threshold from per-threadgroup `tgmax` |
+| `gather_gemv.metal` | apxinf (#271) | Candidate-gather GEMV over `cand[0..count)` for the screen |
+| `screen_final.metal` | apxinf (#271) | Screen final exact argmax with `ARGMAX_BETTER` tie-break |
+| `prefill_residual_rms.metal` | apxinf (#271) | Prefill residual add + RMSNorm, two F32 outputs |
+| `prefill_residual_out.metal` | apxinf (#271) | Prefill `(residual + f32(m)).astype(out_dtype)`, no-FMA |
+| `f16_gate_swiglu.metal` | apxinf | Steel FP16 gate GEMM with SwiGLU epilogue; body of `steel_gate_swiglu.h` |
+| `f16_gemm_bf16.metal` | apxinf | FP16 GEMM, FP32 accumulate, BF16 output rows `< T`, unpipelined K |
+| `f16_gemm_bf16_high.metal` | apxinf | High-half GEMM plus low-half output copy, columns `[NW, N)` |
+| `f16_gemm_bf16_steel.metal` | apxinf | Steel unpipelined K-loop FP16 GEMM with `simdgroup_mma.h` |
+| `f16_gemm_bf16_wn2.metal` | apxinf | MLX class-g FP16 NN tile (`bm64 bn64 bk16 wm1 wn2`), `WS`/`OFF` |
+| `f16_gemm_bf16_wn2_copy_low.metal` | apxinf | 64-thread prologue copying the low half into `[0, NW)` |
+| `pad_rows_f16.metal` | apxinf | Cast `T` rows to FP16 and zero the padded rows |
+| `q4_row_decode_f16.metal` | apxinf | Affine Q4 row decode, FP16 scales and biases, 8 weights per thread |
+| `q4_transpose_decode_bf16.metal` | apxinf | Affine Q4 group-64 transpose decode, BF16 arithmetic |
+| `q4_transpose_decode_f16.metal` | apxinf | Affine Q4 group-64 transpose decode, FP16 arithmetic |
+| `interleaved_qk_norm_rope.metal` | apxinf, mflux | Q/K RMSNorm + interleaved-pair RoPE + head-major layout |
+| `swiglu_down_m1_packed.metal` | apxinf | One row, row4-packed down `[256, 3072, 4]` times activation |
+| `swiglu_gate_up_m2.metal` | apxinf | Two rows, fused gate/up `[3072, 1024]` with `QwenTTSActivateMultiply` |
+| `mpp_f16_gemm_bf16.metal` | apxinf | Metal 4 MPP FP16 GEMM over BF16 output rows `< T`, 64³ tiles |
+| `mpp_f16_gemm_bf16_copy_low.metal` | apxinf | 128-thread high-half prologue copying low output into `[0, NW)` |
+| `rmsnorm_bf16.metal` | this repo | Baseline arm, BF16 RMSNorm with weight, 256 threads, bit-exact vs `packed_residual_rmsnorm` |
+| `add_bf16.metal` | this repo | Baseline arm, elementwise BF16 add |
 
 ## Shape driven geometry
 

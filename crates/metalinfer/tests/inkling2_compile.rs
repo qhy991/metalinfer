@@ -274,6 +274,100 @@ fn all_tier1_inkling2_kernels_compile_to_metal_pipelines() {
         let outputs = [alloc(&launcher, &[1], DType::I32)];
         launcher.compile(&spec, &inputs, &outputs).expect("compile accept_len");
     }
+
+    // 13. wide_gemv
+    {
+        let (spec, _, _) = specs::wide_gemv(DType::BF16, 2, 2048, 4096, 4, 1);
+        let inputs = [
+            alloc(&launcher, &[4096, 2048], DType::BF16),
+            alloc(&launcher, &[2, 2048], DType::BF16),
+        ];
+        let outputs = [alloc(&launcher, &[2, 4096], DType::BF16)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile wide_gemv");
+    }
+
+    // 14. moe_combine_sorted + moe_combine_rows
+    {
+        let sorted = specs::moe_combine_sorted(DType::BF16, 4, 128, 8, true);
+        let s_in = [
+            alloc(&launcher, &[32, 128], DType::BF16),
+            alloc(&launcher, &[32], DType::U32),
+            alloc(&launcher, &[32], DType::F32),
+            alloc(&launcher, &[32], DType::F32),
+        ];
+        let s_out = [alloc(&launcher, &[4, 128], DType::BF16)];
+        launcher.compile(&sorted, &s_in, &s_out).expect("compile moe_combine_sorted");
+
+        let rows_spec = specs::moe_combine_rows(DType::BF16, 4, 128, 8, true);
+        let r_in = [
+            alloc(&launcher, &[32, 128], DType::BF16),
+            alloc(&launcher, &[32], DType::F32),
+            alloc(&launcher, &[32], DType::U32),
+            alloc(&launcher, &[8], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let r_out = [alloc(&launcher, &[4, 128], DType::BF16)];
+        launcher.compile(&rows_spec, &r_in, &r_out).expect("compile moe_combine_rows");
+    }
+
+    // 15. screen_lstar + gather_gemv + screen_final
+    {
+        let ntg = 16usize;
+        let lstar = specs::screen_lstar(4, ntg, 1024);
+        let l_in = [
+            alloc(&launcher, &[4, ntg], DType::F32),
+            alloc(&launcher, &[65536], DType::F32),
+        ];
+        let l_out = [alloc(&launcher, &[4], DType::F32)];
+        launcher.compile(&lstar, &l_in, &l_out).expect("compile screen_lstar");
+
+        let (gather, _, _) = specs::gather_gemv(DType::BF16, 4, 2048, 256);
+        let g_in = [
+            alloc(&launcher, &[4096, 2048], DType::BF16),
+            alloc(&launcher, &[4, 2048], DType::BF16),
+            alloc(&launcher, &[256], DType::U32),
+            alloc(&launcher, &[1], DType::U32),
+        ];
+        let g_out = [alloc(&launcher, &[4, 256], DType::BF16)];
+        launcher.compile(&gather, &g_in, &g_out).expect("compile gather_gemv");
+
+        let final_spec = specs::screen_final(4, 256, 256);
+        let f_in = [
+            alloc(&launcher, &[4, 256], DType::BF16),
+            alloc(&launcher, &[256], DType::U32),
+            alloc(&launcher, &[1], DType::U32),
+            alloc(&launcher, &[4096], DType::F32),
+            alloc(&launcher, &[4096], DType::F32),
+            alloc(&launcher, &[4], DType::F32),
+        ];
+        let f_out = [alloc(&launcher, &[4], DType::I32)];
+        launcher.compile(&final_spec, &f_in, &f_out).expect("compile screen_final");
+    }
+
+    // 16. prefill_residual_rms + prefill_residual_out
+    {
+        let rms = specs::prefill_residual_rms(128, 3, false);
+        let h = alloc(&launcher, &[3, 128], DType::F32);
+        let a = alloc(&launcher, &[3, 128], DType::F32);
+        let eps = alloc(&launcher, &[1], DType::F32);
+        let rms_out = [
+            alloc(&launcher, &[3, 128], DType::F32),
+            alloc(&launcher, &[3, 128], DType::F32),
+        ];
+        launcher
+            .compile(&rms, &[h, a, eps], &rms_out)
+            .expect("compile prefill_residual_rms");
+
+        let out_spec = specs::prefill_residual_out(DType::BF16, 384);
+        let o_in = [
+            alloc(&launcher, &[384], DType::F32),
+            alloc(&launcher, &[384], DType::F32),
+        ];
+        let o_out = [alloc(&launcher, &[384], DType::BF16)];
+        launcher
+            .compile(&out_spec, &o_in, &o_out)
+            .expect("compile prefill_residual_out");
+    }
 }
 
 #[test]

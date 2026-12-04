@@ -39,8 +39,19 @@ All headline comparisons benchmark **directly against stock MLX (`0.32.4`) and o
   [`packed_residual_rmsnorm`](evidence/receipts/packed_residual_rmsnorm_vs_mlx.md) (wins `-25.6%` vs two custom launches and `-4.8%` on M4 `applegpu_g16g`, gated off on M5 Ultra vs stock `mx.fast.rms_norm`),
   [`moe_slot_m4_qmv`](evidence/receipts/moe_slot_m4_qmv_vs_mlx.md) (unfused standalone `w2` without shared plan amortization).
 
-### 3. Engine-Level Reference: OpenCode Production Workload (Apple M5 Ultra 96 GB)
+### 2. Long-Context Decode Scaling vs oMLX 0.8.2 (Engine-Level Reference)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/bench-vs-omlx-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/bench-vs-omlx-light.svg" />
+    <img alt="Long-Context Decode Scaling: MetalInfer-backed Engine vs oMLX 0.8.2" src="./assets/bench-vs-omlx-light.svg" width="760" />
+  </picture>
+</p>
+
+> Additional MLX-baseline engine wins in [evidence/apxinf.md](evidence/apxinf.md) and [evidence/inkling2.md](evidence/inkling2.md): `d3-lite` GDN `fused_prep` **-17.5%** vs stock MLX on M4 (`2,705.2 ms` vs `3,278.4 ms`), `Qwen-Image` Metal 4 MPP BF16 GEMM **1.09×** on M4, and Inkling-2-Mini exact Gumbel-Max MTP sampling **~2.0×** (`151–161 tok/s` vs `~78–81 tok/s` sync fallback) at 100% token-for-token parity.
+
+### 3. Engine-Level Reference: OpenCode Production Workload (Apple M5 Ultra 96 GB)
 4 prompts, 7.3K–15.4K ctx, 512 gen tokens, same-condition run in apxinf.
 These are engine results, not isolated kernel receipts.
 
@@ -57,18 +68,6 @@ At 7.3K ctx with non-greedy sampling, baseline and #270 fall back to
 `151.4–161.0 tok/s` at 100% token-for-token parity. Full per-prompt table
 and the quantization load cost (`+54 ms` for Q8/Q4, `0 ms` for BF16) are in
 [evidence/inkling2.md](evidence/inkling2.md).
-
-### 2. Long-Context Decode Scaling vs oMLX 0.8.2 (Engine-Level Reference)
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/bench-vs-omlx-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./assets/bench-vs-omlx-light.svg" />
-    <img alt="Long-Context Decode Scaling: MetalInfer-backed Engine vs oMLX 0.8.2" src="./assets/bench-vs-omlx-light.svg" width="760" />
-  </picture>
-</p>
-
-> Additional MLX-baseline engine wins in [evidence/apxinf.md](evidence/apxinf.md) and [evidence/inkling2.md](evidence/inkling2.md): `d3-lite` GDN `fused_prep` **-17.5%** vs stock MLX on M4 (`2,705.2 ms` vs `3,278.4 ms`), `Qwen-Image` Metal 4 MPP BF16 GEMM **1.09×** on M4, and Inkling-2-Mini exact Gumbel-Max MTP sampling **~2.0×** (`151–161 tok/s` vs `~78–81 tok/s` sync fallback) at 100% token-for-token parity.
 
 ## What is here
 

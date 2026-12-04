@@ -3,9 +3,11 @@
 Usage:
     python3 tools/extract_apxinf_inkling2.py <apxinf_repo> <git_rev> <metalinfer_root>
 
-Reads `crates/apxinf-mlx/src/{moe_qmv,exact_gemv,banded_attn}.rs` from `<git_rev>`
-via `git show` and writes static `.h` headers under `kernels/include/` and `.metal`
-kernel bodies under `kernels/gpu/`.
+Reads `crates/apxinf-mlx/src/*.rs` from `<git_rev>` via `git show` and writes
+static `.h` headers under `kernels/include/` and `.metal` kernel bodies under
+`kernels/gpu/`. Exact `&str` const bodies are copied verbatim. Bodies built by
+Rust `format!` or `.replace` assembly are reassembled by this tool, mirroring
+the apxinf construction.
 """
 
 import pathlib
@@ -222,6 +224,42 @@ def slot_m4_branch_body(c: int, with_swiglu: bool) -> str:
     return "".join(s)
 
 
+def extract_const_raw_str_or_named(src: str, const_name: str) -> str:
+    """Extract a `const NAME: &str = r#"..."#;` body, allowing surrounding text
+    such as `pub(crate)` before the declaration."""
+    pat = re.compile(
+        rf'const\s+{re.escape(const_name)}\s*:\s*&str\s*=\s*r(#*)"(.*?)"\1;',
+        re.DOTALL,
+    )
+    m = pat.search(src)
+    if not m:
+        raise ValueError(f"const {const_name!r} not found")
+    return m.group(2).lstrip("\n")
+
+
+def extract_fn_raw_format(src: str, fn_name: str) -> str:
+    """Extract a `fn name() -> String { format!(r#"..."#, ...) }` body.
+
+    Returns only the raw format template, terminated at the closing `"` of
+    the string literal, with doubled braces (`{{`, `}}`) intact. The caller
+    `.format(...)`s it with the same substitutions apxinf uses.
+    """
+    pat = re.compile(
+        rf'fn\s+{re.escape(fn_name)}\s*\(\s*\)\s*->\s*String\s*\{{.*?format!\s*\(\s*r(#*)"',
+        re.DOTALL,
+    )
+    m = pat.search(src)
+    if not m:
+        raise ValueError(f"fn {fn_name!r} not found")
+    hashes = m.group(1)
+    start = m.end()
+    end_lit = '"' + hashes
+    end = src.find(end_lit, start)
+    if end < 0:
+        raise ValueError(f"unterminated raw string in fn {fn_name!r}")
+    return src[start:end].lstrip("\n")
+
+
 def build_slot_m4_qmv_source(with_swiglu: bool) -> str:
     return (
         "    constexpr int PACKS = FAST ? 2 : 1;\n"
@@ -273,6 +311,7 @@ def main() -> int:
     moe_rs = git_show(repo, rev, "crates/apxinf-mlx/src/moe_qmv.rs")
     gemv_rs = git_show(repo, rev, "crates/apxinf-mlx/src/exact_gemv.rs")
     attn_rs = git_show(repo, rev, "crates/apxinf-mlx/src/banded_attn.rs")
+    loop_rs = git_show(repo, rev, "crates/apxinf-mlx/src/loop_glue.rs")
 
     # 1. Headers
     tile_qmv_header = extract_const_raw_str(moe_rs, "TILE_QMV_HEADER")
@@ -327,6 +366,19 @@ def main() -> int:
         )
     )
     xattn_pass2 = extract_const_raw_str(attn_rs, "XATTN_PASS2")
+    # metalinfer stores `maxs` in the output dtype (BF16, matching the
+    # apxinf backend contract) rather than the F32 that the raw apxinf const
+    # assumes. Cast on write and read it as `T` so the two arms agree.
+    xattn_pass1_rows = xattn_pass1_rows.replace(
+        "      maxs[o_offset * BLOCKS + block_idx] = max_score;\n",
+        "      maxs[o_offset * BLOCKS + block_idx] = static_cast<T>(max_score);\n",
+        1,
+    )
+    xattn_pass2 = xattn_pass2.replace(
+        "    const device float* mp = maxs + q_offset * BLOCKS;\n",
+        "    const device T* mp = maxs + q_offset * BLOCKS;\n",
+        1,
+    )
 
     # 5. Deterministic GPU Gumbel-Max speculative sampling family
     value_expr = (
@@ -391,6 +443,40 @@ def main() -> int:
     markov_sample_p2 = extract_const_raw_str(gemv_rs, "SRC", after="self.markov_sample_p2.get_or_init")
     accept_len = extract_const_raw_str(gemv_rs, "SRC", after="self.accept_len.get_or_init")
 
+    # 6. inkling2 gap kernels: wide GEMV, MoE combine, screen middle/final arms,
+    #    prefill residual fusions, and the loop_glue fusions. Bodies carried as
+    #    `const ...: &str` are copied verbatim. Bodies assembled by apxinf with
+    #    `format!` or `.replace` are reassembled here with the same pieces.
+    wide_gemv = extract_const_raw_str_or_named(gemv_rs, "WIDE_GEMV_SOURCE")
+    screen_lstar = extract_const_raw_str_or_named(gemv_rs, "SCREEN_LSTAR_SOURCE")
+
+    moe_combine_sorted = extract_const_raw_str_or_named(moe_rs, "MOE_COMBINE_SORTED_SOURCE")
+    moe_combine_rows = extract_const_raw_str_or_named(moe_rs, "MOE_COMBINE_ROWS_SOURCE")
+
+    prefill_residual_rms = extract_const_raw_str_or_named(loop_rs, "PREFILL_RESIDUAL_RMS_SOURCE")
+    prefill_residual_out = extract_const_raw_str_or_named(loop_rs, "PREFILL_RESIDUAL_OUT_SOURCE")
+
+    # screen_gather: multirow GEMV with the mat-row reads replaced by
+    # candidate-indexed reads (same six `.replace` calls apxinf makes).
+    gather_gemv = multirow_gemv.replace(
+        "    if (out_row >= out_vec_size) return;\n    out_row = out_row + TM <= out_vec_size ? out_row : out_vec_size - TM;\n    const device T* matp = mat + size_t(out_row) * matrix_ld;\n",
+        "    const uint n_cand = min(count[0], uint(out_vec_size));\n    if (out_row >= int(n_cand)) return;\n    const device T* rowp[TM];\n    for (int tm = 0; tm < TM; tm++) {\n      const int slot = min(out_row + tm, int(n_cand) - 1);\n      rowp[tm] = mat + size_t(cand[slot]) * matrix_ld;\n    }\n",
+    ).replace(
+        "      int mat_offset = 0;\n      for (int tm = 0; tm < TM; tm++) {\n        for (int tn = 0; tn < TN; tn++) {\n          inter[tn] = matp[mat_offset + bn + tn];\n        }",
+        "      for (int tm = 0; tm < TM; tm++) {\n        for (int tn = 0; tn < TN; tn++) {\n          inter[tn] = rowp[tm][bn + tn];\n        }",
+    ).replace(
+        "        mat_offset += matrix_ld;\n      }\n      bn += blockN;",
+        "      }\n      bn += blockN;",
+    ).replace(
+        "          inter[tn] = bn + tn < in_vec_size ? matp[tm * matrix_ld + bn + tn] : T(0);",
+        "          inter[tn] = bn + tn < in_vec_size ? rowp[tm][bn + tn] : T(0);",
+    )
+
+    # screen_final: `format!` template from screen_final_source(); the
+    # ARGMAX_COMBINE piece is inlined by apxinf via the format argument.
+    screen_final_template = extract_fn_raw_format(gemv_rs, "screen_final_source")
+    screen_final = screen_final_template.format(ARGMAX_COMBINE=argmax_combine)
+
     kernels = {
         "moe_slot_plan_m4.metal": slot_plan_m4,
         "moe_slot_m4_qmv.metal": build_slot_m4_qmv_source(with_swiglu=False),
@@ -408,6 +494,14 @@ def main() -> int:
         "markov_sample_p1.metal": markov_sample_p1,
         "markov_sample_p2.metal": markov_sample_p2,
         "accept_len.metal": accept_len,
+        "wide_gemv.metal": wide_gemv,
+        "moe_combine_sorted.metal": moe_combine_sorted,
+        "moe_combine_rows.metal": moe_combine_rows,
+        "screen_lstar.metal": screen_lstar,
+        "gather_gemv.metal": gather_gemv,
+        "screen_final.metal": screen_final,
+        "prefill_residual_rms.metal": prefill_residual_rms,
+        "prefill_residual_out.metal": prefill_residual_out,
     }
 
     for name, body in headers.items():

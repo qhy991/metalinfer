@@ -142,30 +142,35 @@ shows kernel families that this repo has not yet extracted. These are real
 dispatches in the engine, not dead code. The engine-level results above
 exercise them.
 
-Inkling-2 lane, pending extraction:
+Closed on 2026-12-04 (extracted, specs, and compile-verified):
 
-- `nax_full_attention`: `NAX_KERNEL_FN` (namespace) + `NAX_BODY`.
-- `wide_gemv` and `multirow_gemv_router16`: `WIDE_GEMV_SOURCE`.
-- `loopmix_gemv_t`, `loopmix_down`, `loopmix_down_perm`,
-  `loopmix_gates_mix`: `LOOPMIX_GEMV_T_SOURCE` assembled with
-  `LOOPMIX_PAIR_HEAD`, `LOOPMIX_PAIR_SWAP`, `LOOPMIX_ACC_PERM`.
-- `moe_combine_sorted`, `moe_combine_rows`: `MOE_COMBINE_*_SOURCE`.
+- `wide_gemv`: `WIDE_GEMV_SOURCE`, byte identical.
+- `moe_combine_sorted`, `moe_combine_rows`: `MOE_COMBINE_*_SOURCE`, byte identical.
+- `screen_lstar`, `gather_gemv`, `screen_final`: the three missing
+  `screen_argmax` arms. `gather_gemv` and `screen_final` are `.replace` and
+  `format!` assemblies; the extractor reproduces apxinf's construction.
+- `prefill_residual_rms`, `prefill_residual_out`: byte identical.
+- General lane: `f16_gate_swiglu`, `f16_gemm_bf16`,
+  `f16_gemm_bf16_high`, `f16_gemm_bf16_steel`, `f16_gemm_bf16_wn2`,
+  `f16_gemm_bf16_wn2_copy_low`, `q4_row_decode_f16`, `pad_rows_f16`,
+  `interleaved_qk_norm_rope`, `swiglu_down_m1_packed`,
+  `swiglu_gate_up_m2`, `mpp_f16_gemm_bf16`,
+  `mpp_f16_gemm_bf16_copy_low`, `q4_transpose_decode_bf16`,
+  `q4_transpose_decode_f16`, plus `steel_gate_swiglu.h`. All byte identical
+  to apxinf `native/`.
+
+Still pending extraction:
+
+- `nax_full_attention`: `NAX_KERNEL_FN` (namespace) + `NAX_BODY`, needs the
+  MLX 0.32.4 `steel/attn/nax.h` and `steel/utils.h` headers inlined.
+- `multirow_gemv_router16`, `loopmix_gemv_t`, `loopmix_down`,
+  `loopmix_down_perm`, `loopmix_gates_mix`: `WIDE_GEMV_SOURCE` reuse and the
+  `LOOPMIX_*` assembled bodies.
 - `conv_window`, `prefill_static_conv`: `CONV_WINDOW_SOURCE`,
   `PREFILL_STATIC_CONV_SOURCE`.
-- `screen_argmax` middle and final arms: `SCREEN_LSTAR_SOURCE`,
-  `gather_gemv_source()`, `screen_final_source()`. The repo holds the
-  `screen_q8` and `screen_select` arms only.
-- `prefill_residual_rms`, `prefill_residual_out`:
-  `PREFILL_RESIDUAL_RMS_SOURCE`, `PREFILL_RESIDUAL_OUT_SOURCE`.
+- `gather_qmv_tile`, `gather_qmv_tile_swiglu`, `prefill_moe_swiglu_v4`,
+  `moe_swiglu_scaled`, and the `loop_glue` prefill/decode fusion set.
 
-General lane, pending extraction:
-
-- `f16_gate_swiglu`, `f16_gemm_bf16_steel`, `f16_gemm_bf16_wn2`,
-  `f16_gemm_bf16_wn2_high`, `q4_row_decode_f16`, `pad_rows_f16`,
-  `interleaved_qk_norm_rope`, `swiglu_down_m1_packed`,
-  `swiglu_gate_up_m2`, `mpp_f16_gemm_bf16` variants,
-  `q4_transpose_decode_bf16`, `q4_transpose_decode_f16`.
-
-Until a gap is closed, do not describe this repo as containing the full
-apxinf Metal backend. Kernels already present are byte-identical to the
+Until every gap above is closed, do not describe this repo as containing the
+full apxinf Metal backend. Kernels already present are byte-identical to the
 apxinf `#271` head at the pinned revisions.

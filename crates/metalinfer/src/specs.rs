@@ -21,6 +21,10 @@ macro_rules! include_hdr {
     };
 }
 
+/// Contract-off preamble apxinf passes as the `MetalKernel` header for the
+/// MoE combine and prefill residual out kernels.
+const NO_FMA: &str = "\n#pragma clang fp contract(off)\n";
+
 /// `packed_residual_rmsnorm`, fused residual add and RMSNorm over one BF16
 /// row of width 2048.
 ///
@@ -629,7 +633,7 @@ pub fn markov_sample_p2(n_chunks: usize, tg: usize) -> KernelSpec {
     spec
 }
 
-/// GPU-side speculative acceptance prefix counter (`kernels/gpu/accept_len.metal`).
+/// `accept_len`, GPU speculative accept prefix length (`kernels/gpu/accept_len.metal`).
 /// Dispatch with `grid = [1, 1, 1]`, `threadgroup = [1, 1, 1]`.
 pub fn accept_len(k: usize) -> KernelSpec {
     let mut spec = KernelSpec::new("accept_len", gpu_body!("accept_len.metal"));
@@ -639,6 +643,217 @@ pub fn accept_len(k: usize) -> KernelSpec {
         name: "out".into(),
         shape: vec![1],
         dtype: DType::I32,
+    }];
+    spec
+}
+
+/// Exact wide GEMV for looped-pass `in_proj` (`kernels/gpu/wide_gemv.metal`).
+/// One SIMD group per row, `SGS` groups and `RPS` rows per threadgroup.
+/// Returns `(spec, grid, threadgroup)`.
+pub fn wide_gemv(
+    dtype: DType,
+    rows_in: usize,
+    in_dim: usize,
+    out_dim: usize,
+    sgs: usize,
+    rps: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let per_tg = sgs * rps;
+    let n_tg = out_dim.div_ceil(per_tg);
+    let mut spec = KernelSpec::new("wide_gemv", gpu_body!("wide_gemv.metal"));
+    spec.inputs = vec!["mat".into(), "xv".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("V", TemplateArg::Int(rows_in as i32)),
+        ("K", TemplateArg::Int(in_dim as i32)),
+        ("N", TemplateArg::Int(out_dim as i32)),
+        ("SGS", TemplateArg::Int(sgs as i32)),
+        ("RPS", TemplateArg::Int(rps as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![rows_in, out_dim],
+        dtype,
+    }];
+    (spec, [n_tg * 32 * sgs, 1, 1], [32 * sgs, 1, 1])
+}
+
+/// Sorted MoE combine (`kernels/gpu/moe_combine_sorted.metal`). Reads expert
+/// output rows through `inv` and weights `rows * top_k` pairs.
+/// Dispatch with `grid = [hd / VEC, rows, 1]`, `threadgroup = [min(hd/VEC,256), 1, 1]`.
+pub fn moe_combine_sorted(
+    dtype: DType,
+    rows: usize,
+    hd: usize,
+    top_k: usize,
+    has_s2: bool,
+) -> KernelSpec {
+    let mut spec = KernelSpec::new("moe_combine_sorted", gpu_body!("moe_combine_sorted.metal"))
+        .header(NO_FMA);
+    spec.inputs = vec!["z".into(), "inv".into(), "weights".into(), "s2".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("HD", TemplateArg::Int(hd as i32)),
+        ("TOPK", TemplateArg::Int(top_k as i32)),
+        ("VEC", TemplateArg::Int(4)),
+        ("HAS_S2", TemplateArg::Bool(has_s2)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![rows, hd],
+        dtype,
+    }];
+    spec
+}
+
+/// Unsorted MoE combine (`kernels/gpu/moe_combine_rows.metal`). Reads expert
+/// output rows by pair index and gathers optional NVFP4 `gs` / `c` scale.
+/// Dispatch with `grid = [hd / VEC, rows, 1]`, `threadgroup = [min(hd/VEC,256), 1, 1]`.
+pub fn moe_combine_rows(
+    dtype: DType,
+    rows: usize,
+    hd: usize,
+    top_k: usize,
+    has_s2: bool,
+) -> KernelSpec {
+    let mut spec = KernelSpec::new("moe_combine_rows", gpu_body!("moe_combine_rows.metal"))
+        .header(NO_FMA);
+    spec.inputs = vec!["z".into(), "weights".into(), "inds".into(), "gs".into(), "c".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("HD", TemplateArg::Int(hd as i32)),
+        ("TOPK", TemplateArg::Int(top_k as i32)),
+        ("VEC", TemplateArg::Int(4)),
+        ("HAS_S2", TemplateArg::Bool(has_s2)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![rows, hd],
+        dtype,
+    }];
+    spec
+}
+
+/// Q8 screen L* threshold (`kernels/gpu/screen_lstar.metal`). Reduces the
+/// per-threadgroup `tgmax` upper bound to one threshold per row.
+/// Dispatch with `grid = [TG, rows, 1]`, `threadgroup = [TG, 1, 1]` (`TG = 1024`).
+pub fn screen_lstar(rows: usize, n_tg: usize, tg: usize) -> KernelSpec {
+    let mut spec = KernelSpec::new("screen_lstar", gpu_body!("screen_lstar.metal"));
+    spec.inputs = vec!["tgmax".into(), "ptab".into()];
+    spec.templates = vec![
+        ("NTG", TemplateArg::Int(n_tg as i32)),
+        ("TG", TemplateArg::Int(tg as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "thr".into(),
+        shape: vec![rows],
+        dtype: DType::F32,
+    }];
+    spec
+}
+
+/// Candidate-gather GEMV for the screen (`kernels/gpu/gather_gemv.metal`).
+/// Reads weight rows through `cand[0..count)`. Returns `(spec, grid, threadgroup)`.
+pub fn gather_gemv(
+    dtype: DType,
+    rows: usize,
+    in_dim: usize,
+    cap: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let (bm, bn, sm, sn, tm, tn) = gemv_params(cap, in_dim);
+    let per_tgp = bm * sm * tm;
+    let threads = 32 * bn * bm;
+    let n_tgp = cap.div_ceil(per_tgp);
+    let mut spec = KernelSpec::new("gather_gemv", gpu_body!("gather_gemv.metal"));
+    spec.inputs = vec!["mat".into(), "vec".into(), "cand".into(), "count".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("R", TemplateArg::Int(rows as i32)),
+        ("IN", TemplateArg::Int(in_dim as i32)),
+        ("OUT", TemplateArg::Int(cap as i32)),
+        ("BM", TemplateArg::Int(bm as i32)),
+        ("BN", TemplateArg::Int(bn as i32)),
+        ("SM", TemplateArg::Int(sm as i32)),
+        ("SN", TemplateArg::Int(sn as i32)),
+        ("TM", TemplateArg::Int(tm as i32)),
+        ("TN", TemplateArg::Int(tn as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![rows, cap],
+        dtype,
+    }];
+    (spec, [n_tgp * threads, 1, 1], [threads, 1, 1])
+}
+
+/// Screen final exact argmax (`kernels/gpu/screen_final.metal`). Requires
+/// `ARGMAX_BETTER` tie-break header.
+/// Dispatch with `grid = [TG, rows, 1]`, `threadgroup = [TG, 1, 1]`.
+pub fn screen_final(rows: usize, cap: usize, tg: usize) -> KernelSpec {
+    let mut spec = KernelSpec::new("screen_final", gpu_body!("screen_final.metal"));
+    spec.header = include_hdr!("gumbel_splitmix64.h").to_string();
+    spec.inputs = vec![
+        "rech".into(),
+        "cand".into(),
+        "count".into(),
+        "ttab".into(),
+        "bias".into(),
+        "thr".into(),
+    ];
+    spec.templates = vec![
+        ("CAP", TemplateArg::Int(cap as i32)),
+        ("TG", TemplateArg::Int(tg as i32)),
+        ("R", TemplateArg::Int(rows as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![rows],
+        dtype: DType::I32,
+    }];
+    spec
+}
+
+/// Prefill residual add + RMSNorm (`kernels/gpu/prefill_residual_rms.metal`).
+/// Two F32 outputs, `res` (the residual) and `nrm` (residual * rsqrt(mean + eps)).
+/// Threadgroup is `rms_tg(d) = 32 * ceil(ceil(d/4) / 32)`.
+/// Dispatch with `grid = [rows * tg, 1, 1]`, `threadgroup = [tg, 1, 1]`.
+pub fn prefill_residual_rms(d: usize, rows: usize, boundary: bool) -> KernelSpec {
+    let mut spec = KernelSpec::new("prefill_residual_rms", gpu_body!("prefill_residual_rms.metal"));
+    spec.inputs = vec!["h".into(), "a".into(), "eps".into()];
+    spec.templates = vec![
+        ("D", TemplateArg::Int(d as i32)),
+        ("BOUNDARY", TemplateArg::Bool(boundary)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec {
+            name: "res".into(),
+            shape: vec![rows, d],
+            dtype: DType::F32,
+        },
+        OutputSpec {
+            name: "nrm".into(),
+            shape: vec![rows, d],
+            dtype: DType::F32,
+        },
+    ];
+    spec
+}
+
+/// Prefill residual out cast (`kernels/gpu/prefill_residual_out.metal`):
+/// `(residual + f32(m)).astype(out_dtype)`. Requires `NO_FMA` header.
+/// Dispatch with `grid = [N, 1, 1]`, `threadgroup = [256, 1, 1]`.
+pub fn prefill_residual_out(dtype: DType, n: usize) -> KernelSpec {
+    let mut spec = KernelSpec::new("prefill_residual_out", gpu_body!("prefill_residual_out.metal"))
+        .header(NO_FMA);
+    spec.inputs = vec!["res".into(), "m".into()];
+    spec.templates = vec![
+        ("N", TemplateArg::Int(n as i32)),
+        ("T", TemplateArg::DType(dtype)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![n],
+        dtype,
     }];
     spec
 }

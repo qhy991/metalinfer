@@ -70,6 +70,11 @@ impl KernelSpec {
         self
     }
 
+    pub fn header(mut self, header: impl Into<String>) -> Self {
+        self.header = header.into();
+        self
+    }
+
     pub fn with_atomic_outputs(mut self) -> Self {
         self.atomic_outputs = true;
         self

@@ -165,3 +165,16 @@ tools/extract_apxinf_inkling2.py from ApxInf PR #270 (commit a4a60e53) and
 PR #271 (commit 627cf094), building on PR #255 (commit 3ebc8933).
 Apache-2.0, with multirow GEMV reduction structure adapting Apple MLX 0.32.4
 gemv.h (Copyright (c) 2023-2024 Apple Inc., MIT License).
+
+The inkling2 gap kernels extracted on 2026-12-04 (wide_gemv,
+moe_combine_sorted, moe_combine_rows, screen_lstar, gather_gemv,
+screen_final, prefill_residual_rms, prefill_residual_out) and the general-lane
+files (f16_gate_swiglu, f16_gemm_bf16 and variants, pad_rows_f16,
+q4_row_decode_f16, q4_transpose_decode_{bf16,f16}, interleaved_qk_norm_rope,
+swiglu_down_m1_packed, swiglu_gate_up_m2, mpp_f16_gemm_bf16 variants, and
+kernels/include/steel_gate_swiglu.h) are byte-identical to ApxInf PR #271
+head 627cf094's crates/apxinf-mlx/native/ sources and consts. Their Steel and
+SwiGLU epilogue structure derives from Apple MLX 0.32.3/0.32.4
+(Copyright (c) 2023-2024 Apple Inc., MIT License); the EngineTailor
+adaptation is MIT, Copyright 2026 Haiyan Qin; interleaved_qk_norm_rope
+adapts mflux revision f0bf9cf0 (MIT, Copyright 2026 Filip Strand).
