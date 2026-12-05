@@ -62,8 +62,10 @@ def _load_receipt(name: str) -> dict:
 def render_vs_mlx_svg(theme_name: str) -> str:
     t = THEMES[theme_name]
     rows_spec = [
+        ("h3_quantize_bf16_int8_rows_vs_mlx", "h3_quantize_bf16_int8_rows", "R=1K, W=3072 BF16→INT8 · Dynamic quant"),
         ("h3_qkv_rope_bf16_vs_mlx", "h3_qkv_rope_bf16", "SEQ=1K, H=24, D=128 BF16 · Coop QKV+RoPE"),
         ("interleaved_qk_norm_rope_vs_mlx", "interleaved_qk_norm_rope", "L=1K, H=24, D=128 BF16 · Q/K RMSNorm+RoPE"),
+        ("h3_gate_adaln_quantize_int8_vs_mlx", "h3_gate_adaln_quantize_int8", "R=1K, W=3072 BF16→INT8 · Gate+AdaLN+Quant"),
         ("gdn_fused_prep_vs_mlx", "gdn_fused_prep", "T=512, C=6144 BF16 · Conv+SiLU+Split+L2Norm"),
         ("h3_gate_adaln_bf16_vs_mlx", "h3_gate_adaln_bf16", "R=1K, W=3072 BF16 · Gate+RMSNorm+AdaLN"),
         ("attn_res_vs_mlx", "attn_res", "R=256, NS=3, Q=2, H=2048 · Softmax mix"),
@@ -71,6 +73,8 @@ def render_vs_mlx_svg(theme_name: str) -> str:
         ("moe_swiglu_scaled_vs_mlx", "moe_swiglu_scaled", "P=256, I=768 BF16 · Softcap SwiGLU+Scale"),
         ("causal_depthwise_conv_vs_mlx", "causal_depthwise_conv", "L=512, C=6144, K=4 BF16 · Causal DWConv"),
         ("sample_gumbel_vs_mlx", "sample_gumbel", "R=4, V=131K, T=0.7 · GPU Gumbel-Max"),
+        ("layer_norm_modulate_4096_vs_mlx", "layer_norm_modulate_4096", "T=1K, D=4096 BF16 · LayerNorm+AdaLN"),
+        ("gated_residual_layer_norm_modulate_4096_vs_mlx", "gated_res_ln_mod_4096", "T=1K, D=4096 BF16 · TanhGate+LN+AdaLN"),
         ("xattn_verify_vs_mlx", "xattn_verify", "ctx=4K, R=4, Hq=32 · Banded verify SDPA"),
         ("multirow_gemv_qkv3_vs_mlx", "multirow_gemv_qkv3", "R=4, 2048→6144 BF16 · 3-way QKV"),
         ("sample_topkp_vs_mlx", "sample_topkp", "R=4, V=131K, top_p=0.95 · Sparse nucleus"),
@@ -99,7 +103,7 @@ def render_vs_mlx_svg(theme_name: str) -> str:
     w, h = 760, bottom_y + 52
     left = 244
     bar_max_w = 276
-    max_x = 9.0
+    max_x = 10.0
 
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" fill="none" role="img" aria-label="MetalInfer vs MLX {mlx_ver_label} kernel speedup">',
@@ -113,7 +117,7 @@ def render_vs_mlx_svg(theme_name: str) -> str:
         f'  <text x="{w - 24}" y="82" text-anchor="end" font-family="{FONT}" font-size="11" font-weight="600" fill="{t["sublabel"]}">Median (MetalInfer vs MLX)</text>',
     ]
 
-    for tick in [0.0, 1.0, 3.0, 6.0, 9.0]:
+    for tick in [0.0, 1.0, 2.5, 5.0, 7.5, 10.0]:
         x = left + (tick / max_x) * bar_max_w
         stroke = t["axis"] if tick == 1.0 else t["grid"]
         dash = ' stroke-dasharray="4 3"' if tick == 1.0 else ""
@@ -121,7 +125,7 @@ def render_vs_mlx_svg(theme_name: str) -> str:
         lines.append(
             f'  <line x1="{x:.1f}" y1="{top_y}" x2="{x:.1f}" y2="{bottom_y}" stroke="{stroke}" stroke-width="{sw}"{dash}/>'
         )
-        lbl = "1.0× (MLX)" if tick == 1.0 else f"{int(tick)}×"
+        lbl = "1.0× (MLX)" if tick == 1.0 else (f"{tick:g}×")
         weight = "600" if tick == 1.0 else "400"
         lines.append(
             f'  <text x="{x:.1f}" y="{bottom_y + 18}" text-anchor="middle" font-family="{MONO}" font-size="10.5" font-weight="{weight}" fill="{t["sublabel"]}">{lbl}</text>'

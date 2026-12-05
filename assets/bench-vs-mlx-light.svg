@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 766" width="760" height="766" fill="none" role="img" aria-label="MetalInfer vs MLX 0.32.4–0.32.5 kernel speedup">
-  <rect x="0.5" y="0.5" width="759" height="765" rx="12" fill="#ffffff" stroke="#e4e4e7"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 950" width="760" height="950" fill="none" role="img" aria-label="MetalInfer vs MLX 0.32.4–0.32.5 kernel speedup">
+  <rect x="0.5" y="0.5" width="759" height="949" rx="12" fill="#ffffff" stroke="#e4e4e7"/>
   <text x="24" y="38" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="700" fill="#09090b">Isolated Kernel Speedup vs Stock MLX 0.32.4–0.32.5</text>
   <text x="24" y="58" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#52525b">Apple M5 Ultra (applegpu_g17d) · Paired AB/BA (40 blocks, exclusive GPU lock) · Higher is faster (MLX = 1.00×)</text>
   <rect x="24" y="72" width="12" height="12" rx="3" fill="#ea580c"/>
@@ -7,119 +7,153 @@
   <rect x="124" y="72" width="12" height="12" rx="3" fill="#a1a1aa"/>
   <text x="142" y="82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="12" fill="#52525b">MLX 0.32.4–0.32.5 stock (1.00×)</text>
   <text x="736" y="82" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="11" font-weight="600" fill="#71717a">Median (MetalInfer vs MLX)</text>
-  <line x1="244.0" y1="104" x2="244.0" y2="714" stroke="#f4f4f5" stroke-width="1"/>
-  <text x="244.0" y="732" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#71717a">0×</text>
-  <line x1="274.7" y1="104" x2="274.7" y2="714" stroke="#d4d4d8" stroke-width="1.5" stroke-dasharray="4 3"/>
-  <text x="274.7" y="732" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#71717a">1.0× (MLX)</text>
-  <line x1="336.0" y1="104" x2="336.0" y2="714" stroke="#f4f4f5" stroke-width="1"/>
-  <text x="336.0" y="732" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#71717a">3×</text>
-  <line x1="428.0" y1="104" x2="428.0" y2="714" stroke="#f4f4f5" stroke-width="1"/>
-  <text x="428.0" y="732" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#71717a">6×</text>
-  <line x1="520.0" y1="104" x2="520.0" y2="714" stroke="#f4f4f5" stroke-width="1"/>
-  <text x="520.0" y="732" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#71717a">9×</text>
-  <text x="24" y="123" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">h3_qkv_rope_bf16</text>
-  <text x="24" y="138" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">SEQ=1K, H=24, D=128 BF16 · Coop QKV+RoPE</text>
-  <rect x="244" y="131" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="113" width="266.8" height="14" rx="4" fill="#ea580c"/>
-  <rect x="518.8" y="111" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="542.8" y="124" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">8.70×</text>
-  <text x="736" y="123" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">38.7 vs 336.8 us</text>
+  <line x1="244.0" y1="104" x2="244.0" y2="898" stroke="#f4f4f5" stroke-width="1"/>
+  <text x="244.0" y="916" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#71717a">0×</text>
+  <line x1="271.6" y1="104" x2="271.6" y2="898" stroke="#d4d4d8" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="271.6" y="916" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#71717a">1.0× (MLX)</text>
+  <line x1="313.0" y1="104" x2="313.0" y2="898" stroke="#f4f4f5" stroke-width="1"/>
+  <text x="313.0" y="916" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#71717a">2.5×</text>
+  <line x1="382.0" y1="104" x2="382.0" y2="898" stroke="#f4f4f5" stroke-width="1"/>
+  <text x="382.0" y="916" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#71717a">5×</text>
+  <line x1="451.0" y1="104" x2="451.0" y2="898" stroke="#f4f4f5" stroke-width="1"/>
+  <text x="451.0" y="916" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#71717a">7.5×</text>
+  <line x1="520.0" y1="104" x2="520.0" y2="898" stroke="#f4f4f5" stroke-width="1"/>
+  <text x="520.0" y="916" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400" fill="#71717a">10×</text>
+  <text x="24" y="123" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">h3_quantize_bf16_int8_rows</text>
+  <text x="24" y="138" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=1K, W=3072 BF16→INT8 · Dynamic quant</text>
+  <rect x="244" y="131" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="113" width="254.8" height="14" rx="4" fill="#ea580c"/>
+  <rect x="506.8" y="111" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="530.8" y="124" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">9.23×</text>
+  <text x="736" y="123" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">16.2 vs 149.8 us</text>
   <text x="736" y="138" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
-  <text x="24" y="169" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">interleaved_qk_norm_rope</text>
-  <text x="24" y="184" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">L=1K, H=24, D=128 BF16 · Q/K RMSNorm+RoPE</text>
-  <rect x="244" y="177" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="159" width="248.8" height="14" rx="4" fill="#ea580c"/>
-  <rect x="500.8" y="157" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="524.8" y="170" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">8.11×</text>
-  <text x="736" y="169" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">56.1 vs 454.8 us</text>
+  <text x="24" y="169" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">h3_qkv_rope_bf16</text>
+  <text x="24" y="184" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">SEQ=1K, H=24, D=128 BF16 · Coop QKV+RoPE</text>
+  <rect x="244" y="177" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="159" width="240.1" height="14" rx="4" fill="#ea580c"/>
+  <rect x="492.1" y="157" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="516.1" y="170" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">8.70×</text>
+  <text x="736" y="169" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">38.7 vs 336.8 us</text>
   <text x="736" y="184" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
-  <text x="24" y="215" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">gdn_fused_prep</text>
-  <text x="24" y="230" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">T=512, C=6144 BF16 · Conv+SiLU+Split+L2Norm</text>
-  <rect x="244" y="223" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="205" width="185.2" height="14" rx="4" fill="#ea580c"/>
-  <rect x="437.2" y="203" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="461.2" y="216" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">6.04×</text>
-  <text x="736" y="215" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">32.1 vs 193.9 us</text>
+  <text x="24" y="215" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">interleaved_qk_norm_rope</text>
+  <text x="24" y="230" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">L=1K, H=24, D=128 BF16 · Q/K RMSNorm+RoPE</text>
+  <rect x="244" y="223" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="205" width="223.9" height="14" rx="4" fill="#ea580c"/>
+  <rect x="475.9" y="203" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="499.9" y="216" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">8.11×</text>
+  <text x="736" y="215" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">56.1 vs 454.8 us</text>
   <text x="736" y="230" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
-  <text x="24" y="261" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">h3_gate_adaln_bf16</text>
-  <text x="24" y="276" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=1K, W=3072 BF16 · Gate+RMSNorm+AdaLN</text>
-  <rect x="244" y="269" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="251" width="183.5" height="14" rx="4" fill="#ea580c"/>
-  <rect x="435.5" y="249" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="459.5" y="262" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">5.98×</text>
-  <text x="736" y="261" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">56.8 vs 339.6 us</text>
+  <text x="24" y="261" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">h3_gate_adaln_quantize_int8</text>
+  <text x="24" y="276" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=1K, W=3072 BF16→INT8 · Gate+AdaLN+Quant</text>
+  <rect x="244" y="269" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="251" width="205.4" height="14" rx="4" fill="#ea580c"/>
+  <rect x="457.4" y="249" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="481.4" y="262" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">7.44×</text>
+  <text x="736" y="261" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">52.6 vs 391.7 us</text>
   <text x="736" y="276" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
-  <text x="24" y="307" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">attn_res</text>
-  <text x="24" y="322" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=256, NS=3, Q=2, H=2048 · Softmax mix</text>
-  <rect x="244" y="315" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="297" width="174.5" height="14" rx="4" fill="#ea580c"/>
-  <rect x="426.5" y="295" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="450.5" y="308" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">5.69×</text>
-  <text x="736" y="307" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">15.6 vs 88.9 us</text>
+  <text x="24" y="307" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">gdn_fused_prep</text>
+  <text x="24" y="322" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">T=512, C=6144 BF16 · Conv+SiLU+Split+L2Norm</text>
+  <rect x="244" y="315" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="297" width="166.7" height="14" rx="4" fill="#ea580c"/>
+  <rect x="418.7" y="295" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="442.7" y="308" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">6.04×</text>
+  <text x="736" y="307" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">32.1 vs 193.9 us</text>
   <text x="736" y="322" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
-  <text x="24" y="353" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">l2_clip_fused</text>
-  <text x="24" y="368" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">L=512, H=32, D=128 F32 · Scale+L2Clip+Tau</text>
-  <rect x="244" y="361" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="343" width="110.8" height="14" rx="4" fill="#ea580c"/>
-  <rect x="362.8" y="341" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="386.8" y="354" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">3.61×</text>
-  <text x="736" y="353" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">19.6 vs 71.0 us</text>
+  <text x="24" y="353" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">h3_gate_adaln_bf16</text>
+  <text x="24" y="368" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=1K, W=3072 BF16 · Gate+RMSNorm+AdaLN</text>
+  <rect x="244" y="361" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="343" width="165.2" height="14" rx="4" fill="#ea580c"/>
+  <rect x="417.2" y="341" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="441.2" y="354" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">5.98×</text>
+  <text x="736" y="353" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">56.8 vs 339.6 us</text>
   <text x="736" y="368" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
-  <text x="24" y="399" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">moe_swiglu_scaled</text>
-  <text x="24" y="414" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">P=256, I=768 BF16 · Softcap SwiGLU+Scale</text>
-  <rect x="244" y="407" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="389" width="107.2" height="14" rx="4" fill="#ea580c"/>
-  <rect x="359.2" y="387" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="383.2" y="400" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">3.50×</text>
-  <text x="736" y="399" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">11.4 vs 39.8 us</text>
+  <text x="24" y="399" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">attn_res</text>
+  <text x="24" y="414" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=256, NS=3, Q=2, H=2048 · Softmax mix</text>
+  <rect x="244" y="407" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="389" width="157.0" height="14" rx="4" fill="#ea580c"/>
+  <rect x="409.0" y="387" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="433.0" y="400" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">5.69×</text>
+  <text x="736" y="399" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">15.6 vs 88.9 us</text>
   <text x="736" y="414" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
-  <text x="24" y="445" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">causal_depthwise_conv</text>
-  <text x="24" y="460" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">L=512, C=6144, K=4 BF16 · Causal DWConv</text>
-  <rect x="244" y="453" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="435" width="106.0" height="14" rx="4" fill="#ea580c"/>
-  <rect x="358.0" y="433" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="382.0" y="446" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">3.46×</text>
-  <text x="736" y="445" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">26.3 vs 90.9 us</text>
+  <text x="24" y="445" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">l2_clip_fused</text>
+  <text x="24" y="460" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">L=512, H=32, D=128 F32 · Scale+L2Clip+Tau</text>
+  <rect x="244" y="453" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="435" width="99.7" height="14" rx="4" fill="#ea580c"/>
+  <rect x="351.7" y="433" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="375.7" y="446" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">3.61×</text>
+  <text x="736" y="445" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">19.6 vs 71.0 us</text>
   <text x="736" y="460" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
-  <text x="24" y="491" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">sample_gumbel</text>
-  <text x="24" y="506" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=4, V=131K, T=0.7 · GPU Gumbel-Max</text>
-  <rect x="244" y="499" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="481" width="85.2" height="14" rx="4" fill="#ea580c"/>
-  <rect x="337.2" y="479" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="361.2" y="492" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">2.78×</text>
-  <text x="736" y="491" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">38.1 vs 106.0 us</text>
-  <text x="736" y="506" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">39/40 paired wins</text>
-  <text x="24" y="537" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">xattn_verify</text>
-  <text x="24" y="552" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">ctx=4K, R=4, Hq=32 · Banded verify SDPA</text>
-  <rect x="244" y="545" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="527" width="43.3" height="14" rx="4" fill="#ea580c"/>
-  <rect x="295.3" y="525" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="319.3" y="538" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">1.41×</text>
-  <text x="736" y="537" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">123.4 vs 174.3 us</text>
+  <text x="24" y="491" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">moe_swiglu_scaled</text>
+  <text x="24" y="506" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">P=256, I=768 BF16 · Softcap SwiGLU+Scale</text>
+  <rect x="244" y="499" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="481" width="96.5" height="14" rx="4" fill="#ea580c"/>
+  <rect x="348.5" y="479" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="372.5" y="492" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">3.50×</text>
+  <text x="736" y="491" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">11.4 vs 39.8 us</text>
+  <text x="736" y="506" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
+  <text x="24" y="537" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">causal_depthwise_conv</text>
+  <text x="24" y="552" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">L=512, C=6144, K=4 BF16 · Causal DWConv</text>
+  <rect x="244" y="545" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="527" width="95.4" height="14" rx="4" fill="#ea580c"/>
+  <rect x="347.4" y="525" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="371.4" y="538" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">3.46×</text>
+  <text x="736" y="537" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">26.3 vs 90.9 us</text>
   <text x="736" y="552" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
-  <text x="24" y="583" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">multirow_gemv_qkv3</text>
-  <text x="24" y="598" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=4, 2048→6144 BF16 · 3-way QKV</text>
-  <rect x="244" y="591" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="573" width="37.1" height="14" rx="4" fill="#ea580c"/>
-  <rect x="289.1" y="571" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="313.1" y="584" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">1.21×</text>
-  <text x="736" y="583" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">30.8 vs 37.3 us</text>
-  <text x="736" y="598" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">38/40 paired wins</text>
-  <text x="24" y="629" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">sample_topkp</text>
-  <text x="24" y="644" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=4, V=131K, top_p=0.95 · Sparse nucleus</text>
-  <rect x="244" y="637" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="619" width="36.6" height="14" rx="4" fill="#ea580c"/>
-  <rect x="288.6" y="617" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="312.6" y="630" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">1.19×</text>
-  <text x="736" y="629" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">396.6 vs 472.9 us</text>
+  <text x="24" y="583" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">sample_gumbel</text>
+  <text x="24" y="598" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=4, V=131K, T=0.7 · GPU Gumbel-Max</text>
+  <rect x="244" y="591" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="573" width="76.7" height="14" rx="4" fill="#ea580c"/>
+  <rect x="328.7" y="571" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="352.7" y="584" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">2.78×</text>
+  <text x="736" y="583" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">38.1 vs 106.0 us</text>
+  <text x="736" y="598" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">39/40 paired wins</text>
+  <text x="24" y="629" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">layer_norm_modulate_4096</text>
+  <text x="24" y="644" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">T=1K, D=4096 BF16 · LayerNorm+AdaLN</text>
+  <rect x="244" y="637" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="619" width="71.9" height="14" rx="4" fill="#ea580c"/>
+  <rect x="323.9" y="617" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="347.9" y="630" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">2.61×</text>
+  <text x="736" y="629" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">19.0 vs 49.6 us</text>
   <text x="736" y="644" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
-  <text x="24" y="675" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">moe_slot_m4_qmv_swiglu</text>
-  <text x="24" y="690" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=6, E=64, NVFP4 · Fused MoE + SwiGLU</text>
-  <rect x="244" y="683" width="30.7" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
-  <rect x="244" y="665" width="35.8" height="14" rx="4" fill="#ea580c"/>
-  <rect x="287.8" y="663" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
-  <text x="311.8" y="676" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">1.17×</text>
-  <text x="736" y="675" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">74.1 vs 86.6 us</text>
-  <text x="736" y="690" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">38/40 paired wins</text>
-  <text x="24" y="752" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#71717a">Raw receipts: evidence/receipts/*_vs_mlx.json · Reproduce: python -m metalinfer.bench --op all</text>
+  <text x="24" y="675" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">gated_res_ln_mod_4096</text>
+  <text x="24" y="690" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">T=1K, D=4096 BF16 · TanhGate+LN+AdaLN</text>
+  <rect x="244" y="683" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="665" width="53.3" height="14" rx="4" fill="#ea580c"/>
+  <rect x="305.3" y="663" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="329.3" y="676" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">1.93×</text>
+  <text x="736" y="675" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">54.7 vs 105.8 us</text>
+  <text x="736" y="690" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">39/40 paired wins</text>
+  <text x="24" y="721" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">xattn_verify</text>
+  <text x="24" y="736" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">ctx=4K, R=4, Hq=32 · Banded verify SDPA</text>
+  <rect x="244" y="729" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="711" width="39.0" height="14" rx="4" fill="#ea580c"/>
+  <rect x="291.0" y="709" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="315.0" y="722" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">1.41×</text>
+  <text x="736" y="721" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">123.4 vs 174.3 us</text>
+  <text x="736" y="736" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
+  <text x="24" y="767" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">multirow_gemv_qkv3</text>
+  <text x="24" y="782" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=4, 2048→6144 BF16 · 3-way QKV</text>
+  <rect x="244" y="775" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="757" width="33.4" height="14" rx="4" fill="#ea580c"/>
+  <rect x="285.4" y="755" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="309.4" y="768" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">1.21×</text>
+  <text x="736" y="767" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">30.8 vs 37.3 us</text>
+  <text x="736" y="782" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">38/40 paired wins</text>
+  <text x="24" y="813" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">sample_topkp</text>
+  <text x="24" y="828" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=4, V=131K, top_p=0.95 · Sparse nucleus</text>
+  <rect x="244" y="821" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="803" width="32.9" height="14" rx="4" fill="#ea580c"/>
+  <rect x="284.9" y="801" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="308.9" y="814" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">1.19×</text>
+  <text x="736" y="813" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">396.6 vs 472.9 us</text>
+  <text x="736" y="828" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">40/40 paired wins</text>
+  <text x="24" y="859" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#18181b">moe_slot_m4_qmv_swiglu</text>
+  <text x="24" y="874" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="9.5" fill="#71717a">R=6, E=64, NVFP4 · Fused MoE + SwiGLU</text>
+  <rect x="244" y="867" width="27.6" height="9" rx="3" fill="#a1a1aa" opacity="0.85"/>
+  <rect x="244" y="849" width="32.2" height="14" rx="4" fill="#ea580c"/>
+  <rect x="284.2" y="847" width="48" height="18" rx="9" fill="#fff7ed" stroke="#fed7aa"/>
+  <text x="308.2" y="860" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#c2410c">1.17×</text>
+  <text x="736" y="859" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#18181b">74.1 vs 86.6 us</text>
+  <text x="736" y="874" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#71717a">38/40 paired wins</text>
+  <text x="24" y="936" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#71717a">Raw receipts: evidence/receipts/*_vs_mlx.json · Reproduce: python -m metalinfer.bench --op all</text>
 </svg>
