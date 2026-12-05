@@ -1,0 +1,93 @@
+{
+ "schema": "metalinfer-power-paired.v1",
+ "op": "h3_qkv_rope_bf16",
+ "shape": "SEQ=1024, H=24, D=128, ROPE_HALF=64, BF16",
+ "mlx_version": "0.32.5",
+ "valid": true,
+ "notes": "clean paired window",
+ "host": "infini-studiodeMac-Studio.local",
+ "hw_model": "Mac17,15",
+ "macos": "27.2.1",
+ "interval_ms": 100,
+ "sampler": "/usr/local/sbin/ane-powermetrics",
+ "locks": [
+  "/tmp/enginetailor-metal.lock",
+  "/Users/infini-studio/.cache/enginetailor/metal-measure.lock"
+ ],
+ "load_seconds": 15.0,
+ "idle_seconds": 10.0,
+ "coverage": {
+  "idle_before": 1.0,
+  "candidate": 1.0,
+  "baseline": 1.0,
+  "idle_after": 1.0
+ },
+ "baseline_mean_w": {
+  "cpu": 1.0954009203837336,
+  "gpu": 0.003120444998970997,
+  "ane": 0.0
+ },
+ "candidate": {
+  "calls": 445312,
+  "iterations": 13916,
+  "loop_elapsed_s": 15.0,
+  "ms_per_call": 0.03368424834722621,
+  "load_mean_w": {
+   "cpu": 5.9507879921914455,
+   "gpu": 86.94185834785767,
+   "ane": 0.0
+  },
+  "joules_above_baseline": {
+   "cpu": 73.37403649348367,
+   "gpu": 1313.8079484169284,
+   "ane": 0.0
+  },
+  "j_per_call": {
+   "cpu": 0.00016476995116566288,
+   "gpu": 0.002950308881002372,
+   "ane": 0.0
+  },
+  "total_j_per_call": 0.0031150788321680353,
+  "edp_gpu_j_s": 9.937893704871097e-08,
+  "edp_total_j_s": 1.049290890039355e-07
+ },
+ "baseline": {
+  "calls": 43968,
+  "iterations": 1374,
+  "loop_elapsed_s": 15.006,
+  "ms_per_call": 0.34129366812227074,
+  "load_mean_w": {
+   "cpu": 5.651980329211535,
+   "gpu": 26.383400037157177,
+   "ane": 0.0
+  },
+  "joules_above_baseline": {
+   "cpu": 68.8247762187896,
+   "gpu": 398.46048463500057,
+   "ane": 0.0
+  },
+  "j_per_call": {
+   "cpu": 0.0015653378870721796,
+   "gpu": 0.009062511022448157,
+   "ane": 0.0
+  },
+  "total_j_per_call": 0.010627848909520336,
+  "edp_gpu_j_s": 3.0929776292498416e-06,
+  "edp_total_j_s": 3.6272175385794706e-06
+ },
+ "comparison": {
+  "latency_speedup": 10.132144395924309,
+  "gpu_energy_delta_pct": -67.44490711576125,
+  "total_energy_delta_pct": -70.68947010172892,
+  "gpu_energy_reduction_x": 3.07171600939938,
+  "total_energy_reduction_x": 3.4117431635345024,
+  "edp_gpu_speedup": 31.12307015050691,
+  "edp_total_speedup": 34.56827437473918
+ },
+ "gates": {
+  "coverage_ok": true,
+  "idle_gpu_ok": true,
+  "no_foreign": true,
+  "no_baseline_drift": true
+ }
+}

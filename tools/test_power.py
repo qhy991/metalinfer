@@ -139,5 +139,27 @@ class ReceiptTest(unittest.TestCase):
             rows = power.load_jsonl(intervals)
             self.assertEqual([r["label"] for r in rows], ["load"])
 
+    def test_build_paired_receipt_math(self):
+        import types
+        import power_bench_mlx
+        args = types.SimpleNamespace(op="demo", load_seconds=10.0, idle_seconds=5.0, interval_ms=100)
+        cand_loop = {"iterations": 100, "calls": 1000, "elapsed_s": 10.0}
+        base_loop = {"iterations": 20, "calls": 200, "elapsed_s": 10.0}
+        data = {
+            "intervals": {
+                "idle_before": [{"coverage": 1.0, "mean_w": {"cpu": 1.0, "gpu": 0.01, "ane": 0.0}}],
+                "idle_after": [{"coverage": 1.0, "mean_w": {"cpu": 1.0, "gpu": 0.01, "ane": 0.0}}],
+                "candidate": [{"coverage": 1.0, "mean_w": {"cpu": 3.0, "gpu": 20.0, "ane": 0.0},
+                               "joules_above_baseline": {"cpu": 20.0, "gpu": 200.0, "ane": 0.0}}],
+                "baseline": [{"coverage": 1.0, "mean_w": {"cpu": 3.0, "gpu": 20.0, "ane": 0.0},
+                              "joules_above_baseline": {"cpu": 20.0, "gpu": 200.0, "ane": 0.0}}],
+            }
+        }
+        r = power_bench_mlx.build_paired_receipt(args, "demo", "0.32.5", cand_loop, base_loop, data, {"hw_model": "Mac17,15", "macos": "27.2.1"}, [])
+        self.assertTrue(r["valid"])
+        self.assertAlmostEqual(r["comparison"]["latency_speedup"], 5.0, places=5)
+        self.assertAlmostEqual(r["comparison"]["gpu_energy_reduction_x"], 5.0, places=5)
+        self.assertAlmostEqual(r["comparison"]["edp_total_speedup"], 25.0, places=5)
+
 if __name__ == "__main__":
     unittest.main()

@@ -30,7 +30,9 @@ All headline comparisons benchmark **directly against stock MLX (`0.32.4`) and o
 </p>
 
 - Raw 40-block AB/BA receipts (exclusive GPU lock, parity checked before timing, MLX `0.32.4–0.32.5`):
+  [`h3_quantize_bf16_int8_rows`](evidence/receipts/h3_quantize_bf16_int8_rows_vs_mlx.md) (`9.23×`, 40/40),
   [`h3_qkv_rope_bf16`](evidence/receipts/h3_qkv_rope_bf16_vs_mlx.md) (`8.70×`, 40/40),
+  [`h3_gate_adaln_quantize_int8`](evidence/receipts/h3_gate_adaln_quantize_int8_vs_mlx.md) (`7.44×`, 40/40),
   [`interleaved_qk_norm_rope`](evidence/receipts/interleaved_qk_norm_rope_vs_mlx.md) (`8.11×`, 40/40),
   [`gdn_fused_prep`](evidence/receipts/gdn_fused_prep_vs_mlx.md) (`6.04×`, 40/40),
   [`h3_gate_adaln_bf16`](evidence/receipts/h3_gate_adaln_bf16_vs_mlx.md) (`5.98×`, 40/40),
@@ -39,6 +41,8 @@ All headline comparisons benchmark **directly against stock MLX (`0.32.4`) and o
   [`moe_swiglu_scaled`](evidence/receipts/moe_swiglu_scaled_vs_mlx.md) (`3.50×`, 40/40),
   [`causal_depthwise_conv`](evidence/receipts/causal_depthwise_conv_vs_mlx.md) (`3.46×`, 40/40),
   [`sample_gumbel`](evidence/receipts/sample_gumbel_vs_mlx.md) (`2.78×`, 39/40),
+  [`layer_norm_modulate_4096`](evidence/receipts/layer_norm_modulate_4096_vs_mlx.md) (`2.61×`, 40/40),
+  [`gated_residual_layer_norm_modulate_4096`](evidence/receipts/gated_residual_layer_norm_modulate_4096_vs_mlx.md) (`1.93×`, 39/40),
   [`xattn_verify`](evidence/receipts/xattn_verify_vs_mlx.md) (`1.41×`, 40/40),
   [`multirow_gemv_qkv3`](evidence/receipts/multirow_gemv_qkv3_vs_mlx.md) (`1.21×`, 38/40; also [`1.85×` vs 3× separate GEMV](evidence/receipts/multirow_gemv_qkv3.md)),
   [`sample_topkp`](evidence/receipts/sample_topkp_vs_mlx.md) (`1.19×`, 40/40),
@@ -138,6 +142,13 @@ Measured via `tools/power_bench.py` (`10 s` idle / `20 s` batched load / `10 s` 
 | `xattn_verify` (`ctx=4K, R=4, Hq=32`) | `106.4 us` | `13.6 mW` | `56.25 W` | `5.994 mJ` | `6.38e-07` | [JSON](evidence/receipts/xattn_verify-power.json) |
 | `multirow_gemv_qkv3` (`R=4, 2048→6144`) | `17.2 us` | `8.3 mW` | `52.33 W` | `0.903 mJ` | `1.55e-08` | [JSON](evidence/receipts/multirow_gemv_qkv3-power.json) |
 | `sample_gumbel_gpu` (`R=4, V=131K`) | `18.6 us` | `4.7 mW` | `22.54 W` | `0.419 mJ` | `7.77e-09` | [JSON](evidence/receipts/sample_gumbel_gpu-power.json) |
+
+Same-run paired energy vs Stock MLX (`tools/power_bench_mlx.py`, schema `metalinfer-power-paired.v1`, 100% coverage on all 4 windows):
+
+| kernel | latency speedup | GPU energy / call Δ | whole-machine energy / call Δ | total EDP improvement | receipt |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `h3_qkv_rope_bf16` | `10.13×` | `-67.4%` (`3.07×`) | **`-70.7%`** (`3.41×`) | **`34.57×`** | [JSON](evidence/receipts/h3_qkv_rope_bf16-power-vs-mlx.json) |
+| `gdn_fused_prep` | `6.09×` | `-63.2%` (`2.72×`) | **`-65.3%`** (`2.88×`) | **`17.54×`** | [JSON](evidence/receipts/gdn_fused_prep-power-vs-mlx.json) |
 
 ## Quick start
 

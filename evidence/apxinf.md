@@ -75,3 +75,12 @@ MLX `0.32.5` on Apple M5 Ultra (`applegpu_g17d`):
 | `interleaved_qk_norm_rope` | `B=1, L=1024, H=24, D=128, BF16` | `56.07 us` | `454.83 us` | `-87.67%` (`8.11×`) | `40/40` (`t=16.14`) | `evidence/receipts/interleaved_qk_norm_rope_vs_mlx.md` |
 | `gdn_fused_prep` | `T=512, Hk=Hv=16, Dk=Dv=128, S=4, BF16` | `32.10 us` | `193.85 us` | `-83.44%` (`6.04×`) | `40/40` (`t=9.56`) | `evidence/receipts/gdn_fused_prep_vs_mlx.md` |
 | `causal_depthwise_conv` | `B=1, L=512, C=6144, K=4, BF16` | `26.28 us` | `90.86 us` | `-71.08%` (`3.46×`) | `40/40` (`t=7.03`) | `evidence/receipts/causal_depthwise_conv_vs_mlx.md` |
+| `layer_norm_modulate_4096` | `B=1, T=1024, D=4096, BF16` | `19.04 us` | `49.62 us` | `-61.63%` (`2.61×`) | `40/40` (`t=20.48`) | `evidence/receipts/layer_norm_modulate_4096_vs_mlx.md` |
+| `gated_residual_layer_norm_modulate_4096` | `B=1, T=1024, D=4096, BF16` | `54.72 us` | `105.78 us` | `-48.26%` (`1.93×`) | `39/40` (`t=24.93`) | `evidence/receipts/gated_residual_layer_norm_modulate_4096_vs_mlx.md` |
+
+### Paired whole-machine power vs Stock MLX (`metalinfer-power-paired.v1`, `Mac17,15`)
+
+- `gdn_fused_prep` (`evidence/receipts/gdn_fused_prep-power-vs-mlx.json`, `"valid": true`, 100% coverage):
+  **`-63.2%` GPU energy** (`2.72×`),
+  **`-65.3%` whole-machine energy** (`2.88×`),
+  **`17.54×` total EDP improvement** vs Stock MLX `0.32.5` in the same run.
