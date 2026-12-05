@@ -358,5 +358,59 @@ class TestMetalInferOps(unittest.TestCase):
         self.assertLessEqual(float(mx.max(mx.abs(q.astype(mx.float32) - q_ref.astype(mx.float32))).item()), 2e-2)
         self.assertLessEqual(float(mx.max(mx.abs(k.astype(mx.float32) - k_ref.astype(mx.float32))).item()), 2e-2)
 
+    def test_layer_norm_modulate_4096_parity(self) -> None:
+        mx.random.seed(203)
+        t = 16
+        x = (mx.random.normal((1, t, 4096)) * 0.25).astype(mx.bfloat16)
+        mod = (mx.random.normal((1, t, 4096)) * 0.1).astype(mx.bfloat16)
+        got = mi.layer_norm_modulate_4096(x, mod)
+        ref = mx.fast.layer_norm(x, None, None, 1e-6) * (mx.array(1.0, dtype=mx.bfloat16) + mod)
+        mx.eval(got, ref)
+        diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
+        self.assertLessEqual(diff, 2e-2)
+
+    def test_gated_residual_layer_norm_modulate_4096_parity(self) -> None:
+        mx.random.seed(204)
+        t = 16
+        x = (mx.random.normal((1, t, 4096)) * 0.25).astype(mx.bfloat16)
+        a = (mx.random.normal((1, t, 4096)) * 0.25).astype(mx.bfloat16)
+        gate_mod = (mx.random.normal((1, t, 8192)) * 0.2).astype(mx.bfloat16)
+        mod = (mx.random.normal((1, t, 4096)) * 0.1).astype(mx.bfloat16)
+        x1, out = mi.gated_residual_layer_norm_modulate_4096(x, a, gate_mod, mod)
+        ref_x1 = x + mx.tanh(gate_mod[:, :, 4096:]).astype(mx.bfloat16) * a
+        ref_out = mx.fast.layer_norm(ref_x1, None, None, 1e-6) * (mx.array(1.0, dtype=mx.bfloat16) + mod)
+        mx.eval(x1, out, ref_x1, ref_out)
+        self.assertEqual(float(mx.max(mx.abs(x1.astype(mx.float32) - ref_x1.astype(mx.float32))).item()), 0.0)
+        self.assertLessEqual(float(mx.max(mx.abs(out.astype(mx.float32) - ref_out.astype(mx.float32))).item()), 2e-2)
+
+    def test_h3_quantize_bf16_int8_rows_parity(self) -> None:
+        mx.random.seed(205)
+        x = (mx.random.normal((32, 1024)) * 1.5).astype(mx.bfloat16)
+        q, s = mi.h3_quantize_bf16_int8_rows(x)
+        xf = x.astype(mx.float32)
+        ma = mx.max(mx.abs(xf), axis=-1, keepdims=True)
+        ref_s = mx.where(ma > 0, ma / 127.0, 1.0 / 127.0).squeeze(-1)
+        inv = mx.where(ma > 0, 127.0 / ma, 127.0)
+        ref_q = mx.clip(mx.round(xf * inv), -127, 127).astype(mx.int8)
+        mx.eval(q, s, ref_q, ref_s)
+        self.assertLessEqual(float(mx.max(mx.abs(s - ref_s)).item()), 1e-6)
+        self.assertLessEqual(int(mx.max(mx.abs(q.astype(mx.int32) - ref_q.astype(mx.int32))).item()), 1)
+
+    def test_h3_gate_adaln_quantize_int8_parity(self) -> None:
+        mx.random.seed(206)
+        rows, width, slots = 32, 1024, 6
+        res = (mx.random.normal((rows, width)) * 0.25).astype(mx.bfloat16)
+        br = (mx.random.normal((rows, width)) * 0.25).astype(mx.bfloat16)
+        mod = (mx.random.normal((2, slots, width)) * 0.1).astype(mx.bfloat16)
+        rmap = mx.array([r % 2 for r in range(rows)], dtype=mx.uint32)
+        w = (mx.random.normal((width,)) * 0.1 + 1.0).astype(mx.bfloat16)
+        gr, q, s = mi.h3_gate_adaln_quantize_int8(res, br, mod, rmap, w, mod, gate_slot=2, shift_slot=3, scale_slot=4, eps=1e-6)
+        ref_gr, ref_adaln = mi.h3_gate_adaln_bf16(res, br, mod, rmap, w, mod, gate_slot=2, shift_slot=3, scale_slot=4, eps=1e-6)
+        ref_q, ref_s = mi.h3_quantize_bf16_int8_rows(ref_adaln)
+        mx.eval(gr, q, s, ref_gr, ref_q, ref_s)
+        self.assertEqual(float(mx.max(mx.abs(gr.astype(mx.float32) - ref_gr.astype(mx.float32))).item()), 0.0)
+        self.assertLessEqual(float(mx.max(mx.abs(s - ref_s)).item()), 1e-5)
+        self.assertLessEqual(int(mx.max(mx.abs(q.astype(mx.int32) - ref_q.astype(mx.int32))).item()), 1)
+
 if __name__ == "__main__":
     unittest.main()

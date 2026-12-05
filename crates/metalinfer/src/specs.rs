@@ -2090,3 +2090,118 @@ pub fn h3_qkv_rope_bf16_coop(
     let head_groups = heads.div_ceil(4);
     (spec, [head_groups * 128, seq, 1], [128, 1, 1])
 }
+
+/// Fused non-affine LayerNorm (width=4096, eps=1e-6) + AdaLN scale modulation `(1 + mod)`.
+pub fn layer_norm_modulate_4096(rows: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new(
+        "layer_norm_modulate_4096",
+        gpu_body!("layer_norm_modulate_4096.metal"),
+    )
+    .strided();
+    spec.inputs = vec!["x".into(), "mod".into()];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, rows, 4096],
+        dtype: DType::BF16,
+    }];
+    (spec, [256, rows, 1], [256, 1, 1])
+}
+
+/// Fused tanh-gated residual + LayerNorm-4096 + AdaLN scale modulation (`qwen_image21`).
+pub fn gated_residual_layer_norm_modulate_4096(rows: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new(
+        "gated_residual_layer_norm_modulate_4096",
+        gpu_body!("gated_residual_layer_norm_modulate_4096.metal"),
+    )
+    .strided();
+    spec.inputs = vec!["x".into(), "a".into(), "gate_mod".into(), "mod".into()];
+    spec.output_shapes = vec![
+        OutputSpec {
+            name: "x1".into(),
+            shape: vec![1, rows, 4096],
+            dtype: DType::BF16,
+        },
+        OutputSpec {
+            name: "out".into(),
+            shape: vec![1, rows, 4096],
+            dtype: DType::BF16,
+        },
+    ];
+    (spec, [256, rows, 1], [256, 1, 1])
+}
+
+/// Fused MiniMax-H3 BF16 residual gate + SIMD RMSNorm + AdaLN + dynamic per-row INT8 quantizer.
+pub fn h3_gate_adaln_quantize_int8(
+    rows: usize,
+    width: usize,
+    slots: usize,
+    gate_slot: usize,
+    shift_slot: usize,
+    scale_slot: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new(
+        "h3_gate_adaln_quantize_int8",
+        gpu_body!("h3_gate_adaln_quantize_int8.metal"),
+    );
+    spec.inputs = vec![
+        "residual".into(),
+        "branch".into(),
+        "gate_modulation".into(),
+        "row_map".into(),
+        "weight".into(),
+        "norm_modulation".into(),
+        "eps".into(),
+    ];
+    spec.templates = vec![
+        ("ROWS", TemplateArg::Int(rows as i32)),
+        ("WIDTH", TemplateArg::Int(width as i32)),
+        ("SLOTS", TemplateArg::Int(slots as i32)),
+        ("GATE_SLOT", TemplateArg::Int(gate_slot as i32)),
+        ("SHIFT_SLOT", TemplateArg::Int(shift_slot as i32)),
+        ("SCALE_SLOT", TemplateArg::Int(scale_slot as i32)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec {
+            name: "gated_residual".into(),
+            shape: vec![rows, width],
+            dtype: DType::BF16,
+        },
+        OutputSpec {
+            name: "quantized".into(),
+            shape: vec![rows, width],
+            dtype: DType::I8,
+        },
+        OutputSpec {
+            name: "quantized_scales".into(),
+            shape: vec![rows],
+            dtype: DType::F32,
+        },
+    ];
+    (spec, [rows * 256, 1, 1], [256, 1, 1])
+}
+
+/// Dynamic per-row symmetric BF16 -> INT8 quantizer with SIMD max-abs reduction.
+pub fn h3_quantize_bf16_int8_rows(rows: usize, width: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new(
+        "h3_quantize_bf16_int8_rows",
+        gpu_body!("h3_quantize_bf16_int8_rows.metal"),
+    );
+    spec.inputs = vec!["input".into()];
+    spec.templates = vec![
+        ("ROWS", TemplateArg::Int(rows as i32)),
+        ("WIDTH", TemplateArg::Int(width as i32)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec {
+            name: "output".into(),
+            shape: vec![rows, width],
+            dtype: DType::I8,
+        },
+        OutputSpec {
+            name: "scales".into(),
+            shape: vec![rows],
+            dtype: DType::F32,
+        },
+    ];
+    (spec, [rows * 256, 1, 1], [256, 1, 1])
+}

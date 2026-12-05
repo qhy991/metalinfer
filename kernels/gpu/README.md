@@ -89,6 +89,9 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | `attn_res.metal` | apxinf (#271) | Attention-residual mix, two-phase softmax over blocks, `REGS` variant |
 | `h3_gate_adaln_bf16_exact_simd.metal` | h3-metal (MiniMax-H3) | Fused BF16 residual gate + exact 256-way SIMD-shuffle RMSNorm + AdaLN modulation |
 | `h3_qkv_rope_bf16_coop.metal` | h3-metal (MiniMax-H3) | Cooperative BF16 QKV split + per-head Q/K RMSNorm + split-half RoPE (4 heads/TG, D=128) |
+| `gated_residual_layer_norm_modulate_4096.metal` | EngineTailor (Qwen-Image 2.1) | Fused tanh-gated residual + LayerNorm-4096 + AdaLN scale modulation (BF16) |
+| `h3_gate_adaln_quantize_int8.metal` | h3-metal (MiniMax-H3) | Fused BF16 residual gate + SIMD RMSNorm + AdaLN + dynamic per-row symmetric INT8 quantizer |
+| `h3_quantize_bf16_int8_rows.metal` | h3-metal (MiniMax-H3) | Dynamic per-row symmetric BF16 → INT8 quantizer with SIMD max-abs reduction |
 
 ## NAX full attention
 

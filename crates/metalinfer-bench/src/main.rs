@@ -60,29 +60,35 @@ fn arg(args: &[String], i: usize, usage: &str) -> String {
 }
 
 fn list() -> Result<(), String> {
-    println!("GPU lane (kernels/gpu/, evidence/apxinf.md):");
-    println!("  packed_residual_rmsnorm   fused add + RMSNorm, -4.8% vs two launches");
-    println!("  causal_depthwise_conv     BF16 [1,L,C], launcher template path");
-    println!("  gated_delta_eight_lanes   Gated-DeltaNet recurrence, +4.27% bundled");
-    println!("  mpp_bf16_gemm_nt          Metal 4 MPP BF16 NT GEMM");
+    println!("MetalInfer Kernel & Bench Catalog (83 GPU .metal + 2 ANE .metal + NAX header-only)");
     println!();
-    println!("ANE lane (kernels/ane/, evidence/ane.md):");
-    println!("  ane_tile_handoff          GPU rows + ANE tiles to packed layout");
-    println!("  ane_tile_merge            merge ANE tile shards");
+    println!("Lanes:");
+    println!("  apxinf / general GPU (evidence/apxinf.md):  packed_residual_rmsnorm, causal_depthwise_conv,");
+    println!("    gdn_fused_prep, gated_delta_eight_lanes, interleaved_qk_norm_rope, mpp_bf16_gemm_nt,");
+    println!("    layer_norm_modulate_4096, gated_residual_layer_norm_modulate_4096, f16/q4 decode & Steel GEMM");
+    println!("  inkling2 (evidence/inkling2.md):            moe_slot_plan_m4 / moe_slot_m4_qmv[_swiglu],");
+    println!("    multirow_gemv_bf16 / qkv3 / router16, q8_screen_*, xattn_pass1_rows / pass2[_gate],");
+    println!("    sample_gumbel_p1 / argmax_p2, sample_topkp_*, markov_*, accept_len, loopmix_*,");
+    println!("    prefill_residual_rms, moe_swiglu_scaled, l2_clip_fused, attn_res, nax_full_attention");
+    println!("  minimax-h3 (evidence/minimax-h3.md):        h3_qkv_rope_bf16_coop, h3_gate_adaln_bf16_exact_simd,");
+    println!("    h3_gate_adaln_quantize_int8, h3_quantize_bf16_int8_rows");
+    println!("  ANE boundary (evidence/ane.md):             ane_tile_handoff, ane_tile_merge");
     println!();
-    println!("inkling2 (evidence/inkling2.md):");
-    println!("  flash_source / router_source / attn_res   oMLX 0.8.2 baseline kernels");
-    println!("  moe_slot_plan_m4 / moe_slot_m4_qmv[_swiglu]  M=4 shared-weight MoE QMV");
-    println!("  multirow_gemv_bf16 / multirow_gemv_qkv3   M=1..16 exact GEMV & 3-way QKV");
-    println!("  q8_screen_lm_head / q8_screen_select      certified Q8 g64 LM-head screen");
-    println!("  xattn_pass1_rows / xattn_pass2            split-KV banded verify attention");
-    println!("  sample_gumbel_p1 / argmax_p2              GPU SplitMix64 Gumbel-Max");
-    println!("  sample_topkp_stats / sample_topkp_collect GPU sparse nucleus compaction");
-    println!("  markov_sample_p1 / markov_sample_p2       fused Markov draft sampling");
-    println!("  accept_len                                GPU speculative accept prefix");
+    println!("Registered Rust correctness gates (`metalinfer-bench gate <name>`):");
+    println!("  packed_residual_rmsnorm, causal_depthwise_conv, moe_slot_plan_m4,");
+    println!("  multirow_gemv_bf16, multirow_gemv_qkv3, sample_gumbel_gpu,");
+    println!("  sample_topkp_collect, xattn_verify, accept_len,");
+    println!("  h3_gate_adaln_bf16, h3_qkv_rope_bf16,");
+    println!("  h3_gate_adaln_quantize_int8, h3_quantize_bf16_int8_rows");
+    println!();
+    println!("Registered Rust paired ABBA benches (`metalinfer-bench bench <name>`):");
+    println!("  packed_residual_rmsnorm, multirow_gemv_qkv3");
+    println!();
+    println!("Registered power-loop targets (`metalinfer-bench power-loop <name> <seconds>`):");
+    println!("  packed_residual_rmsnorm, multirow_gemv_qkv3, moe_slot_plan_m4,");
+    println!("  xattn_verify, sample_gumbel_gpu");
     Ok(())
 }
-
 /// Correctness gate. Runs one kernel against a host reference.
 fn gate(name: &str) -> Result<(), String> {
     match name {
@@ -97,6 +103,8 @@ fn gate(name: &str) -> Result<(), String> {
         "accept_len" => gate_accept_len(),
         "h3_gate_adaln_bf16" => gate_h3_gate_adaln_bf16(),
         "h3_qkv_rope_bf16" => gate_h3_qkv_rope_bf16(),
+        "h3_gate_adaln_quantize_int8" => gate_h3_gate_adaln_quantize_int8(),
+        "h3_quantize_bf16_int8_rows" => gate_h3_quantize_bf16_int8_rows(),
         other => Err(format!(
             "no gate for `{other}`. See evidence/*.md for each kernel's contract."
         )),
@@ -1191,6 +1199,121 @@ fn gate_h3_qkv_rope_bf16() -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("GATE FAIL h3_qkv_rope_bf16: v_exact={v_exact} max_q={max_q:.6} max_k={max_k:.6}"))
+    }
+}
+
+fn read_i8(buffer: &metal::Buffer, n: usize) -> Vec<i8> {
+    unsafe { std::slice::from_raw_parts(buffer.contents() as *const i8, n) }.to_vec()
+}
+
+fn gate_h3_quantize_bf16_int8_rows() -> Result<(), String> {
+    use metalinfer::shapes::minimax_h3 as h3;
+    let rows = h3::GATE_SEQ;
+    let width = 512usize;
+    let in_f: Vec<f32> = (0..rows * width).map(|i| (((i * 19 + 5) % 131) as f32 - 65.0) * 0.05).collect();
+    let in_b = bf16_bytes(&in_f);
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let in_t = upload_bf16(dev, &in_b, &[rows, width]);
+    let out_q = Tensor::allocate(dev, &[rows, width], DType::I8).map_err(|e| e.to_string())?;
+    let out_s = Tensor::allocate(dev, &[rows], DType::F32).map_err(|e| e.to_string())?;
+    let (spec, grid, tg) = specs::h3_quantize_bf16_int8_rows(rows, width);
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(&mut stream, &spec, &[in_t], &[out_q.clone(), out_s.clone()], grid, tg)
+        .map_err(|e| e.to_string())?;
+    stream.run();
+
+    let got_q = read_i8(&out_q.buffer, rows * width);
+    let got_s = read_f32(&out_s.buffer, rows);
+    let mut max_s_err = 0.0f32;
+    let mut max_q_err = 0i32;
+    for r in 0..rows {
+        let mut ma = 0.0f32;
+        for c in 0..width {
+            ma = ma.max(bf16_to_f32(in_b[r * width + c]).abs());
+        }
+        let exp_s = if ma > 0.0 { ma / 127.0 } else { 1.0 / 127.0 };
+        let inv_s = if ma > 0.0 { 127.0 / ma } else { 127.0 };
+        max_s_err = max_s_err.max((got_s[r] - exp_s).abs());
+        for c in 0..width {
+            let exp_q = (bf16_to_f32(in_b[r * width + c]) * inv_s).round_ties_even().clamp(-127.0, 127.0) as i32;
+            max_q_err = max_q_err.max((got_q[r * width + c] as i32 - exp_q).abs());
+        }
+    }
+    if max_s_err <= 1e-6 && max_q_err <= 1 {
+        println!("GATE PASS h3_quantize_bf16_int8_rows, {rows}x{width}, max_s_err={max_s_err:.2e} max_q_err={max_q_err}");
+        Ok(())
+    } else {
+        Err(format!("GATE FAIL h3_quantize_bf16_int8_rows: max_s_err={max_s_err} max_q_err={max_q_err}"))
+    }
+}
+
+fn gate_h3_gate_adaln_quantize_int8() -> Result<(), String> {
+    use metalinfer::shapes::minimax_h3 as h3;
+    let rows = h3::GATE_SEQ;
+    let width = 512usize;
+    let slots = h3::MOD_SLOTS;
+    let (gate_slot, shift_slot, scale_slot) = (2usize, 3usize, 4usize);
+    let eps = 1e-6f32;
+
+    let res_b = bf16_bytes(&(0..rows * width).map(|i| (((i * 7 + 3) % 89) as f32 - 44.0) * 0.02).collect::<Vec<_>>());
+    let br_b = bf16_bytes(&(0..rows * width).map(|i| (((i * 11 + 5) % 97) as f32 - 48.0) * 0.02).collect::<Vec<_>>());
+    let mod_b = bf16_bytes(&(0..slots * width).map(|i| (((i * 13 + 1) % 73) as f32 - 36.0) * 0.01).collect::<Vec<_>>());
+    let w_b = bf16_bytes(&(0..width).map(|i| 0.8 + ((i % 29) as f32) * 0.015).collect::<Vec<_>>());
+    let rmap: Vec<u32> = vec![0; rows];
+
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let res_t = upload_bf16(dev, &res_b, &[rows, width]);
+    let br_t = upload_bf16(dev, &br_b, &[rows, width]);
+    let gmod_t = upload_bf16(dev, &mod_b, &[1, slots, width]);
+    let rmap_t = upload_u32(dev, &rmap, &[rows]);
+    let w_t = upload_bf16(dev, &w_b, &[width]);
+    let nmod_t = upload_bf16(dev, &mod_b, &[1, slots, width]);
+    let eps_t = upload_f32(dev, &[eps], &[1]);
+    let out_gr = Tensor::allocate(dev, &[rows, width], DType::BF16).map_err(|e| e.to_string())?;
+    let out_q = Tensor::allocate(dev, &[rows, width], DType::I8).map_err(|e| e.to_string())?;
+    let out_s = Tensor::allocate(dev, &[rows], DType::F32).map_err(|e| e.to_string())?;
+
+    let (spec, grid, tg) = specs::h3_gate_adaln_quantize_int8(rows, width, slots, gate_slot, shift_slot, scale_slot);
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(&mut stream, &spec, &[res_t, br_t, gmod_t, rmap_t, w_t, nmod_t, eps_t], &[out_gr.clone(), out_q.clone(), out_s.clone()], grid, tg)
+        .map_err(|e| e.to_string())?;
+    stream.run();
+
+    let got_gr = read_u16(&out_gr.buffer, rows * width);
+    let got_q = read_i8(&out_q.buffer, rows * width);
+    let got_s = read_f32(&out_s.buffer, rows);
+    let mut max_dequant_err = 0.0f32;
+    let mut max_gr_err = 0.0f32;
+    for r in 0..rows {
+        let mut sq = 0.0f32;
+        let mut gated_row = vec![0.0f32; width];
+        for c in 0..width {
+            let idx = r * width + c;
+            let gv = bf16_to_f32(res_b[idx]) + bf16_to_f32(br_b[idx]) * bf16_to_f32(mod_b[gate_slot * width + c]);
+            let gq = bf16_to_f32(bf16_bytes(&[gv])[0]);
+            gated_row[c] = gq;
+            sq += gq * gq;
+            max_gr_err = max_gr_err.max((bf16_to_f32(got_gr[idx]) - gq).abs());
+        }
+        let inv = 1.0f32 / (sq / (width as f32) + eps).sqrt();
+        for c in 0..width {
+            let nrm = gated_row[c] * inv * bf16_to_f32(w_b[c]);
+            let shift = bf16_to_f32(mod_b[shift_slot * width + c]);
+            let scale = bf16_to_f32(mod_b[scale_slot * width + c]);
+            let expected = nrm * (1.0 + scale) + shift;
+            let dequant = (got_q[r * width + c] as f32) * got_s[r];
+            max_dequant_err = max_dequant_err.max((dequant - expected).abs());
+        }
+    }
+    if max_gr_err == 0.0 && max_dequant_err <= 0.05 {
+        println!("GATE PASS h3_gate_adaln_quantize_int8, {rows}x{width}, gr bit-exact, max_dequant_err={max_dequant_err:.6}");
+        Ok(())
+    } else {
+        Err(format!("GATE FAIL h3_gate_adaln_quantize_int8: max_gr={max_gr_err} max_dequant={max_dequant_err}"))
     }
 }
 

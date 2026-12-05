@@ -847,3 +847,69 @@ fn minimax_h3_kernels_compile() {
         launcher.compile(&spec, &inputs, &outputs).expect("compile h3_qkv_rope_bf16_coop");
     }
 }
+
+#[test]
+fn dit_and_quant_kernels_compile() {
+    use metalinfer::shapes::minimax_h3 as h3;
+    let launcher = Launcher::system_default().expect("Metal device");
+
+    // 1. layer_norm_modulate_4096
+    {
+        let (spec, _, _) = specs::layer_norm_modulate_4096(h3::GATE_SEQ);
+        let inputs = [
+            alloc(&launcher, &[1, h3::GATE_SEQ, 4096], DType::BF16),
+            alloc(&launcher, &[1, h3::GATE_SEQ, 4096], DType::BF16),
+        ];
+        let outputs = [alloc(&launcher, &[1, h3::GATE_SEQ, 4096], DType::BF16)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile layer_norm_modulate_4096");
+    }
+
+    // 2. gated_residual_layer_norm_modulate_4096
+    {
+        let (spec, _, _) = specs::gated_residual_layer_norm_modulate_4096(h3::GATE_SEQ);
+        let inputs = [
+            alloc(&launcher, &[1, h3::GATE_SEQ, 4096], DType::BF16),
+            alloc(&launcher, &[1, h3::GATE_SEQ, 4096], DType::BF16),
+            alloc(&launcher, &[1, h3::GATE_SEQ, 8192], DType::BF16),
+            alloc(&launcher, &[1, h3::GATE_SEQ, 4096], DType::BF16),
+        ];
+        let outputs = [
+            alloc(&launcher, &[1, h3::GATE_SEQ, 4096], DType::BF16),
+            alloc(&launcher, &[1, h3::GATE_SEQ, 4096], DType::BF16),
+        ];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile gated_residual_layer_norm_modulate_4096");
+    }
+
+    // 3. h3_gate_adaln_quantize_int8
+    {
+        let (spec, _, _) = specs::h3_gate_adaln_quantize_int8(
+            h3::GATE_SEQ, h3::DIT_WIDTH, h3::MOD_SLOTS, 2, 3, 4,
+        );
+        let inputs = [
+            alloc(&launcher, &[h3::GATE_SEQ, h3::DIT_WIDTH], DType::BF16),
+            alloc(&launcher, &[h3::GATE_SEQ, h3::DIT_WIDTH], DType::BF16),
+            alloc(&launcher, &[1, h3::MOD_SLOTS, h3::DIT_WIDTH], DType::BF16),
+            alloc(&launcher, &[h3::GATE_SEQ], DType::U32),
+            alloc(&launcher, &[h3::DIT_WIDTH], DType::BF16),
+            alloc(&launcher, &[1, h3::MOD_SLOTS, h3::DIT_WIDTH], DType::BF16),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs = [
+            alloc(&launcher, &[h3::GATE_SEQ, h3::DIT_WIDTH], DType::BF16),
+            alloc(&launcher, &[h3::GATE_SEQ, h3::DIT_WIDTH], DType::I8),
+            alloc(&launcher, &[h3::GATE_SEQ], DType::F32),
+        ];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile h3_gate_adaln_quantize_int8");
+    }
+
+    // 4. h3_quantize_bf16_int8_rows
+    {
+        let (spec, _, _) = specs::h3_quantize_bf16_int8_rows(h3::GATE_SEQ, h3::DIT_WIDTH);
+        let inputs = [alloc(&launcher, &[h3::GATE_SEQ, h3::DIT_WIDTH], DType::BF16)];
+        let outputs = [
+            alloc(&launcher, &[h3::GATE_SEQ, h3::DIT_WIDTH], DType::I8),
+            alloc(&launcher, &[h3::GATE_SEQ], DType::F32),
+        ];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile h3_quantize_bf16_int8_rows");
+    }
+}

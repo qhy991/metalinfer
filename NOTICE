@@ -209,3 +209,12 @@ kernels/gpu/h3_qkv_rope_bf16_coop.metal) are adapted from h3-metal's
 h3_shaders.metal (vendored in EngineTailor-internal at
 enginetailor/models/minimax_h3/vendor/h3c/h3_shaders.metal).
 Copyright (c) 2026 Salvatore Sanfilippo. MIT License.
+
+Additional DiT and quantization kernels extracted/completed on 2026-12-05:
+- kernels/gpu/layer_norm_modulate_4096.metal (completed) and
+  kernels/gpu/gated_residual_layer_norm_modulate_4096.metal from EngineTailor
+  enginetailor/models/qwen_image21/engine.py (Copyright 2026 Haiyan Qin, MIT).
+- kernels/gpu/h3_gate_adaln_quantize_int8.metal and
+  kernels/gpu/h3_quantize_bf16_int8_rows.metal from h3-metal's h3_shaders.metal
+  (Copyright (c) 2026 Salvatore Sanfilippo, MIT; dynamic symmetric INT8 design
+  also credits ccv Metal FlashAttention, Copyright (c) 2010 Liu Liu, BSD-3-Clause).

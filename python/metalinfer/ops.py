@@ -1133,3 +1133,148 @@ def h3_qkv_rope_bf16(
         output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16],
     )
     return q, k, v
+
+def layer_norm_modulate_4096(x: mx.array, mod: mx.array) -> mx.array:
+    """Fused non-affine LayerNorm (width=4096, eps=1e-6) + AdaLN scale modulation ``(1 + mod)``.
+
+    Uses ``kernels/gpu/layer_norm_modulate_4096.metal``.
+    ``x`` must be row-contiguous ``[1, T, 4096]`` in bfloat16; ``mod`` is ``[1, T, >=4096]`` (may be strided/broadcast).
+    """
+    if x.ndim != 3 or x.shape[0] != 1 or x.shape[2] != 4096:
+        raise ValueError(f"layer_norm_modulate_4096 expects x shape [1, T, 4096], got {x.shape}")
+    t = x.shape[1]
+    kernel = compile_kernel(
+        "metalinfer_layer_norm_modulate_4096",
+        ("x", "mod"),
+        ("out",),
+        read_gpu_source("layer_norm_modulate_4096.metal"),
+        ensure_row_contiguous=False,
+    )
+    return kernel(
+        inputs=[mx.contiguous(x.astype(mx.bfloat16)), mod.astype(mx.bfloat16)],
+        grid=(256, t, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, t, 4096)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+def gated_residual_layer_norm_modulate_4096(
+    x: mx.array,
+    a: mx.array,
+    gate_mod: mx.array,
+    mod: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Fused tanh-gated residual + LayerNorm-4096 + AdaLN scale modulation.
+
+    Uses ``kernels/gpu/gated_residual_layer_norm_modulate_4096.metal``.
+    Computes ``x1 = x + tanh(gate_mod[:, :, 4096:]) * a`` and ``out = LayerNorm(x1) * (1 + mod[:, :, :4096])``.
+    Returns ``(x1, out)`` of shape ``[1, T, 4096]`` in bfloat16.
+    """
+    if x.ndim != 3 or x.shape[0] != 1 or x.shape[2] != 4096 or a.shape != x.shape:
+        raise ValueError(f"expected x/a shape [1, T, 4096], got {x.shape} and {a.shape}")
+    t = x.shape[1]
+    kernel = compile_kernel(
+        "metalinfer_gated_residual_layer_norm_modulate_4096",
+        ("x", "a", "gate_mod", "mod"),
+        ("x1", "out"),
+        read_gpu_source("gated_residual_layer_norm_modulate_4096.metal"),
+        ensure_row_contiguous=False,
+    )
+    x1, out = kernel(
+        inputs=[
+            mx.contiguous(x.astype(mx.bfloat16)),
+            mx.contiguous(a.astype(mx.bfloat16)),
+            gate_mod.astype(mx.bfloat16),
+            mod.astype(mx.bfloat16),
+        ],
+        grid=(256, t, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, t, 4096), (1, t, 4096)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16],
+    )
+    return x1, out
+
+
+def h3_quantize_bf16_int8_rows(x: mx.array) -> tuple[mx.array, mx.array]:
+    """Dynamic per-row symmetric BF16 -> INT8 quantizer with SIMD max-abs reduction.
+
+    Uses ``kernels/gpu/h3_quantize_bf16_int8_rows.metal``.
+    Returns ``(quantized [ROWS, WIDTH] int8, scales [ROWS] float32)``.
+    """
+    if x.ndim != 2:
+        raise ValueError(f"h3_quantize_bf16_int8_rows expects 2D [ROWS, WIDTH], got {x.shape}")
+    rows, width = x.shape
+    kernel = compile_kernel(
+        "metalinfer_h3_quantize_bf16_int8_rows",
+        ("input",),
+        ("output", "scales"),
+        read_gpu_source("h3_quantize_bf16_int8_rows.metal"),
+    )
+    q, s = kernel(
+        inputs=[x.astype(mx.bfloat16)],
+        template=[("ROWS", rows), ("WIDTH", width)],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, width), (rows,)],
+        output_dtypes=[mx.int8, mx.float32],
+    )
+    return q, s
+
+
+def h3_gate_adaln_quantize_int8(
+    residual: mx.array,
+    branch: mx.array,
+    gate_modulation: mx.array,
+    row_map: mx.array,
+    weight: mx.array,
+    norm_modulation: mx.array,
+    *,
+    gate_slot: int = 2,
+    shift_slot: int = 3,
+    scale_slot: int = 4,
+    eps: float = 1e-6,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Fused BF16 residual gate + SIMD RMSNorm + AdaLN + dynamic per-row INT8 quantizer.
+
+    Uses ``kernels/gpu/h3_gate_adaln_quantize_int8.metal``.
+    Returns ``(gated_residual [ROWS, WIDTH] bf16, quantized [ROWS, WIDTH] int8, scales [ROWS] f32)``.
+    """
+    if residual.ndim != 2 or branch.shape != residual.shape:
+        raise ValueError(f"residual/branch shape mismatch: {residual.shape} vs {branch.shape}")
+    rows, width = residual.shape
+    slots = gate_modulation.shape[1]
+    if width > 5376:
+        raise ValueError(f"h3_gate_adaln_quantize_int8 supports width <= 5376, got {width}")
+    eps_arr = mx.array([eps], dtype=mx.float32)
+    rmap = row_map.astype(mx.uint32)
+    kernel = compile_kernel(
+        "metalinfer_h3_gate_adaln_quantize_int8",
+        ("residual", "branch", "gate_modulation", "row_map", "weight", "norm_modulation", "eps"),
+        ("gated_residual", "quantized", "quantized_scales"),
+        read_gpu_source("h3_gate_adaln_quantize_int8.metal"),
+    )
+    gr, q, s = kernel(
+        inputs=[
+            residual.astype(mx.bfloat16),
+            branch.astype(mx.bfloat16),
+            gate_modulation.astype(mx.bfloat16),
+            rmap,
+            weight.astype(mx.bfloat16),
+            norm_modulation.astype(mx.bfloat16),
+            eps_arr,
+        ],
+        template=[
+            ("ROWS", rows),
+            ("WIDTH", width),
+            ("SLOTS", slots),
+            ("GATE_SLOT", gate_slot),
+            ("SHIFT_SLOT", shift_slot),
+            ("SCALE_SLOT", scale_slot),
+        ],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, width), (rows, width), (rows,)],
+        output_dtypes=[mx.bfloat16, mx.int8, mx.float32],
+    )
+    return gr, q, s

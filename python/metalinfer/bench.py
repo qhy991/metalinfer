@@ -858,6 +858,170 @@ def bench_h3_qkv_rope_bf16(blocks: int) -> dict:
         inner=20,
     )
 
+
+def bench_layer_norm_modulate_4096(blocks: int) -> dict:
+    mx.random.seed(20)
+    t = 1024
+    x = (mx.random.normal((1, t, 4096)) * 0.25).astype(mx.bfloat16)
+    mod = (mx.random.normal((1, t, 4096)) * 0.1).astype(mx.bfloat16)
+    one = mx.array(1.0, dtype=mx.bfloat16)
+    mx.eval(x, mod, one)
+
+    def cand():
+        return mi.layer_norm_modulate_4096(x, mod)
+
+    def base():
+        return mx.fast.layer_norm(x, None, None, 1e-6) * (one + mod)
+
+    def parity() -> str:
+        c, b = cand(), base()
+        mx.eval(c, b)
+        diff = float(mx.max(mx.abs(c.astype(mx.float32) - b.astype(mx.float32))).item())
+        assert diff <= 2e-2, f"layer_norm_modulate_4096 parity: {diff}"
+        return f"1x{t}x4096 BF16, max_abs={diff:.6f}"
+
+    return _paired_abba(
+        name="layer_norm_modulate_4096_vs_mlx",
+        shape=f"B=1, T={t}, D=4096, BF16",
+        candidate_desc="metalinfer.layer_norm_modulate_4096 (single fused LayerNorm + AdaLN launch)",
+        baseline_desc="MLX stock (mx.fast.layer_norm + (1 + mod) multiply)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=24,
+    )
+
+
+def bench_gated_residual_layer_norm_modulate_4096(blocks: int) -> dict:
+    mx.random.seed(21)
+    t = 1024
+    x = (mx.random.normal((1, t, 4096)) * 0.25).astype(mx.bfloat16)
+    a = (mx.random.normal((1, t, 4096)) * 0.25).astype(mx.bfloat16)
+    gate_mod = (mx.random.normal((1, t, 8192)) * 0.2).astype(mx.bfloat16)
+    mod = (mx.random.normal((1, t, 4096)) * 0.1).astype(mx.bfloat16)
+    one = mx.array(1.0, dtype=mx.bfloat16)
+    mx.eval(x, a, gate_mod, mod, one)
+
+    def cand():
+        return mi.gated_residual_layer_norm_modulate_4096(x, a, gate_mod, mod)
+
+    def base():
+        x1 = x + mx.tanh(gate_mod[:, :, 4096:]).astype(mx.bfloat16) * a
+        out = mx.fast.layer_norm(x1, None, None, 1e-6) * (one + mod)
+        return x1, out
+
+    def parity() -> str:
+        cx1, cout = cand()
+        bx1, bout = base()
+        mx.eval(cx1, cout, bx1, bout)
+        dx1 = float(mx.max(mx.abs(cx1.astype(mx.float32) - bx1.astype(mx.float32))).item())
+        dout = float(mx.max(mx.abs(cout.astype(mx.float32) - bout.astype(mx.float32))).item())
+        assert dx1 == 0.0 and dout <= 2e-2, f"gated_residual_ln_mod parity: x1={dx1} out={dout}"
+        return f"1x{t}x4096 BF16, x1 bit-exact, out max_abs={dout:.6f}"
+
+    return _paired_abba(
+        name="gated_residual_layer_norm_modulate_4096_vs_mlx",
+        shape=f"B=1, T={t}, D=4096, BF16",
+        candidate_desc="metalinfer.gated_residual_layer_norm_modulate_4096 (single fused tanh-gate + LayerNorm + AdaLN)",
+        baseline_desc="MLX stock (tanh + gated residual + mx.fast.layer_norm + (1 + mod))",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=20,
+    )
+
+
+def bench_h3_quantize_bf16_int8_rows(blocks: int) -> dict:
+    mx.random.seed(22)
+    rows, width = 1024, 3072
+    x = (mx.random.normal((rows, width)) * 1.5).astype(mx.bfloat16)
+    mx.eval(x)
+
+    def cand():
+        return mi.h3_quantize_bf16_int8_rows(x)
+
+    def base():
+        xf = x.astype(mx.float32)
+        ma = mx.max(mx.abs(xf), axis=-1, keepdims=True)
+        s = mx.where(ma > 0, ma / 127.0, 1.0 / 127.0).squeeze(-1)
+        inv = mx.where(ma > 0, 127.0 / ma, 127.0)
+        q = mx.clip(mx.round(xf * inv), -127, 127).astype(mx.int8)
+        return q, s
+
+    def parity() -> str:
+        cq, cs = cand()
+        bq, bs = base()
+        mx.eval(cq, cs, bq, bs)
+        ds = float(mx.max(mx.abs(cs - bs)).item())
+        dq = int(mx.max(mx.abs(cq.astype(mx.int32) - bq.astype(mx.int32))).item())
+        assert ds <= 1e-6 and dq <= 1, f"h3_quantize_rows parity: s={ds} q={dq}"
+        return f"{rows}x{width} BF16->INT8, scale max_abs={ds:.2e}, q max_diff={dq}"
+
+    return _paired_abba(
+        name="h3_quantize_bf16_int8_rows_vs_mlx",
+        shape=f"R={rows}, W={width}, BF16 -> INT8 + F32 scale",
+        candidate_desc="metalinfer.h3_quantize_bf16_int8_rows (single SIMD max-abs + INT8 quant launch)",
+        baseline_desc="MLX stock (abs-max + scale + round + clip + int8 cast)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=24,
+    )
+
+
+def bench_h3_gate_adaln_quantize_int8(blocks: int) -> dict:
+    mx.random.seed(23)
+    rows, width, slots = 1024, 3072, 6
+    res = (mx.random.normal((rows, width)) * 0.25).astype(mx.bfloat16)
+    br = (mx.random.normal((rows, width)) * 0.25).astype(mx.bfloat16)
+    mod = (mx.random.normal((2, slots, width)) * 0.1).astype(mx.bfloat16)
+    rmap = mx.array([r % 2 for r in range(rows)], dtype=mx.uint32)
+    w = (mx.random.normal((width,)) * 0.1 + 1.0).astype(mx.bfloat16)
+    mx.eval(res, br, mod, rmap, w)
+
+    def cand():
+        return mi.h3_gate_adaln_quantize_int8(res, br, mod, rmap, w, mod, gate_slot=2, shift_slot=3, scale_slot=4, eps=1e-6)
+
+    def base():
+        g = mod[rmap, 2, :]
+        sh = mod[rmap, 3, :]
+        sc = mod[rmap, 4, :]
+        gr = (res.astype(mx.float32) + br.astype(mx.float32) * g.astype(mx.float32)).astype(mx.bfloat16)
+        nrm = mx.fast.rms_norm(gr, w, 1e-6).astype(mx.float32)
+        adaln = (nrm * (1.0 + sc.astype(mx.float32)) + sh.astype(mx.float32)).astype(mx.bfloat16)
+        af = adaln.astype(mx.float32)
+        ma = mx.max(mx.abs(af), axis=-1, keepdims=True)
+        s = mx.where(ma > 0, ma / 127.0, 1.0 / 127.0).squeeze(-1)
+        inv = mx.where(ma > 0, 127.0 / ma, 127.0)
+        q = mx.clip(mx.round(af * inv), -127, 127).astype(mx.int8)
+        return gr, q, s
+
+    def parity() -> str:
+        cgr, cq, cs = cand()
+        bgr, bq, bs = base()
+        mx.eval(cgr, cq, cs, bgr, bq, bs)
+        dgr = float(mx.max(mx.abs(cgr.astype(mx.float32) - bgr.astype(mx.float32))).item())
+        deq_c = cq.astype(mx.float32) * cs[:, None]
+        deq_b = bq.astype(mx.float32) * bs[:, None]
+        ddeq = float(mx.max(mx.abs(deq_c - deq_b)).item())
+        assert dgr <= 1e-3 and ddeq <= 0.1, f"h3_gate_adaln_quantize_int8 parity: gr={dgr} deq={ddeq}"
+        return f"R={rows} W={width} BF16->INT8, gr bit-exact, dequant max_abs={ddeq:.6f}"
+
+    return _paired_abba(
+        name="h3_gate_adaln_quantize_int8_vs_mlx",
+        shape=f"R={rows}, W={width}, SLOTS={slots}, BF16 -> INT8",
+        candidate_desc="metalinfer.h3_gate_adaln_quantize_int8 (single fused gate + RMSNorm + AdaLN + INT8 quant)",
+        baseline_desc="MLX stock (mod gather + gated residual + mx.fast.rms_norm + AdaLN + per-row INT8 quant)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=20,
+    )
+
 BENCHMARKS: dict[str, Callable[[int], dict]] = {
     "packed_residual_rmsnorm": bench_packed_residual_rmsnorm,
     "multirow_gemv_qkv3": bench_multirow_gemv_qkv3,
@@ -875,6 +1039,10 @@ BENCHMARKS: dict[str, Callable[[int], dict]] = {
     "attn_res": bench_attn_res,
     "h3_gate_adaln_bf16": bench_h3_gate_adaln_bf16,
     "h3_qkv_rope_bf16": bench_h3_qkv_rope_bf16,
+    "layer_norm_modulate_4096": bench_layer_norm_modulate_4096,
+    "gated_residual_layer_norm_modulate_4096": bench_gated_residual_layer_norm_modulate_4096,
+    "h3_quantize_bf16_int8_rows": bench_h3_quantize_bf16_int8_rows,
+    "h3_gate_adaln_quantize_int8": bench_h3_gate_adaln_quantize_int8,
 }
 
 

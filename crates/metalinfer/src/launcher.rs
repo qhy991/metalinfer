@@ -256,6 +256,10 @@ fn fill_shared_output(out: &Tensor, value: f32) -> Result<()> {
             let slice = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), n) };
             slice.fill(value as u8);
         }
+        crate::DType::I8 => {
+            let slice = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<i8>(), n) };
+            slice.fill(value as i8);
+        }
         crate::DType::Bool => {
             let slice = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), n) };
             slice.fill(if value != 0.0 { 1 } else { 0 });

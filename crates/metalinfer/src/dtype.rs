@@ -13,6 +13,7 @@ pub enum DType {
     U32 = 6,
     Bool = 7,
     U8 = 8,
+    I8 = 9,
 }
 
 impl DType {
@@ -20,7 +21,7 @@ impl DType {
         match self {
             DType::F32 | DType::I32 | DType::U32 => 4,
             DType::F16 | DType::BF16 => 2,
-            DType::Bool | DType::U8 => 1,
+            DType::Bool | DType::U8 | DType::I8 => 1,
         }
     }
 
@@ -34,6 +35,7 @@ impl DType {
             DType::U32 => "uint",
             DType::Bool => "bool",
             DType::U8 => "uint8_t",
+            DType::I8 => "int8_t",
         }
     }
 
