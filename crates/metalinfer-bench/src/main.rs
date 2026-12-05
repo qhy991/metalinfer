@@ -1051,9 +1051,11 @@ fn power_loop(name: &str, seconds: f64) -> Result<(), String> {
         "packed_residual_rmsnorm" => power_loop_packed_residual_rmsnorm(seconds),
         "multirow_gemv_qkv3" => power_loop_multirow_gemv_qkv3(seconds),
         "moe_slot_plan_m4" => power_loop_moe_slot_plan_m4(seconds),
+        "xattn_verify" => power_loop_xattn_verify(seconds),
+        "sample_gumbel_gpu" => power_loop_sample_gumbel_gpu(seconds),
         other => Err(format!(
             "no power loop for `{other}`. Registered: packed_residual_rmsnorm, \
-             multirow_gemv_qkv3, moe_slot_plan_m4"
+             multirow_gemv_qkv3, moe_slot_plan_m4, xattn_verify, sample_gumbel_gpu"
         )),
     }
 }
@@ -1081,33 +1083,33 @@ fn report_power_loop(name: &str, iterations: u64, calls_per_iter: u64, seconds: 
 }
 
 fn power_loop_packed_residual_rmsnorm(seconds: f64) -> Result<(), String> {
+    const BATCH: u64 = 64;
     let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
     let device = launcher.device().device();
     let inputs = make_inputs(&launcher);
     let spec = specs::packed_residual_rmsnorm(EPSILON).map_err(|e| e.to_string())?;
     let packed = Tensor::allocate(device, &[2 * WIDTH], DType::BF16).map_err(|e| e.to_string())?;
-    let launch = |packed: &Tensor| -> Result<(), String> {
+    let ins = [inputs.x.clone(), inputs.delta.clone(), inputs.weight.clone()];
+    let outs = [packed];
+    let compiled = launcher.compile(&spec, &ins, &outs).map_err(|e| e.to_string())?;
+    let launch = || -> Result<(), String> {
         let mut stream = launcher.device().stream();
-        launcher
-            .launch(
-                &mut stream,
-                &spec,
-                &[inputs.x.clone(), inputs.delta.clone(), inputs.weight.clone()],
-                std::slice::from_ref(packed),
-                [THREADGROUP, 1, 1],
-                [THREADGROUP, 1, 1],
-            )
-            .map_err(|e| e.to_string())?;
+        for _ in 0..BATCH {
+            launcher
+                .encode(&mut stream, &compiled, &ins, &outs, [THREADGROUP, 1, 1], [THREADGROUP, 1, 1])
+                .map_err(|e| e.to_string())?;
+        }
         stream.run();
         Ok(())
     };
-    launch(&packed)?;
-    let (iterations, elapsed) = power_loop_for(seconds, || launch(&packed))?;
-    report_power_loop("packed_residual_rmsnorm", iterations, 1, elapsed);
+    launch()?;
+    let (iterations, elapsed) = power_loop_for(seconds, launch)?;
+    report_power_loop("packed_residual_rmsnorm", iterations, BATCH, elapsed);
     Ok(())
 }
 
 fn power_loop_multirow_gemv_qkv3(seconds: f64) -> Result<(), String> {
+    const BATCH: u64 = 64;
     let rows = ik::DECODE_ROWS;
     let in_dim = ik::HIDDEN;
     let (c0, c1, c2) = (ik::QKV_Q_END, ik::QKV_K_END, ik::QKV_OUT);
@@ -1129,28 +1131,27 @@ fn power_loop_multirow_gemv_qkv3(seconds: f64) -> Result<(), String> {
     let out = Tensor::allocate(dev, &[rows, out_dim], DType::BF16).map_err(|e| e.to_string())?;
     let (spec, grid, tg) =
         specs::multirow_gemv_qkv3(DType::BF16, rows, in_dim, out_dim, c0, c1, c2);
+    let ins = [mat, vec3];
+    let outs = [out];
+    let compiled = launcher.compile(&spec, &ins, &outs).map_err(|e| e.to_string())?;
     let launch = || -> Result<(), String> {
         let mut stream = launcher.device().stream();
-        launcher
-            .launch(
-                &mut stream,
-                &spec,
-                &[mat.clone(), vec3.clone()],
-                std::slice::from_ref(&out),
-                grid,
-                tg,
-            )
-            .map_err(|e| e.to_string())?;
+        for _ in 0..BATCH {
+            launcher
+                .encode(&mut stream, &compiled, &ins, &outs, grid, tg)
+                .map_err(|e| e.to_string())?;
+        }
         stream.run();
         Ok(())
     };
     launch()?;
     let (iterations, elapsed) = power_loop_for(seconds, launch)?;
-    report_power_loop("multirow_gemv_qkv3", iterations, 1, elapsed);
+    report_power_loop("multirow_gemv_qkv3", iterations, BATCH, elapsed);
     Ok(())
 }
 
 fn power_loop_moe_slot_plan_m4(seconds: f64) -> Result<(), String> {
+    const BATCH: u64 = 64;
     let experts = ik::EXPERTS;
     let n_pairs = ik::MOE_PAIRS;
     let slot_cap = ik::MOE_PLAN_CAP;
@@ -1160,24 +1161,137 @@ fn power_loop_moe_slot_plan_m4(seconds: f64) -> Result<(), String> {
     let idx_t = upload_u32(dev, &idx, &[n_pairs]);
     let plan = Tensor::allocate(dev, &[slot_cap, 5], DType::U32).map_err(|e| e.to_string())?;
     let spec = specs::moe_slot_plan_m4(experts, n_pairs, n_pairs, slot_cap);
+    let ins = [idx_t];
+    let outs = [plan];
+    let compiled = launcher.compile(&spec, &ins, &outs).map_err(|e| e.to_string())?;
     let launch = || -> Result<(), String> {
         let mut stream = launcher.device().stream();
-        launcher
-            .launch(
-                &mut stream,
-                &spec,
-                std::slice::from_ref(&idx_t),
-                std::slice::from_ref(&plan),
-                [experts, 1, 1],
-                [experts, 1, 1],
-            )
-            .map_err(|e| e.to_string())?;
+        for _ in 0..BATCH {
+            launcher
+                .encode(&mut stream, &compiled, &ins, &outs, [experts, 1, 1], [experts, 1, 1])
+                .map_err(|e| e.to_string())?;
+        }
         stream.run();
         Ok(())
     };
     launch()?;
     let (iterations, elapsed) = power_loop_for(seconds, launch)?;
-    report_power_loop("moe_slot_plan_m4", iterations, 1, elapsed);
+    report_power_loop("moe_slot_plan_m4", iterations, BATCH, elapsed);
+    Ok(())
+}
+
+fn power_loop_xattn_verify(seconds: f64) -> Result<(), String> {
+    const BATCH: u64 = 16;
+    let d = ik::HEAD_DIM;
+    let hq = ik::XATTN_HQ;
+    let gqa = ik::XATTN_GQA;
+    let hkv = ik::XATTN_KV_HEADS;
+    let rows = ik::DECODE_ROWS;
+    let rel_w = ik::XATTN_REL_WIDTH;
+    let window = ik::XATTN_WINDOW;
+    let seq = window;
+    let base = seq - rows;
+    let blocks = 8usize;
+    let scale = (d as f32).powf(-0.5);
+
+    let q_b = bf16_bytes(&(0..hq * rows * d).map(|i| (((i * 7) % 31) as f32 - 15.0) * 0.03).collect::<Vec<_>>());
+    let k_b = bf16_bytes(&(0..hkv * seq * d).map(|i| (((i * 11) % 47) as f32 - 23.0) * 0.02).collect::<Vec<_>>());
+    let v_b = bf16_bytes(&(0..hkv * seq * d).map(|i| (((i * 13) % 61) as f32 - 30.0) * 0.02).collect::<Vec<_>>());
+    let rel_b = bf16_bytes(&(0..rows * hq * rel_w).map(|i| (((i * 5) % 23) as f32 - 11.0) * 0.03).collect::<Vec<_>>());
+    let sink_b = bf16_bytes(&(0..rows * hq).map(|i| -0.5 + ((i % 16) as f32) * 0.05).collect::<Vec<_>>());
+
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let q_t = upload_bf16(dev, &q_b, &[1, hq, rows, d]);
+    let k_t = upload_bf16(dev, &k_b, &[1, hkv, seq, d]);
+    let v_t = upload_bf16(dev, &v_b, &[1, hkv, seq, d]);
+    let rel_t = upload_bf16(dev, &rel_b, &[1, rows, hq, rel_w]);
+    let sink_t = upload_bf16(dev, &sink_b, &[1, rows, hq]);
+    let scale_t = upload_f32(dev, &[scale], &[1]);
+    let dims_t = upload_i32(dev, &[base as i32], &[1]);
+
+    let partials = Tensor::allocate(dev, &[hq * rows, blocks, d], DType::BF16).map_err(|e| e.to_string())?;
+    let sums = Tensor::allocate(dev, &[hq * rows, blocks], DType::F32).map_err(|e| e.to_string())?;
+    let maxs = Tensor::allocate(dev, &[hq * rows, blocks], DType::BF16).map_err(|e| e.to_string())?;
+    let out = Tensor::allocate(dev, &[hq * rows, d], DType::BF16).map_err(|e| e.to_string())?;
+
+    let p1 = specs::xattn_pass1_rows(DType::BF16, d, hq, gqa, rows, rel_w, window, blocks);
+    let p2 = specs::xattn_pass2(DType::BF16, d, hq, rows, blocks);
+    let p1_ins = [q_t, k_t, v_t, rel_t, sink_t, scale_t, dims_t];
+    let p1_outs = [partials.clone(), sums.clone(), maxs.clone()];
+    let p2_ins = [partials, sums, maxs];
+    let p2_outs = [out];
+    let c1 = launcher.compile(&p1, &p1_ins, &p1_outs).map_err(|e| e.to_string())?;
+    let c2 = launcher.compile(&p2, &p2_ins, &p2_outs).map_err(|e| e.to_string())?;
+
+    let launch = || -> Result<(), String> {
+        let mut stream = launcher.device().stream();
+        for _ in 0..BATCH {
+            launcher
+                .encode(&mut stream, &c1, &p1_ins, &p1_outs, [32 * hkv, gqa * rows, blocks], [32, gqa * rows, 1])
+                .map_err(|e| e.to_string())?;
+            launcher
+                .encode(&mut stream, &c2, &p2_ins, &p2_outs, [hq * rows * 1024, 1, 1], [1024, 1, 1])
+                .map_err(|e| e.to_string())?;
+        }
+        stream.run();
+        Ok(())
+    };
+    launch()?;
+    let (iterations, elapsed) = power_loop_for(seconds, launch)?;
+    report_power_loop("xattn_verify", iterations, BATCH, elapsed);
+    Ok(())
+}
+
+fn power_loop_sample_gumbel_gpu(seconds: f64) -> Result<(), String> {
+    const BATCH: u64 = 16;
+    let rows = ik::DECODE_ROWS;
+    let vocab = ik::VOCAB;
+    let chunk = ik::SAMPLE_CHUNK;
+    let tg = 256usize;
+    let nc = vocab.div_ceil(chunk);
+    let seed: u64 = 0x1234_5678_9ABC_DEF0;
+    let base_pos: u32 = 17;
+    let inv_temp: f32 = 1.0 / 0.7;
+
+    let logits: Vec<f32> = (0..rows * vocab)
+        .map(|i| (((i * 29 + 13) % 1009) as f32 - 504.0) * 0.01)
+        .collect();
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+
+    let x_t = upload_f32(dev, &logits, &[rows, vocab]);
+    let meta_t = upload_u32(dev, &[seed as u32, (seed >> 32) as u32, base_pos], &[3]);
+    let inv_t = upload_f32(dev, &[inv_temp], &[1]);
+    let pv = Tensor::allocate(dev, &[rows, nc], DType::F32).map_err(|e| e.to_string())?;
+    let pi = Tensor::allocate(dev, &[rows, nc], DType::U32).map_err(|e| e.to_string())?;
+    let out = Tensor::allocate(dev, &[rows], DType::U32).map_err(|e| e.to_string())?;
+
+    let p1 = specs::sample_gumbel_p1(rows, vocab, chunk, tg);
+    let p2 = specs::argmax_p2(rows, nc, tg);
+    let p1_ins = [x_t, meta_t, inv_t];
+    let p1_outs = [pv.clone(), pi.clone()];
+    let p2_ins = [pv, pi];
+    let p2_outs = [out];
+    let c1 = launcher.compile(&p1, &p1_ins, &p1_outs).map_err(|e| e.to_string())?;
+    let c2 = launcher.compile(&p2, &p2_ins, &p2_outs).map_err(|e| e.to_string())?;
+
+    let launch = || -> Result<(), String> {
+        let mut stream = launcher.device().stream();
+        for _ in 0..BATCH {
+            launcher
+                .encode(&mut stream, &c1, &p1_ins, &p1_outs, [nc * tg, rows, 1], [tg, 1, 1])
+                .map_err(|e| e.to_string())?;
+            launcher
+                .encode(&mut stream, &c2, &p2_ins, &p2_outs, [tg, rows, 1], [tg, 1, 1])
+                .map_err(|e| e.to_string())?;
+        }
+        stream.run();
+        Ok(())
+    };
+    launch()?;
+    let (iterations, elapsed) = power_loop_for(seconds, launch)?;
+    report_power_loop("sample_gumbel_gpu", iterations, BATCH, elapsed);
     Ok(())
 }
 
