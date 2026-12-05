@@ -472,6 +472,301 @@ def bench_xattn_verify(blocks: int) -> dict:
     )
 
 
+
+
+def bench_gdn_fused_prep(blocks: int) -> dict:
+    mx.random.seed(11)
+    length, hk, hv, dk, dv, s = 512, 16, 16, 128, 128, 4
+    c = 2 * hk * dk + hv * dv
+    x = (mx.random.normal((1, length, c)) * 0.25).astype(mx.bfloat16)
+    w = (mx.random.normal((c, s)) * 0.25).astype(mx.bfloat16)
+    w_conv = w.astype(mx.float32).reshape(c, s, 1)
+    kd = hk * dk
+    q_scale = dk ** -0.5
+    mx.eval(x, w, w_conv)
+
+    def cand():
+        return mi.gdn_fused_prep(
+            x, w, num_k_heads=hk, num_v_heads=hv, head_k_dim=dk, head_v_dim=dv, eps=1e-6
+        )
+
+    def base():
+        x_pad = mx.pad(x.astype(mx.float32), [(0, 0), (s - 1, 0), (0, 0)])
+        conv = mx.conv1d(x_pad, w_conv, groups=c)
+        act = conv * mx.sigmoid(conv)
+        q_raw = act[:, :, :kd].reshape(1, length, hk, dk)
+        k_raw = act[:, :, kd : 2 * kd].reshape(1, length, hk, dk)
+        v_out = act[:, :, 2 * kd :].reshape(1, length, hv, dv).astype(mx.bfloat16)
+        q_out = (q_raw * mx.rsqrt(mx.sum(q_raw * q_raw, axis=-1, keepdims=True) + 1e-6) * q_scale).astype(mx.bfloat16)
+        k_out = (k_raw * mx.rsqrt(mx.sum(k_raw * k_raw, axis=-1, keepdims=True) + 1e-6)).astype(mx.bfloat16)
+        return q_out, k_out, v_out
+
+    def parity() -> str:
+        cq, ck, cv = cand()
+        bq, bk, bv = base()
+        mx.eval(cq, ck, cv, bq, bk, bv)
+        dq = float(mx.max(mx.abs(cq.astype(mx.float32) - bq.astype(mx.float32))).item())
+        dk_err = float(mx.max(mx.abs(ck.astype(mx.float32) - bk.astype(mx.float32))).item())
+        dv_err = float(mx.max(mx.abs(cv.astype(mx.float32) - bv.astype(mx.float32))).item())
+        assert max(dq, dk_err, dv_err) <= 2e-2, f"gdn_fused_prep parity: q={dq} k={dk_err} v={dv_err}"
+        return f"T={length} C={c} BF16, max_abs=(q={dq:.6f}, k={dk_err:.6f}, v={dv_err:.6f})"
+
+    return _paired_abba(
+        name="gdn_fused_prep_vs_mlx",
+        shape=f"T={length}, Hk={hk}, Hv={hv}, Dk={dk}, Dv={dv}, S={s}, C={c}, BF16",
+        candidate_desc="metalinfer.gdn_fused_prep (single fused Metal launch)",
+        baseline_desc="MLX stock (mx.pad + mx.conv1d + SiLU + split + per-head L2 norm)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=16,
+    )
+
+
+def bench_causal_depthwise_conv(blocks: int) -> dict:
+    mx.random.seed(12)
+    length, channels, k = 512, 6144, 4
+    x = (mx.random.normal((1, length, channels)) * 0.25).astype(mx.bfloat16)
+    w = (mx.random.normal((channels, k)) * 0.25).astype(mx.float32)
+    w_conv = w.reshape(channels, k, 1)
+    mx.eval(x, w, w_conv)
+
+    def cand():
+        return mi.causal_depthwise_conv(x, w)
+
+    def base():
+        x_pad = mx.pad(x.astype(mx.float32), [(0, 0), (k - 1, 0), (0, 0)])
+        return mx.conv1d(x_pad, w_conv, groups=channels).astype(mx.bfloat16)
+
+    def parity() -> str:
+        c_out = cand()
+        b_out = base()
+        mx.eval(c_out, b_out)
+        diff = float(mx.max(mx.abs(c_out.astype(mx.float32) - b_out.astype(mx.float32))).item())
+        assert diff <= 1e-2, f"causal_depthwise_conv parity: {diff}"
+        return f"1x{length}x{channels} K={k} BF16, max_abs={diff:.6f}"
+
+    return _paired_abba(
+        name="causal_depthwise_conv_vs_mlx",
+        shape=f"B=1, L={length}, C={channels}, K={k}, BF16 (FP32 accum)",
+        candidate_desc="metalinfer.causal_depthwise_conv (single fused Metal launch)",
+        baseline_desc="MLX stock (mx.pad + mx.conv1d groups=C in FP32 + BF16 cast)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=24,
+    )
+
+
+def bench_interleaved_qk_norm_rope(blocks: int) -> dict:
+    mx.random.seed(13)
+    b, l, h, d = 1, 1024, 24, 128
+    q = (mx.random.normal((b, l, h * d)) * 0.25).astype(mx.bfloat16)
+    k = (mx.random.normal((b, l, h * d)) * 0.25).astype(mx.bfloat16)
+    wq = (mx.random.normal((d,)) * 0.25 + 1.0).astype(mx.bfloat16)
+    wk = (mx.random.normal((d,)) * 0.25 + 1.0).astype(mx.bfloat16)
+    angles = mx.random.normal((l, d // 2)).astype(mx.float32)
+    cos_t = mx.cos(angles)
+    sin_t = mx.sin(angles)
+    c_b = cos_t.reshape(1, l, 1, d // 2)
+    s_b = sin_t.reshape(1, l, 1, d // 2)
+    mx.eval(q, k, wq, wk, cos_t, sin_t, c_b, s_b)
+
+    def cand():
+        return mi.interleaved_qk_norm_rope(q, k, wq, wk, cos_t, sin_t, num_heads=h, head_dim=d)
+
+    def _rot(t):
+        tf = t.astype(mx.float32)
+        a, bb = tf[..., 0::2], tf[..., 1::2]
+        r0 = a * c_b - bb * s_b
+        r1 = a * s_b + bb * c_b
+        return mx.stack([r0, r1], axis=-1).reshape(b, l, h, d).transpose(0, 2, 1, 3).astype(t.dtype)
+
+    def base():
+        q4 = mx.fast.rms_norm(q.reshape(b, l, h, d), wq, 1e-6)
+        k4 = mx.fast.rms_norm(k.reshape(b, l, h, d), wk, 1e-6)
+        return _rot(q4), _rot(k4)
+
+    def parity() -> str:
+        cq, ck = cand()
+        bq, bk = base()
+        mx.eval(cq, ck, bq, bk)
+        dq = float(mx.max(mx.abs(cq.astype(mx.float32) - bq.astype(mx.float32))).item())
+        dk_err = float(mx.max(mx.abs(ck.astype(mx.float32) - bk.astype(mx.float32))).item())
+        assert max(dq, dk_err) <= 2e-2, f"interleaved_qk_norm_rope parity: q={dq} k={dk_err}"
+        return f"B={b} L={l} H={h} D={d} BF16, max_abs=(q={dq:.6f}, k={dk_err:.6f})"
+
+    return _paired_abba(
+        name="interleaved_qk_norm_rope_vs_mlx",
+        shape=f"B={b}, L={l}, H={h}, D={d}, BF16",
+        candidate_desc="metalinfer.interleaved_qk_norm_rope (single fused Q/K RMSNorm + RoPE + transpose)",
+        baseline_desc="MLX stock (2x mx.fast.rms_norm + interleaved RoPE + 2x transpose)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=16,
+    )
+
+
+def bench_prefill_residual_rms(blocks: int) -> dict:
+    mx.random.seed(14)
+    rows, d = 512, 2048
+    h = (mx.random.normal((rows, d)) * 0.25).astype(mx.float32)
+    a = (mx.random.normal((rows, d)) * 0.25).astype(mx.float32)
+    mx.eval(h, a)
+
+    def cand():
+        return mi.prefill_residual_rms(h, a, eps=1e-6)
+
+    def base():
+        res = h + a
+        return res, mx.fast.rms_norm(res, None, 1e-6)
+
+    def parity() -> str:
+        cr, cn = cand()
+        br, bn = base()
+        mx.eval(cr, cn, br, bn)
+        dr = float(mx.max(mx.abs(cr - br)).item())
+        dn = float(mx.max(mx.abs(cn - bn)).item())
+        assert dr <= 1e-6 and dn <= 1e-5, f"prefill_residual_rms parity: res={dr} nrm={dn}"
+        return f"{rows}x{d} F32, res max_abs={dr:.6f}, nrm max_abs={dn:.6f}"
+
+    return _paired_abba(
+        name="prefill_residual_rms_vs_mlx",
+        shape=f"R={rows}, D={d}, F32",
+        candidate_desc="metalinfer.prefill_residual_rms (single fused residual add + RMSNorm)",
+        baseline_desc="MLX stock (h + a + mx.fast.rms_norm)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=32,
+    )
+
+
+def bench_moe_swiglu_scaled(blocks: int) -> dict:
+    mx.random.seed(15)
+    pairs, i_dim, experts = 256, 768, 64
+    y = (mx.random.normal((pairs, 2 * i_dim)) * 1.5).astype(mx.bfloat16)
+    idx = mx.array([(p * 7) % experts for p in range(pairs)], dtype=mx.uint32)
+    gs = (mx.random.uniform(0.5, 1.5, (experts,))).astype(mx.float32)
+    mx.eval(y, idx, gs)
+
+    def cand():
+        return mi.moe_swiglu_scaled(
+            y, gate_cap=7.0, up_cap=7.0, expert_indices=idx, global_scales=gs, post_scale=0.5
+        )
+
+    def base():
+        sb = (gs[idx] * 0.5).astype(mx.bfloat16)[:, None]
+        g = (y[:, 0::2] * sb).astype(mx.float32)
+        u = (y[:, 1::2] * sb).astype(mx.float32)
+        return (mx.tanh(g / 7.0) * 7.0 * mx.sigmoid(g) * mx.tanh(u / 7.0) * 7.0).astype(mx.bfloat16)
+
+    def parity() -> str:
+        co = cand()
+        bo = base()
+        mx.eval(co, bo)
+        diff = float(mx.max(mx.abs(co.astype(mx.float32) - bo.astype(mx.float32))).item())
+        assert diff <= 2e-2, f"moe_swiglu_scaled parity: {diff}"
+        return f"{pairs}x{i_dim} BF16, max_abs={diff:.6f}"
+
+    return _paired_abba(
+        name="moe_swiglu_scaled_vs_mlx",
+        shape=f"P={pairs}, I={i_dim}, E={experts}, BF16 (softcap=7.0, NVFP4 scale)",
+        candidate_desc="metalinfer.moe_swiglu_scaled (single fused Metal launch)",
+        baseline_desc="MLX stock (expert scale gather + softcapped tanh SwiGLU)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=32,
+    )
+
+
+def bench_l2_clip_fused(blocks: int) -> dict:
+    mx.random.seed(16)
+    b, l, h, d = 1, 512, 32, 128
+    x = (mx.random.normal((b, l, h, d)) * 0.5).astype(mx.float32)
+    scale = (mx.random.uniform(0.5, 1.5, (h, d))).astype(mx.float32)
+    tau = (mx.random.uniform(0.8, 1.2, (l,))).astype(mx.float32)
+    scale_b = scale.reshape(1, 1, h, d)
+    tau_b = tau.reshape(1, l, 1, 1)
+    thr = 2.0
+    mx.eval(x, scale, tau, scale_b, tau_b)
+
+    def cand():
+        return mi.l2_clip_fused(x, scale, thr, tau=tau)
+
+    def base():
+        xf = x * scale_b
+        nrm = mx.sqrt(mx.sum(xf * xf, axis=-1, keepdims=True))
+        m = mx.minimum(thr / (nrm + 1e-6), 1.0)
+        return xf * m * tau_b
+
+    def parity() -> str:
+        co = cand()
+        bo = base()
+        mx.eval(co, bo)
+        diff = float(mx.max(mx.abs(co - bo)).item())
+        assert diff <= 1e-5, f"l2_clip_fused parity: {diff}"
+        return f"{b}x{l}x{h}x{d} F32, max_abs={diff:.6f}"
+
+    return _paired_abba(
+        name="l2_clip_fused_vs_mlx",
+        shape=f"B={b}, L={l}, H={h}, D={d}, F32 (full scale + tau)",
+        candidate_desc="metalinfer.l2_clip_fused (single SIMD-group Metal launch)",
+        baseline_desc="MLX stock (scale + L2 norm + clip + tau multiply)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=24,
+    )
+
+
+def bench_attn_res(blocks: int) -> dict:
+    mx.random.seed(17)
+    rows, q_cnt, h = 256, 2, 2048
+    b0 = (mx.random.normal((rows, h)) * 0.2).astype(mx.float32)
+    b1 = (mx.random.normal((rows, h)) * 0.2).astype(mx.float32)
+    p = (mx.random.normal((rows, h)) * 0.2).astype(mx.float32)
+    query = (mx.random.normal((q_cnt, h)) * 0.2).astype(mx.float32)
+    scale = h ** -0.5
+    mx.eval(b0, b1, p, query)
+
+    def cand():
+        return mi.attn_res(b0, b1, p, query, scale)
+
+    def base():
+        stacked = mx.stack([b0, b1, p], axis=1)
+        logits = mx.matmul(stacked, query.T) * scale
+        w = mx.softmax(logits, axis=1)
+        return mx.matmul(w.transpose(0, 2, 1), stacked)
+
+    def parity() -> str:
+        co = cand()
+        bo = base()
+        mx.eval(co, bo)
+        diff = float(mx.max(mx.abs(co - bo)).item())
+        assert diff <= 1e-3, f"attn_res parity: {diff}"
+        return f"R={rows} Q={q_cnt} H={h} F32, max_abs={diff:.6f}"
+
+    return _paired_abba(
+        name="attn_res_vs_mlx",
+        shape=f"R={rows}, NS=3, Q={q_cnt}, H={h}, F32",
+        candidate_desc="metalinfer.attn_res (single two-phase softmax Metal launch)",
+        baseline_desc="MLX stock (mx.stack + matmul + softmax + weighted matmul)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=24,
+    )
+
 BENCHMARKS: dict[str, Callable[[int], dict]] = {
     "packed_residual_rmsnorm": bench_packed_residual_rmsnorm,
     "multirow_gemv_qkv3": bench_multirow_gemv_qkv3,
@@ -480,6 +775,13 @@ BENCHMARKS: dict[str, Callable[[int], dict]] = {
     "xattn_verify": bench_xattn_verify,
     "sample_gumbel": bench_sample_gumbel,
     "sample_topkp": bench_sample_topkp_sparse,
+    "gdn_fused_prep": bench_gdn_fused_prep,
+    "causal_depthwise_conv": bench_causal_depthwise_conv,
+    "interleaved_qk_norm_rope": bench_interleaved_qk_norm_rope,
+    "prefill_residual_rms": bench_prefill_residual_rms,
+    "moe_swiglu_scaled": bench_moe_swiglu_scaled,
+    "l2_clip_fused": bench_l2_clip_fused,
+    "attn_res": bench_attn_res,
 }
 
 

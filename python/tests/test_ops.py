@@ -188,5 +188,130 @@ class TestMetalInferOps(unittest.TestCase):
         self.assertEqual(int(a.item()), 3)
 
 
+    def test_causal_depthwise_conv_parity(self) -> None:
+        mx.random.seed(101)
+        length, channels, k = 32, 128, 4
+        x = (mx.random.normal((1, length, channels)) * 0.25).astype(mx.bfloat16)
+        w = (mx.random.normal((channels, k)) * 0.25).astype(mx.float32)
+        got = mi.causal_depthwise_conv(x, w)
+        x_pad = mx.pad(x.astype(mx.float32), [(0, 0), (k - 1, 0), (0, 0)])
+        ref = mx.conv1d(x_pad, w.reshape(channels, k, 1), groups=channels).astype(mx.bfloat16)
+        mx.eval(got, ref)
+        diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
+        self.assertLessEqual(diff, 1e-2)
+
+    def test_gdn_fused_prep_parity(self) -> None:
+        mx.random.seed(102)
+        length, hk, hv, dk, dv, s = 24, 4, 4, 64, 64, 4
+        c = 2 * hk * dk + hv * dv
+        x = (mx.random.normal((1, length, c)) * 0.25).astype(mx.bfloat16)
+        w = (mx.random.normal((c, s)) * 0.25).astype(mx.bfloat16)
+        q, k, v = mi.gdn_fused_prep(
+            x, w, num_k_heads=hk, num_v_heads=hv, head_k_dim=dk, head_v_dim=dv, eps=1e-6
+        )
+        # Reference in FP32
+        x_pad = mx.pad(x.astype(mx.float32), [(0, 0), (s - 1, 0), (0, 0)])
+        conv = mx.conv1d(x_pad, w.astype(mx.float32).reshape(c, s, 1), groups=c)
+        act = conv * mx.sigmoid(conv)
+        kd = hk * dk
+        q_raw = act[:, :, :kd].reshape(1, length, hk, dk)
+        k_raw = act[:, :, kd : 2 * kd].reshape(1, length, hk, dk)
+        v_ref = act[:, :, 2 * kd :].reshape(1, length, hv, dv).astype(mx.bfloat16)
+        q_ref = (q_raw * mx.rsqrt(mx.sum(q_raw * q_raw, axis=-1, keepdims=True) + 1e-6) * (dk ** -0.5)).astype(mx.bfloat16)
+        k_ref = (k_raw * mx.rsqrt(mx.sum(k_raw * k_raw, axis=-1, keepdims=True) + 1e-6)).astype(mx.bfloat16)
+        mx.eval(q, k, v, q_ref, k_ref, v_ref)
+        for name, a, b in [("q", q, q_ref), ("k", k, k_ref), ("v", v, v_ref)]:
+            diff = float(mx.max(mx.abs(a.astype(mx.float32) - b.astype(mx.float32))).item())
+            self.assertLessEqual(diff, 2e-2, f"{name} max_abs={diff}")
+
+    def test_interleaved_qk_norm_rope_parity(self) -> None:
+        mx.random.seed(103)
+        b, l, h, d = 1, 32, 8, 128
+        q = (mx.random.normal((b, l, h * d)) * 0.25).astype(mx.bfloat16)
+        k = (mx.random.normal((b, l, h * d)) * 0.25).astype(mx.bfloat16)
+        wq = (mx.random.normal((d,)) * 0.25 + 1.0).astype(mx.bfloat16)
+        wk = (mx.random.normal((d,)) * 0.25 + 1.0).astype(mx.bfloat16)
+        angles = mx.random.normal((l, d // 2)).astype(mx.float32)
+        cos_t = mx.cos(angles)
+        sin_t = mx.sin(angles)
+        out_q, out_k = mi.interleaved_qk_norm_rope(q, k, wq, wk, cos_t, sin_t, num_heads=h, head_dim=d)
+        # Stock MLX composed reference: RMSNorm + interleaved RoPE + transpose [B, L, H, D] -> [B, H, L, D]
+        q4 = mx.fast.rms_norm(q.reshape(b, l, h, d), wq, 1e-6)
+        k4 = mx.fast.rms_norm(k.reshape(b, l, h, d), wk, 1e-6)
+        c_b = cos_t.reshape(1, l, 1, d // 2)
+        s_b = sin_t.reshape(1, l, 1, d // 2)
+        def _rot(t):
+            tf = t.astype(mx.float32)
+            a, bb = tf[..., 0::2], tf[..., 1::2]
+            r0 = a * c_b - bb * s_b
+            r1 = a * s_b + bb * c_b
+            return mx.stack([r0, r1], axis=-1).reshape(b, l, h, d).transpose(0, 2, 1, 3).astype(t.dtype)
+        ref_q, ref_k = _rot(q4), _rot(k4)
+        mx.eval(out_q, out_k, ref_q, ref_k)
+        dq = float(mx.max(mx.abs(out_q.astype(mx.float32) - ref_q.astype(mx.float32))).item())
+        dk = float(mx.max(mx.abs(out_k.astype(mx.float32) - ref_k.astype(mx.float32))).item())
+        self.assertLessEqual(dq, 2e-2)
+        self.assertLessEqual(dk, 2e-2)
+
+    def test_prefill_residual_rms_parity(self) -> None:
+        mx.random.seed(104)
+        rows, d = 64, 2048
+        h = (mx.random.normal((rows, d)) * 0.25).astype(mx.float32)
+        a = (mx.random.normal((rows, d)) * 0.25).astype(mx.float32)
+        res, nrm = mi.prefill_residual_rms(h, a, eps=1e-6)
+        ref_res = h + a
+        ref_nrm = mx.fast.rms_norm(ref_res, None, 1e-6)
+        mx.eval(res, nrm, ref_res, ref_nrm)
+        self.assertLessEqual(float(mx.max(mx.abs(res - ref_res)).item()), 1e-6)
+        self.assertLessEqual(float(mx.max(mx.abs(nrm - ref_nrm)).item()), 1e-5)
+
+    def test_moe_swiglu_scaled_parity(self) -> None:
+        mx.random.seed(105)
+        pairs, i_dim, experts = 32, 768, 64
+        y = (mx.random.normal((pairs, 2 * i_dim)) * 1.5).astype(mx.bfloat16)
+        idx = mx.array([(p * 7) % experts for p in range(pairs)], dtype=mx.uint32)
+        gs = (mx.random.uniform(0.5, 1.5, (experts,))).astype(mx.float32)
+        got = mi.moe_swiglu_scaled(
+            y, gate_cap=7.0, up_cap=7.0, expert_indices=idx, global_scales=gs, post_scale=0.5
+        )
+        sb = (gs[idx] * 0.5).astype(mx.bfloat16)[:, None]
+        g = (y[:, 0::2] * sb).astype(mx.float32)
+        u = (y[:, 1::2] * sb).astype(mx.float32)
+        ref = (mx.tanh(g / 7.0) * 7.0 * mx.sigmoid(g) * mx.tanh(u / 7.0) * 7.0).astype(mx.bfloat16)
+        mx.eval(got, ref)
+        diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
+        self.assertLessEqual(diff, 2e-2)
+
+    def test_l2_clip_fused_parity(self) -> None:
+        mx.random.seed(106)
+        b, l, h, d = 1, 64, 16, 128
+        x = (mx.random.normal((b, l, h, d)) * 0.5).astype(mx.float32)
+        scale = (mx.random.uniform(0.5, 1.5, (h, d))).astype(mx.float32)
+        tau = (mx.random.uniform(0.8, 1.2, (l,))).astype(mx.float32)
+        thr = 2.0
+        got = mi.l2_clip_fused(x, scale, thr, tau=tau)
+        xf = x * scale.reshape(1, 1, h, d)
+        nrm = mx.sqrt(mx.sum(xf * xf, axis=-1, keepdims=True))
+        m = mx.minimum(thr / (nrm + 1e-6), 1.0)
+        ref = xf * m * tau.reshape(1, l, 1, 1)
+        mx.eval(got, ref)
+        self.assertLessEqual(float(mx.max(mx.abs(got - ref)).item()), 1e-5)
+
+    def test_attn_res_parity(self) -> None:
+        mx.random.seed(107)
+        rows, q_cnt, h = 32, 2, 2048
+        b0 = (mx.random.normal((rows, h)) * 0.2).astype(mx.float32)
+        b1 = (mx.random.normal((rows, h)) * 0.2).astype(mx.float32)
+        p = (mx.random.normal((rows, h)) * 0.2).astype(mx.float32)
+        query = (mx.random.normal((q_cnt, h)) * 0.2).astype(mx.float32)
+        scale = h ** -0.5
+        got = mi.attn_res(b0, b1, p, query, scale)
+        stacked = mx.stack([b0, b1, p], axis=1)  # [R, 3, H]
+        logits = mx.sum(stacked[:, :, None, :] * query[None, None, :, :], axis=-1) * scale
+        w = mx.softmax(logits, axis=1, precise=True)
+        ref = mx.sum(w[:, :, :, None] * stacked[:, :, None, :], axis=1)
+        mx.eval(got, ref)
+        self.assertLessEqual(float(mx.max(mx.abs(got - ref)).item()), 1e-5)
+
 if __name__ == "__main__":
     unittest.main()

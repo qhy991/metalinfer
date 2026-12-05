@@ -689,3 +689,337 @@ def accept_len(target: mx.array, props: mx.array) -> mx.array:
         output_shapes=[(1,)],
         output_dtypes=[mx.int32],
     )[0]
+
+
+def causal_depthwise_conv(x: mx.array, weight: mx.array) -> mx.array:
+    """Causal depthwise 1D convolution over ``[1, L, C]`` with zero history.
+
+    Uses ``kernels/gpu/causal_depthwise_conv.metal`` with FP32 tap accumulation.
+    ``weight`` has shape ``[C, K]`` (cast to float32).
+    """
+    if x.ndim != 3 or x.shape[0] != 1:
+        raise ValueError(f"causal_depthwise_conv expects x shape [1, L, C], got {x.shape}")
+    if weight.ndim != 2 or weight.shape[0] != x.shape[2]:
+        raise ValueError(
+            f"causal_depthwise_conv expects weight shape [C, K] matching C={x.shape[2]}, got {weight.shape}"
+        )
+    _, length, channels = x.shape
+    kernel_size = weight.shape[1]
+    w_f32 = weight if weight.dtype == mx.float32 else weight.astype(mx.float32)
+    l_arr = mx.array(length, dtype=mx.int32)
+    k_arr = mx.array(kernel_size, dtype=mx.int32)
+    time_tg = 1
+    while time_tg * 2 <= 32 and time_tg * 2 <= length:
+        time_tg *= 2
+    chan_tg = min(1024 // time_tg, channels)
+    kernel = compile_kernel(
+        "metalinfer_causal_depthwise_conv",
+        ("x", "weight", "length", "kernel_size"),
+        ("out",),
+        read_gpu_source("causal_depthwise_conv.metal"),
+    )
+    return kernel(
+        inputs=[x, w_f32, l_arr, k_arr],
+        template=[("InT", x.dtype), ("C", channels)],
+        grid=(channels, length, 1),
+        threadgroup=(chan_tg, time_tg, 1),
+        output_shapes=[(1, length, channels)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
+def gdn_fused_prep(
+    x: mx.array,
+    weight: mx.array,
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    eps: float = 1e-6,
+    q_scale: Optional[float] = None,
+    k_scale: float = 1.0,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Fused Gated-DeltaNet operand chain: causal depthwise conv + SiLU + Q/K/V split + Q/K L2 norm.
+
+    Uses ``kernels/gpu/gdn_fused_prep.metal``.
+    ``x`` has shape ``[1, T, C]`` or ``[T, C]`` where ``C = 2 * Hk * Dk + Hv * Dv``.
+    ``weight`` has shape ``[C, S]``.
+    Returns ``(q, k, v)`` with shapes ``([T, Hk, Dk], [T, Hk, Dk], [T, Hv, Dv])``
+    (or leading batch dim ``1`` if ``x`` was 3D).
+    """
+    squeeze = x.ndim == 2
+    x2 = x if squeeze else x.reshape(x.shape[1], x.shape[2])
+    length, channels = x2.shape
+    expected_c = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
+    if channels != expected_c:
+        raise ValueError(f"gdn_fused_prep expects C={expected_c}, got {channels}")
+    if head_k_dim % 32 != 0 or head_v_dim % 32 != 0:
+        raise ValueError("gdn_fused_prep requires head_k_dim and head_v_dim divisible by 32")
+    if num_v_heads % num_k_heads != 0:
+        raise ValueError("gdn_fused_prep requires num_v_heads divisible by num_k_heads")
+    s_taps = weight.shape[1]
+    qs = (head_k_dim ** -0.5) if q_scale is None else q_scale
+    header = (
+        f"constant constexpr float EPSILON = {eps:.9e}f;\n"
+        f"constant constexpr float QSCALE = {qs:.9e}f;\n"
+        f"constant constexpr float KSCALE = {k_scale:.9e}f;\n"
+    )
+    kernel = compile_kernel(
+        f"metalinfer_gdn_fused_prep_{eps:.3e}_{qs:.6e}_{k_scale:.6e}".replace(".", "_").replace("-", "m").replace("+", "p"),
+        ("x", "weight", "length"),
+        ("q", "k", "v"),
+        read_gpu_source("gdn_fused_prep.metal"),
+        header=header,
+    )
+    tt = 4
+    grid_y = ((length + tt - 1) // tt) * tt
+    l_arr = mx.array(length, dtype=mx.int32)
+    q, k, v = kernel(
+        inputs=[x2, weight, l_arr],
+        template=[
+            ("InT", x2.dtype),
+            ("C", channels),
+            ("S", s_taps),
+            ("Hk", num_k_heads),
+            ("Hv", num_v_heads),
+            ("Dk", head_k_dim),
+            ("Dv", head_v_dim),
+        ],
+        grid=(32, grid_y, num_v_heads),
+        threadgroup=(32, tt, 1),
+        output_shapes=[
+            (length, num_k_heads, head_k_dim),
+            (length, num_k_heads, head_k_dim),
+            (length, num_v_heads, head_v_dim),
+        ],
+        output_dtypes=[x2.dtype, x2.dtype, x2.dtype],
+    )
+    if not squeeze:
+        q = q.reshape(1, length, num_k_heads, head_k_dim)
+        k = k.reshape(1, length, num_k_heads, head_k_dim)
+        v = v.reshape(1, length, num_v_heads, head_v_dim)
+    return q, k, v
+
+
+def interleaved_qk_norm_rope(
+    q: mx.array,
+    k: mx.array,
+    wq: mx.array,
+    wk: mx.array,
+    cos_t: mx.array,
+    sin_t: mx.array,
+    *,
+    num_heads: int,
+    head_dim: int,
+) -> tuple[mx.array, mx.array]:
+    """Fused Q/K RMSNorm + interleaved-pair RoPE + head-major layout transpose.
+
+    Uses ``kernels/gpu/interleaved_qk_norm_rope.metal``.
+    ``q`` and ``k`` have shape ``[B, L, H * D]`` (or ``[B, L, H, D]`` reshaped to 3D).
+    ``wq``, ``wk`` have shape ``[D]``; ``cos_t``, ``sin_t`` have shape ``[L, D // 2]``.
+    Returns ``(out_q, out_k)`` with shape ``[B, H, L, D]``.
+    """
+    q3 = q.reshape(q.shape[0], q.shape[1], num_heads * head_dim) if q.ndim == 4 else q
+    k3 = k.reshape(k.shape[0], k.shape[1], num_heads * head_dim) if k.ndim == 4 else k
+    b, l, hd = q3.shape
+    if hd != num_heads * head_dim:
+        raise ValueError(f"expected last dim {num_heads * head_dim}, got {hd}")
+    nrows = b * l * num_heads
+    kernel = compile_kernel(
+        "metalinfer_interleaved_qk_norm_rope",
+        ("q", "k", "wq", "wk", "cos_t", "sin_t"),
+        ("out_q", "out_k"),
+        read_gpu_source("interleaved_qk_norm_rope.metal"),
+        ensure_row_contiguous=False,
+    )
+    out_q, out_k = kernel(
+        inputs=[q3, k3, wq, wk, cos_t, sin_t],
+        template=[
+            ("TQ", q3.dtype),
+            ("TK", k3.dtype),
+            ("B", b),
+            ("L", l),
+            ("H", num_heads),
+            ("D", head_dim),
+        ],
+        grid=(nrows * 32, 1, 1),
+        threadgroup=(min(256, nrows * 32), 1, 1),
+        output_shapes=[(b, num_heads, l, head_dim), (b, num_heads, l, head_dim)],
+        output_dtypes=[q3.dtype, k3.dtype],
+    )
+    return out_q, out_k
+
+
+def prefill_residual_rms(
+    h: mx.array,
+    a: mx.array,
+    eps: float = 1e-6,
+    *,
+    boundary: bool = False,
+) -> tuple[mx.array, mx.array]:
+    """Fused prefill residual add ``(h + a)`` and unscaled RMSNorm in one launch.
+
+    Uses ``kernels/gpu/prefill_residual_rms.metal``.
+    Returns ``(res, nrm)`` in float32 with the same shape as ``a``.
+    """
+    orig_shape = a.shape
+    d = orig_shape[-1]
+    rows = a.size // d
+    if d > 4096:
+        raise ValueError(f"prefill_residual_rms supports D <= 4096, got {d}")
+    h2 = h.reshape(rows, d)
+    a2 = a.reshape(rows, d)
+    eps_arr = mx.array([eps], dtype=mx.float32)
+    tg = min(1024, (((d + 3) // 4 + 31) // 32) * 32)
+    kernel = compile_kernel(
+        "metalinfer_prefill_residual_rms",
+        ("h", "a", "eps"),
+        ("res", "nrm"),
+        read_gpu_source("prefill_residual_rms.metal"),
+    )
+    res, nrm = kernel(
+        inputs=[h2, a2, eps_arr],
+        template=[("D", d), ("BOUNDARY", boundary)],
+        grid=(rows * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(rows, d), (rows, d)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    return res.reshape(orig_shape), nrm.reshape(orig_shape)
+
+
+def moe_swiglu_scaled(
+    y: mx.array,
+    *,
+    gate_cap: float = 7.0,
+    up_cap: float = 7.0,
+    expert_indices: Optional[mx.array] = None,
+    global_scales: Optional[mx.array] = None,
+    post_scale: float = 1.0,
+) -> mx.array:
+    """Fused softcapped MoE SwiGLU with optional per-expert NVFP4 post-scaling.
+
+    Uses ``kernels/gpu/moe_swiglu_scaled.metal``.
+    ``y`` has interleaved gate/up pairs of shape ``[P, 2 * I]``.
+    Returns ``[P, I]`` of the same dtype as ``y``.
+    """
+    if y.ndim != 2 or y.shape[1] % 2 != 0:
+        raise ValueError(f"moe_swiglu_scaled expects shape [P, 2*I], got {y.shape}")
+    pairs, two_i = y.shape
+    i_dim = two_i // 2
+    has_s = expert_indices is not None and global_scales is not None
+    idx = expert_indices.astype(mx.uint32) if has_s else mx.zeros((1,), dtype=mx.uint32)
+    gs = global_scales.astype(mx.float32) if has_s else mx.ones((1,), dtype=mx.float32)
+    c_arr = mx.array([post_scale], dtype=mx.float32)
+    gcap_arr = mx.array([gate_cap], dtype=mx.float32)
+    ucap_arr = mx.array([up_cap], dtype=mx.float32)
+    kernel = compile_kernel(
+        "metalinfer_moe_swiglu_scaled",
+        ("y", "idx", "gs", "c", "gcap", "ucap"),
+        ("act",),
+        read_gpu_source("moe_swiglu_scaled.metal"),
+        header="#pragma STDC FP_CONTRACT OFF\n",
+    )
+    return kernel(
+        inputs=[y, idx, gs, c_arr, gcap_arr, ucap_arr],
+        template=[("T", y.dtype), ("I", i_dim), ("HAS_S", has_s)],
+        grid=(i_dim, pairs, 1),
+        threadgroup=(min(i_dim, 256), 1, 1),
+        output_shapes=[(pairs, i_dim)],
+        output_dtypes=[y.dtype],
+    )[0]
+
+
+def l2_clip_fused(
+    x: mx.array,
+    scale: mx.array,
+    threshold: float,
+    tau: Optional[mx.array] = None,
+) -> mx.array:
+    """Fused scale + L2-norm clip + optional per-token ``tau`` attention epilogue.
+
+    Uses ``kernels/gpu/l2_clip_fused.metal``.
+    ``x`` has shape ``[B, L, H, D]``. ``scale`` has shape ``[H, D]`` (full) or ``[1]`` (scalar).
+    ``tau`` has optional shape ``[L]`` (float32).
+    """
+    if x.ndim != 4:
+        raise ValueError(f"l2_clip_fused expects 4D [B, L, H, D], got {x.shape}")
+    b, l, heads, d = x.shape
+    nrows = b * l * heads
+    d_is_simd = d == 128
+    scale_full = scale.size == heads * d
+    has_tau = tau is not None
+    tau_arr = tau.astype(mx.float32) if has_tau else mx.ones((1,), dtype=mx.float32)
+    thr_arr = mx.array([threshold], dtype=mx.float32)
+    kernel = compile_kernel(
+        "metalinfer_l2_clip_fused",
+        ("x", "scale", "threshold", "tau"),
+        ("out",),
+        read_gpu_source("l2_clip_fused.metal"),
+        ensure_row_contiguous=False,
+    )
+    if d_is_simd:
+        grid = (nrows * 32, 1, 1)
+        tg = (min(256, nrows * 32), 1, 1)
+    else:
+        grid = (nrows, 1, 1)
+        tg = (min(256, nrows), 1, 1)
+    return kernel(
+        inputs=[x, scale, thr_arr, tau_arr],
+        template=[
+            ("T", x.dtype),
+            ("D", d),
+            ("D_IS_SIMD", d_is_simd),
+            ("HEADS", heads),
+            ("NROWS", nrows),
+            ("LROWS", l),
+            ("HAS_TAU", has_tau),
+            ("SCALE_FULL", scale_full),
+        ],
+        grid=grid,
+        threadgroup=tg,
+        output_shapes=[(b, l, heads, d)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
+def attn_res(
+    b0: mx.array,
+    b1: mx.array,
+    p: mx.array,
+    query: mx.array,
+    scale: float,
+) -> mx.array:
+    """Fused two-phase softmax attention-residual mix over 3 residual streams.
+
+    Uses ``kernels/gpu/attn_res.metal``.
+    ``b0``, ``b1``, ``p`` have shape ``[R, H]`` (float32); ``query`` has shape ``[Q, H]`` (float32).
+    Returns ``[R, Q, H]`` (float32).
+    """
+    if b0.ndim != 2 or query.ndim != 2 or b0.shape[1] != query.shape[1]:
+        raise ValueError(f"attn_res shape mismatch: b0={b0.shape}, query={query.shape}")
+    rows, h = b0.shape
+    q_cnt = query.shape[0]
+    tg = 256
+    s_arr = mx.array([scale], dtype=mx.float32)
+    kernel = compile_kernel(
+        "metalinfer_attn_res",
+        ("b0", "b1", "p", "query", "scale"),
+        ("out",),
+        read_gpu_source("attn_res.metal"),
+    )
+    return kernel(
+        inputs=[
+            b0.astype(mx.float32),
+            b1.astype(mx.float32),
+            p.astype(mx.float32),
+            query.astype(mx.float32),
+            s_arr,
+        ],
+        template=[("Q", q_cnt), ("H", h), ("TG", tg)],
+        grid=(rows * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(rows, q_cnt, h)],
+        output_dtypes=[mx.float32],
+    )[0]
