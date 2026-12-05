@@ -1998,3 +1998,95 @@ pub fn mpp_f16_gemm_bf16_copy_low(
     }];
     (spec, [nw / 64 * 128, padded / 64, 1], [128, 1, 1])
 }
+
+/// Fused MiniMax-H3 BF16 residual gate + exact 256-way SIMD-shuffle RMSNorm + AdaLN modulation.
+pub fn h3_gate_adaln_bf16_exact_simd(
+    rows: usize,
+    width: usize,
+    slots: usize,
+    gate_slot: usize,
+    shift_slot: usize,
+    scale_slot: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new(
+        "h3_gate_adaln_bf16_exact_simd",
+        gpu_body!("h3_gate_adaln_bf16_exact_simd.metal"),
+    );
+    spec.inputs = vec![
+        "residual".into(),
+        "branch".into(),
+        "gate_modulation".into(),
+        "row_map".into(),
+        "weight".into(),
+        "norm_modulation".into(),
+        "eps".into(),
+    ];
+    spec.templates = vec![
+        ("ROWS", TemplateArg::Int(rows as i32)),
+        ("WIDTH", TemplateArg::Int(width as i32)),
+        ("SLOTS", TemplateArg::Int(slots as i32)),
+        ("GATE_SLOT", TemplateArg::Int(gate_slot as i32)),
+        ("SHIFT_SLOT", TemplateArg::Int(shift_slot as i32)),
+        ("SCALE_SLOT", TemplateArg::Int(scale_slot as i32)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec {
+            name: "gated_residual".into(),
+            shape: vec![rows, width],
+            dtype: DType::BF16,
+        },
+        OutputSpec {
+            name: "output".into(),
+            shape: vec![rows, width],
+            dtype: DType::BF16,
+        },
+    ];
+    (spec, [rows * 256, 1, 1], [256, 1, 1])
+}
+
+/// Fused MiniMax-H3 cooperative BF16 QKV split + per-head Q/K RMSNorm + split-half RoPE.
+pub fn h3_qkv_rope_bf16_coop(
+    seq: usize,
+    heads: usize,
+    rope_half: usize,
+    grouped: bool,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let head_dim = 128usize;
+    let mut spec = KernelSpec::new(
+        "h3_qkv_rope_bf16_coop",
+        gpu_body!("h3_qkv_rope_bf16_coop.metal"),
+    );
+    spec.inputs = vec![
+        "qkv".into(),
+        "q_weight".into(),
+        "k_weight".into(),
+        "rope_cos".into(),
+        "rope_sin".into(),
+        "eps".into(),
+    ];
+    spec.templates = vec![
+        ("SEQ", TemplateArg::Int(seq as i32)),
+        ("HEADS", TemplateArg::Int(heads as i32)),
+        ("ROPE_HALF", TemplateArg::Int(rope_half as i32)),
+        ("GROUPED", TemplateArg::Bool(grouped)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec {
+            name: "query".into(),
+            shape: vec![seq, heads, head_dim],
+            dtype: DType::BF16,
+        },
+        OutputSpec {
+            name: "key".into(),
+            shape: vec![seq, heads, head_dim],
+            dtype: DType::BF16,
+        },
+        OutputSpec {
+            name: "value".into(),
+            shape: vec![seq, heads, head_dim],
+            dtype: DType::BF16,
+        },
+    ];
+    let head_groups = heads.div_ceil(4);
+    (spec, [head_groups * 128, seq, 1], [128, 1, 1])
+}

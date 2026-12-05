@@ -87,6 +87,8 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | `xattn_xr_probe.metal` | apxinf (#271) | Cross-attention XR probe |
 | `xattn_pass2_gate.metal` | apxinf (#271) | Verify attention pass 2 with sigmoid-gate store |
 | `attn_res.metal` | apxinf (#271) | Attention-residual mix, two-phase softmax over blocks, `REGS` variant |
+| `h3_gate_adaln_bf16_exact_simd.metal` | h3-metal (MiniMax-H3) | Fused BF16 residual gate + exact 256-way SIMD-shuffle RMSNorm + AdaLN modulation |
+| `h3_qkv_rope_bf16_coop.metal` | h3-metal (MiniMax-H3) | Cooperative BF16 QKV split + per-head Q/K RMSNorm + split-half RoPE (4 heads/TG, D=128) |
 
 ## NAX full attention
 

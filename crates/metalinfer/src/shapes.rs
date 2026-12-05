@@ -204,3 +204,19 @@ pub mod inkling2 {
     /// Pair count of the fused prefill MoE SwiGLU.
     pub const MOE_SWIGLU_PAIRS: usize = 8;
 }
+
+/// The MiniMax-H3 DiT lane (`h3-metal` fused BF16 shaders).
+pub mod minimax_h3 {
+    /// DiT hidden width (must fit in threadgroup BF16 cache; H3 uses 5376 or 3072).
+    pub const DIT_WIDTH: usize = 3072;
+    /// Modulation slot count per condition row (shift, scale, gate for attn + MLP).
+    pub const MOD_SLOTS: usize = 6;
+    /// Attention head count for cooperative QKV+RoPE.
+    pub const ATTN_HEADS: usize = 24;
+    /// Attention head dimension (fixed to 128 in `h3_qkv_rope_bf16_coop`).
+    pub const HEAD_DIM: usize = 128;
+    /// Split-half RoPE half-dimension (`HEAD_DIM / 2`).
+    pub const ROPE_HALF: usize = 64;
+    /// Fixture sequence length for compile contracts and gates.
+    pub const GATE_SEQ: usize = 16;
+}

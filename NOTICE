@@ -202,3 +202,10 @@ mlx/backend/metal/kernels/complex.h (with its quoted bf16.h dependency
 expanded), so f16_gate_swiglu and the Steel GEMM bodies resolve
 complex64_t and bfloat16_t outside MLX's implicit preamble.
 Copyright (c) 2023 Apple Inc. MIT License.
+
+The MiniMax-H3 DiT fusion kernels extracted on 2026-12-05
+(kernels/gpu/h3_gate_adaln_bf16_exact_simd.metal and
+kernels/gpu/h3_qkv_rope_bf16_coop.metal) are adapted from h3-metal's
+h3_shaders.metal (vendored in EngineTailor-internal at
+enginetailor/models/minimax_h3/vendor/h3c/h3_shaders.metal).
+Copyright (c) 2026 Salvatore Sanfilippo. MIT License.

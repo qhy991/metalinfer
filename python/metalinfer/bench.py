@@ -767,6 +767,97 @@ def bench_attn_res(blocks: int) -> dict:
         inner=24,
     )
 
+
+def bench_h3_gate_adaln_bf16(blocks: int) -> dict:
+    mx.random.seed(18)
+    rows, width, slots = 1024, 3072, 6
+    res = (mx.random.normal((rows, width)) * 0.25).astype(mx.bfloat16)
+    br = (mx.random.normal((rows, width)) * 0.25).astype(mx.bfloat16)
+    mod = (mx.random.normal((2, slots, width)) * 0.1).astype(mx.bfloat16)
+    rmap = mx.array([r % 2 for r in range(rows)], dtype=mx.uint32)
+    w = (mx.random.normal((width,)) * 0.1 + 1.0).astype(mx.bfloat16)
+    mx.eval(res, br, mod, rmap, w)
+
+    def cand():
+        return mi.h3_gate_adaln_bf16(res, br, mod, rmap, w, mod, gate_slot=2, shift_slot=3, scale_slot=4, eps=1e-6)
+
+    def base():
+        g = mod[rmap, 2, :]
+        sh = mod[rmap, 3, :]
+        sc = mod[rmap, 4, :]
+        gr = (res.astype(mx.float32) + br.astype(mx.float32) * g.astype(mx.float32)).astype(mx.bfloat16)
+        nrm = mx.fast.rms_norm(gr, w, 1e-6).astype(mx.float32)
+        out = (nrm * (1.0 + sc.astype(mx.float32)) + sh.astype(mx.float32)).astype(mx.bfloat16)
+        return gr, out
+
+    def parity() -> str:
+        cgr, cout = cand()
+        bgr, bout = base()
+        mx.eval(cgr, cout, bgr, bout)
+        dgr = float(mx.max(mx.abs(cgr.astype(mx.float32) - bgr.astype(mx.float32))).item())
+        dout = float(mx.max(mx.abs(cout.astype(mx.float32) - bout.astype(mx.float32))).item())
+        assert dgr <= 1e-3 and dout <= 0.05, f"h3_gate_adaln parity: gr={dgr} out={dout}"
+        return f"R={rows} W={width} BF16, max_abs=(gr={dgr:.6f}, out={dout:.6f})"
+
+    return _paired_abba(
+        name="h3_gate_adaln_bf16_vs_mlx",
+        shape=f"R={rows}, W={width}, SLOTS={slots}, BF16",
+        candidate_desc="metalinfer.h3_gate_adaln_bf16 (single fused gate + SIMD RMSNorm + AdaLN launch)",
+        baseline_desc="MLX stock (mod gather + gated residual + mx.fast.rms_norm + AdaLN shift/scale)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=20,
+    )
+
+
+def bench_h3_qkv_rope_bf16(blocks: int) -> dict:
+    mx.random.seed(19)
+    seq, heads, d, rh = 1024, 24, 128, 64
+    qkv = (mx.random.normal((seq, 3 * heads * d)) * 0.25).astype(mx.bfloat16)
+    qw = (mx.random.normal((d,)) * 0.1 + 1.0).astype(mx.bfloat16)
+    kw = (mx.random.normal((d,)) * 0.1 + 1.0).astype(mx.bfloat16)
+    ang = mx.random.normal((seq, rh)).astype(mx.float32)
+    rcos = mx.cos(ang).astype(mx.bfloat16)
+    rsin = mx.sin(ang).astype(mx.bfloat16)
+    mx.eval(qkv, qw, kw, rcos, rsin)
+
+    def cand():
+        return mi.h3_qkv_rope_bf16(qkv, qw, kw, rcos, rsin, num_heads=heads, grouped=False, eps=1e-6)
+
+    def base():
+        q_raw, k_raw, v_raw = mx.split(qkv.reshape(seq, 3, heads, d), 3, axis=1)
+        q_n = mx.fast.rms_norm(q_raw.squeeze(1), qw, 1e-6).astype(mx.float32)
+        k_n = mx.fast.rms_norm(k_raw.squeeze(1), kw, 1e-6).astype(mx.float32)
+        c = rcos.astype(mx.float32)[:, None, :]
+        s = rsin.astype(mx.float32)[:, None, :]
+        q_out = mx.concatenate([q_n[..., :rh] * c - q_n[..., rh:] * s, q_n[..., rh:] * c + q_n[..., :rh] * s], axis=-1).astype(mx.bfloat16)
+        k_out = mx.concatenate([k_n[..., :rh] * c - k_n[..., rh:] * s, k_n[..., rh:] * c + k_n[..., :rh] * s], axis=-1).astype(mx.bfloat16)
+        return q_out, k_out, v_raw.squeeze(1)
+
+    def parity() -> str:
+        cq, ck, cv = cand()
+        bq, bk, bv = base()
+        mx.eval(cq, ck, cv, bq, bk, bv)
+        dq = float(mx.max(mx.abs(cq.astype(mx.float32) - bq.astype(mx.float32))).item())
+        dk = float(mx.max(mx.abs(ck.astype(mx.float32) - bk.astype(mx.float32))).item())
+        dv = float(mx.max(mx.abs(cv.astype(mx.float32) - bv.astype(mx.float32))).item())
+        assert dv == 0.0 and max(dq, dk) <= 0.05, f"h3_qkv_rope parity: q={dq} k={dk} v={dv}"
+        return f"SEQ={seq} H={heads} D={d} BF16, V bit-exact, max_abs=(q={dq:.6f}, k={dk:.6f})"
+
+    return _paired_abba(
+        name="h3_qkv_rope_bf16_vs_mlx",
+        shape=f"SEQ={seq}, H={heads}, D={d}, ROPE_HALF={rh}, BF16",
+        candidate_desc="metalinfer.h3_qkv_rope_bf16 (cooperative QKV split + Q/K RMSNorm + split-half RoPE)",
+        baseline_desc="MLX stock (mx.split + 2x mx.fast.rms_norm + split-half RoPE with cos/sin tables)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=20,
+    )
+
 BENCHMARKS: dict[str, Callable[[int], dict]] = {
     "packed_residual_rmsnorm": bench_packed_residual_rmsnorm,
     "multirow_gemv_qkv3": bench_multirow_gemv_qkv3,
@@ -782,6 +873,8 @@ BENCHMARKS: dict[str, Callable[[int], dict]] = {
     "moe_swiglu_scaled": bench_moe_swiglu_scaled,
     "l2_clip_fused": bench_l2_clip_fused,
     "attn_res": bench_attn_res,
+    "h3_gate_adaln_bf16": bench_h3_gate_adaln_bf16,
+    "h3_qkv_rope_bf16": bench_h3_qkv_rope_bf16,
 }
 
 

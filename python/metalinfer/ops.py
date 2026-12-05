@@ -1023,3 +1023,113 @@ def attn_res(
         output_shapes=[(rows, q_cnt, h)],
         output_dtypes=[mx.float32],
     )[0]
+
+def h3_gate_adaln_bf16(
+    residual: mx.array,
+    branch: mx.array,
+    gate_modulation: mx.array,
+    row_map: mx.array,
+    weight: mx.array,
+    norm_modulation: mx.array,
+    *,
+    gate_slot: int = 2,
+    shift_slot: int = 3,
+    scale_slot: int = 4,
+    eps: float = 1e-6,
+) -> tuple[mx.array, mx.array]:
+    """Fused MiniMax-H3 BF16 residual gate + exact 256-way SIMD RMSNorm + AdaLN modulation.
+
+    Uses ``kernels/gpu/h3_gate_adaln_bf16_exact_simd.metal``.
+    Returns ``(gated_residual, output)`` with shape ``[ROWS, WIDTH]`` in bfloat16.
+    """
+    if residual.ndim != 2 or branch.shape != residual.shape:
+        raise ValueError(f"residual/branch shape mismatch: {residual.shape} vs {branch.shape}")
+    rows, width = residual.shape
+    slots = gate_modulation.shape[1]
+    if width > 5376:
+        raise ValueError(f"h3_gate_adaln_bf16 supports width <= 5376, got {width}")
+    eps_arr = mx.array([eps], dtype=mx.float32)
+    rmap = row_map.astype(mx.uint32)
+    kernel = compile_kernel(
+        "metalinfer_h3_gate_adaln_bf16_exact_simd",
+        ("residual", "branch", "gate_modulation", "row_map", "weight", "norm_modulation", "eps"),
+        ("gated_residual", "output"),
+        read_gpu_source("h3_gate_adaln_bf16_exact_simd.metal"),
+    )
+    gr, out = kernel(
+        inputs=[
+            residual.astype(mx.bfloat16),
+            branch.astype(mx.bfloat16),
+            gate_modulation.astype(mx.bfloat16),
+            rmap,
+            weight.astype(mx.bfloat16),
+            norm_modulation.astype(mx.bfloat16),
+            eps_arr,
+        ],
+        template=[
+            ("ROWS", rows),
+            ("WIDTH", width),
+            ("SLOTS", slots),
+            ("GATE_SLOT", gate_slot),
+            ("SHIFT_SLOT", shift_slot),
+            ("SCALE_SLOT", scale_slot),
+        ],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, width), (rows, width)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16],
+    )
+    return gr, out
+
+
+def h3_qkv_rope_bf16(
+    qkv: mx.array,
+    q_weight: mx.array,
+    k_weight: mx.array,
+    rope_cos: mx.array,
+    rope_sin: mx.array,
+    *,
+    num_heads: int,
+    grouped: bool = False,
+    eps: float = 1e-6,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Fused MiniMax-H3 cooperative BF16 QKV split + Q/K RMSNorm + split-half RoPE (D=128).
+
+    Uses ``kernels/gpu/h3_qkv_rope_bf16_coop.metal``.
+    ``qkv`` has shape ``[SEQ, 3 * HEADS * 128]``.
+    ``rope_cos``, ``rope_sin`` have shape ``[SEQ, ROPE_HALF]`` (bfloat16).
+    Returns ``(query, key, value)`` with shape ``[SEQ, HEADS, 128]`` in bfloat16.
+    """
+    if qkv.ndim != 2 or qkv.shape[1] != 3 * num_heads * 128:
+        raise ValueError(f"expected qkv shape [SEQ, {3 * num_heads * 128}], got {qkv.shape}")
+    seq = qkv.shape[0]
+    rope_half = rope_cos.shape[1]
+    eps_arr = mx.array([eps], dtype=mx.float32)
+    head_groups = (num_heads + 3) // 4
+    kernel = compile_kernel(
+        "metalinfer_h3_qkv_rope_bf16_coop",
+        ("qkv", "q_weight", "k_weight", "rope_cos", "rope_sin", "eps"),
+        ("query", "key", "value"),
+        read_gpu_source("h3_qkv_rope_bf16_coop.metal"),
+    )
+    q, k, v = kernel(
+        inputs=[
+            qkv.astype(mx.bfloat16),
+            q_weight.astype(mx.bfloat16),
+            k_weight.astype(mx.bfloat16),
+            rope_cos.astype(mx.bfloat16),
+            rope_sin.astype(mx.bfloat16),
+            eps_arr,
+        ],
+        template=[
+            ("SEQ", seq),
+            ("HEADS", num_heads),
+            ("ROPE_HALF", rope_half),
+            ("GROUPED", grouped),
+        ],
+        grid=(head_groups * 128, seq, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(seq, num_heads, 128), (seq, num_heads, 128), (seq, num_heads, 128)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16],
+    )
+    return q, k, v

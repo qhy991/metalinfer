@@ -95,6 +95,8 @@ fn gate(name: &str) -> Result<(), String> {
         "sample_topkp_collect" => gate_sample_topkp_collect(),
         "xattn_verify" => gate_xattn_verify(),
         "accept_len" => gate_accept_len(),
+        "h3_gate_adaln_bf16" => gate_h3_gate_adaln_bf16(),
+        "h3_qkv_rope_bf16" => gate_h3_qkv_rope_bf16(),
         other => Err(format!(
             "no gate for `{other}`. See evidence/*.md for each kernel's contract."
         )),
@@ -1037,6 +1039,158 @@ fn gate_accept_len() -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("GATE FAIL accept_len: got {got}, expected 3"))
+    }
+}
+
+fn gate_h3_gate_adaln_bf16() -> Result<(), String> {
+    use metalinfer::shapes::minimax_h3 as h3;
+    let rows = h3::GATE_SEQ;
+    let width = 512usize;
+    let slots = h3::MOD_SLOTS;
+    let (gate_slot, shift_slot, scale_slot) = (2usize, 3usize, 4usize);
+    let eps = 1e-6f32;
+
+    let res_f: Vec<f32> = (0..rows * width).map(|i| (((i * 7 + 3) % 89) as f32 - 44.0) * 0.02).collect();
+    let br_f: Vec<f32> = (0..rows * width).map(|i| (((i * 11 + 5) % 97) as f32 - 48.0) * 0.02).collect();
+    let mod_f: Vec<f32> = (0..slots * width).map(|i| (((i * 13 + 1) % 73) as f32 - 36.0) * 0.01).collect();
+    let w_f: Vec<f32> = (0..width).map(|i| 0.8 + ((i % 29) as f32) * 0.015).collect();
+    let rmap: Vec<u32> = vec![0; rows];
+
+    let res_b = bf16_bytes(&res_f);
+    let br_b = bf16_bytes(&br_f);
+    let mod_b = bf16_bytes(&mod_f);
+    let w_b = bf16_bytes(&w_f);
+
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let res_t = upload_bf16(dev, &res_b, &[rows, width]);
+    let br_t = upload_bf16(dev, &br_b, &[rows, width]);
+    let gmod_t = upload_bf16(dev, &mod_b, &[1, slots, width]);
+    let rmap_t = upload_u32(dev, &rmap, &[rows]);
+    let w_t = upload_bf16(dev, &w_b, &[width]);
+    let nmod_t = upload_bf16(dev, &mod_b, &[1, slots, width]);
+    let eps_t = upload_f32(dev, &[eps], &[1]);
+    let out_gr = Tensor::allocate(dev, &[rows, width], DType::BF16).map_err(|e| e.to_string())?;
+    let out_y = Tensor::allocate(dev, &[rows, width], DType::BF16).map_err(|e| e.to_string())?;
+
+    let (spec, grid, tg) = specs::h3_gate_adaln_bf16_exact_simd(rows, width, slots, gate_slot, shift_slot, scale_slot);
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(&mut stream, &spec, &[res_t, br_t, gmod_t, rmap_t, w_t, nmod_t, eps_t], &[out_gr.clone(), out_y.clone()], grid, tg)
+        .map_err(|e| e.to_string())?;
+    stream.run();
+
+    let got_gr = read_u16(&out_gr.buffer, rows * width);
+    let got_y = read_u16(&out_y.buffer, rows * width);
+    let mut max_gr = 0.0f32;
+    let mut max_y = 0.0f32;
+    for r in 0..rows {
+        let mut sq = 0.0f32;
+        let mut gated_row = vec![0.0f32; width];
+        for c in 0..width {
+            let idx = r * width + c;
+            let gv = bf16_to_f32(res_b[idx]) + bf16_to_f32(br_b[idx]) * bf16_to_f32(mod_b[gate_slot * width + c]);
+            let gq = bf16_to_f32(bf16_bytes(&[gv])[0]);
+            gated_row[c] = gq;
+            sq += gq * gq;
+            max_gr = max_gr.max((bf16_to_f32(got_gr[idx]) - gq).abs());
+        }
+        let inv = 1.0f32 / (sq / (width as f32) + eps).sqrt();
+        for c in 0..width {
+            let nrm = gated_row[c] * inv * bf16_to_f32(w_b[c]);
+            let shift = bf16_to_f32(mod_b[shift_slot * width + c]);
+            let scale = bf16_to_f32(mod_b[scale_slot * width + c]);
+            let expected = nrm * (1.0 + scale) + shift;
+            max_y = max_y.max((bf16_to_f32(got_y[r * width + c]) - expected).abs());
+        }
+    }
+    if max_gr <= 1e-3 && max_y <= 2e-2 {
+        println!("GATE PASS h3_gate_adaln_bf16, {rows}x{width}, max_gr={max_gr:.6} max_y={max_y:.6}");
+        Ok(())
+    } else {
+        Err(format!("GATE FAIL h3_gate_adaln_bf16: max_gr={max_gr:.6} max_y={max_y:.6}"))
+    }
+}
+
+fn gate_h3_qkv_rope_bf16() -> Result<(), String> {
+    use metalinfer::shapes::minimax_h3 as h3;
+    let seq = h3::GATE_SEQ;
+    let heads = 8usize;
+    let d = h3::HEAD_DIM;
+    let rh = h3::ROPE_HALF;
+    let eps = 1e-6f32;
+    let inner = heads * d;
+
+    let qkv_b = bf16_bytes(&(0..seq * inner * 3).map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) * 0.02).collect::<Vec<_>>());
+    let qw_b = bf16_bytes(&(0..d).map(|i| 0.9 + ((i % 19) as f32) * 0.01).collect::<Vec<_>>());
+    let kw_b = bf16_bytes(&(0..d).map(|i| 0.85 + ((i % 23) as f32) * 0.01).collect::<Vec<_>>());
+    let cos_b = bf16_bytes(&(0..seq * rh).map(|i| ((i as f32) * 0.07).cos()).collect::<Vec<_>>());
+    let sin_b = bf16_bytes(&(0..seq * rh).map(|i| ((i as f32) * 0.07).sin()).collect::<Vec<_>>());
+
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let qkv_t = upload_bf16(dev, &qkv_b, &[seq, inner * 3]);
+    let qw_t = upload_bf16(dev, &qw_b, &[d]);
+    let kw_t = upload_bf16(dev, &kw_b, &[d]);
+    let cos_t = upload_bf16(dev, &cos_b, &[seq, rh]);
+    let sin_t = upload_bf16(dev, &sin_b, &[seq, rh]);
+    let eps_t = upload_f32(dev, &[eps], &[1]);
+    let out_q = Tensor::allocate(dev, &[seq, heads, d], DType::BF16).map_err(|e| e.to_string())?;
+    let out_k = Tensor::allocate(dev, &[seq, heads, d], DType::BF16).map_err(|e| e.to_string())?;
+    let out_v = Tensor::allocate(dev, &[seq, heads, d], DType::BF16).map_err(|e| e.to_string())?;
+
+    let (spec, grid, tg) = specs::h3_qkv_rope_bf16_coop(seq, heads, rh, false);
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(&mut stream, &spec, &[qkv_t, qw_t, kw_t, cos_t, sin_t, eps_t], &[out_q.clone(), out_k.clone(), out_v.clone()], grid, tg)
+        .map_err(|e| e.to_string())?;
+    stream.run();
+
+    let got_q = read_u16(&out_q.buffer, seq * inner);
+    let got_k = read_u16(&out_k.buffer, seq * inner);
+    let got_v = read_u16(&out_v.buffer, seq * inner);
+    let mut max_q = 0.0f32;
+    let mut max_k = 0.0f32;
+    let mut v_exact = true;
+    for r in 0..seq {
+        let rb = r * inner * 3;
+        for h in 0..heads {
+            let qb = rb + h * d;
+            let kb = qb + inner;
+            let vb = qb + inner * 2;
+            let mut qs = 0.0f32;
+            let mut ks = 0.0f32;
+            for j in 0..d {
+                let qv = bf16_to_f32(qkv_b[qb + j]);
+                let kv = bf16_to_f32(qkv_b[kb + j]);
+                qs += qv * qv;
+                ks += kv * kv;
+                if got_v[(r * heads + h) * d + j] != qkv_b[vb + j] {
+                    v_exact = false;
+                }
+            }
+            let qi = 1.0f32 / (qs / (d as f32) + eps).sqrt();
+            let ki = 1.0f32 / (ks / (d as f32) + eps).sqrt();
+            for j in 0..rh {
+                let q0 = bf16_to_f32(qkv_b[qb + j]) * qi * bf16_to_f32(qw_b[j]);
+                let q1 = bf16_to_f32(qkv_b[qb + j + rh]) * qi * bf16_to_f32(qw_b[j + rh]);
+                let k0 = bf16_to_f32(qkv_b[kb + j]) * ki * bf16_to_f32(kw_b[j]);
+                let k1 = bf16_to_f32(qkv_b[kb + j + rh]) * ki * bf16_to_f32(kw_b[j + rh]);
+                let c = bf16_to_f32(cos_b[r * rh + j]);
+                let s = bf16_to_f32(sin_b[r * rh + j]);
+                let oi = (r * heads + h) * d;
+                max_q = max_q.max((bf16_to_f32(got_q[oi + j]) - (q0 * c - q1 * s)).abs());
+                max_q = max_q.max((bf16_to_f32(got_q[oi + j + rh]) - (q1 * c + q0 * s)).abs());
+                max_k = max_k.max((bf16_to_f32(got_k[oi + j]) - (k0 * c - k1 * s)).abs());
+                max_k = max_k.max((bf16_to_f32(got_k[oi + j + rh]) - (k1 * c + k0 * s)).abs());
+            }
+        }
+    }
+    if v_exact && max_q <= 2e-2 && max_k <= 2e-2 {
+        println!("GATE PASS h3_qkv_rope_bf16, seq={seq} heads={heads} D={d}, V bit-exact, max_q={max_q:.6} max_k={max_k:.6}");
+        Ok(())
+    } else {
+        Err(format!("GATE FAIL h3_qkv_rope_bf16: v_exact={v_exact} max_q={max_q:.6} max_k={max_k:.6}"))
     }
 }
 

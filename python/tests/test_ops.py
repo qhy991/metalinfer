@@ -313,5 +313,50 @@ class TestMetalInferOps(unittest.TestCase):
         mx.eval(got, ref)
         self.assertLessEqual(float(mx.max(mx.abs(got - ref)).item()), 1e-5)
 
+    def test_h3_gate_adaln_bf16_parity(self) -> None:
+        mx.random.seed(201)
+        rows, width, slots = 32, 1024, 6
+        res = (mx.random.normal((rows, width)) * 0.25).astype(mx.bfloat16)
+        br = (mx.random.normal((rows, width)) * 0.25).astype(mx.bfloat16)
+        mod = (mx.random.normal((2, slots, width)) * 0.1).astype(mx.bfloat16)
+        rmap = mx.array([r % 2 for r in range(rows)], dtype=mx.uint32)
+        w = (mx.random.normal((width,)) * 0.1 + 1.0).astype(mx.bfloat16)
+        gr, out = mi.h3_gate_adaln_bf16(res, br, mod, rmap, w, mod, gate_slot=2, shift_slot=3, scale_slot=4, eps=1e-6)
+        g = mod[rmap, 2, :]
+        sh = mod[rmap, 3, :]
+        sc = mod[rmap, 4, :]
+        ref_gr = (res.astype(mx.float32) + br.astype(mx.float32) * g.astype(mx.float32)).astype(mx.bfloat16)
+        gr_f = ref_gr.astype(mx.float32)
+        inv = mx.rsqrt(mx.mean(gr_f * gr_f, axis=-1, keepdims=True) + 1e-6)
+        ref_nrm = gr_f * inv * w.astype(mx.float32)
+        ref_out = (ref_nrm * (1.0 + sc.astype(mx.float32)) + sh.astype(mx.float32)).astype(mx.bfloat16)
+        mx.eval(gr, out, ref_gr, ref_out)
+        self.assertEqual(float(mx.max(mx.abs(gr.astype(mx.float32) - ref_gr.astype(mx.float32))).item()), 0.0)
+        self.assertLessEqual(float(mx.max(mx.abs(out.astype(mx.float32) - ref_out.astype(mx.float32))).item()), 2e-2)
+
+    def test_h3_qkv_rope_bf16_parity(self) -> None:
+        mx.random.seed(202)
+        seq, heads, d, rh = 32, 12, 128, 64
+        qkv = (mx.random.normal((seq, 3 * heads * d)) * 0.25).astype(mx.bfloat16)
+        qw = (mx.random.normal((d,)) * 0.1 + 1.0).astype(mx.bfloat16)
+        kw = (mx.random.normal((d,)) * 0.1 + 1.0).astype(mx.bfloat16)
+        ang = mx.random.normal((seq, rh)).astype(mx.float32)
+        rcos = mx.cos(ang).astype(mx.bfloat16)
+        rsin = mx.sin(ang).astype(mx.bfloat16)
+        q, k, v = mi.h3_qkv_rope_bf16(qkv, qw, kw, rcos, rsin, num_heads=heads, grouped=False, eps=1e-6)
+        q_raw, k_raw, v_ref = mx.split(qkv.reshape(seq, 3, heads, d), 3, axis=1)
+        qf = q_raw.squeeze(1).astype(mx.float32)
+        kf = k_raw.squeeze(1).astype(mx.float32)
+        q_n = qf * mx.rsqrt(mx.mean(qf * qf, axis=-1, keepdims=True) + 1e-6) * qw.astype(mx.float32)
+        k_n = kf * mx.rsqrt(mx.mean(kf * kf, axis=-1, keepdims=True) + 1e-6) * kw.astype(mx.float32)
+        c = rcos.astype(mx.float32)[:, None, :]
+        s = rsin.astype(mx.float32)[:, None, :]
+        q_ref = mx.concatenate([q_n[..., :rh] * c - q_n[..., rh:] * s, q_n[..., rh:] * c + q_n[..., :rh] * s], axis=-1).astype(mx.bfloat16)
+        k_ref = mx.concatenate([k_n[..., :rh] * c - k_n[..., rh:] * s, k_n[..., rh:] * c + k_n[..., :rh] * s], axis=-1).astype(mx.bfloat16)
+        mx.eval(q, k, v, q_ref, k_ref, v_ref)
+        self.assertEqual(float(mx.max(mx.abs(v.astype(mx.float32) - v_ref.squeeze(1).astype(mx.float32))).item()), 0.0)
+        self.assertLessEqual(float(mx.max(mx.abs(q.astype(mx.float32) - q_ref.astype(mx.float32))).item()), 2e-2)
+        self.assertLessEqual(float(mx.max(mx.abs(k.astype(mx.float32) - k_ref.astype(mx.float32))).item()), 2e-2)
+
 if __name__ == "__main__":
     unittest.main()

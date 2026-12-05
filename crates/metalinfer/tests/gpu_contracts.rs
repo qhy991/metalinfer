@@ -799,3 +799,51 @@ fn host_gumbel_noise_is_deterministic_and_finite() {
     assert_ne!(a.to_bits(), c.to_bits());
     assert_ne!(a.to_bits(), d.to_bits());
 }
+
+#[test]
+fn minimax_h3_kernels_compile() {
+    use metalinfer::shapes::minimax_h3 as h3;
+    let launcher = Launcher::system_default().expect("Metal device");
+
+    // 1. h3_gate_adaln_bf16_exact_simd
+    {
+        let (spec, _, _) = specs::h3_gate_adaln_bf16_exact_simd(
+            h3::GATE_SEQ, h3::DIT_WIDTH, h3::MOD_SLOTS, 2, 3, 4,
+        );
+        let inputs = [
+            alloc(&launcher, &[h3::GATE_SEQ, h3::DIT_WIDTH], DType::BF16),
+            alloc(&launcher, &[h3::GATE_SEQ, h3::DIT_WIDTH], DType::BF16),
+            alloc(&launcher, &[1, h3::MOD_SLOTS, h3::DIT_WIDTH], DType::BF16),
+            alloc(&launcher, &[h3::GATE_SEQ], DType::U32),
+            alloc(&launcher, &[h3::DIT_WIDTH], DType::BF16),
+            alloc(&launcher, &[1, h3::MOD_SLOTS, h3::DIT_WIDTH], DType::BF16),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs = [
+            alloc(&launcher, &[h3::GATE_SEQ, h3::DIT_WIDTH], DType::BF16),
+            alloc(&launcher, &[h3::GATE_SEQ, h3::DIT_WIDTH], DType::BF16),
+        ];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile h3_gate_adaln_bf16_exact_simd");
+    }
+
+    // 2. h3_qkv_rope_bf16_coop (contiguous and grouped)
+    for grouped in [false, true] {
+        let (spec, _, _) = specs::h3_qkv_rope_bf16_coop(
+            h3::GATE_SEQ, h3::ATTN_HEADS, h3::ROPE_HALF, grouped,
+        );
+        let inputs = [
+            alloc(&launcher, &[h3::GATE_SEQ, 3 * h3::ATTN_HEADS * h3::HEAD_DIM], DType::BF16),
+            alloc(&launcher, &[h3::HEAD_DIM], DType::BF16),
+            alloc(&launcher, &[h3::HEAD_DIM], DType::BF16),
+            alloc(&launcher, &[h3::GATE_SEQ, h3::ROPE_HALF], DType::BF16),
+            alloc(&launcher, &[h3::GATE_SEQ, h3::ROPE_HALF], DType::BF16),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs = [
+            alloc(&launcher, &[h3::GATE_SEQ, h3::ATTN_HEADS, h3::HEAD_DIM], DType::BF16),
+            alloc(&launcher, &[h3::GATE_SEQ, h3::ATTN_HEADS, h3::HEAD_DIM], DType::BF16),
+            alloc(&launcher, &[h3::GATE_SEQ, h3::ATTN_HEADS, h3::HEAD_DIM], DType::BF16),
+        ];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile h3_qkv_rope_bf16_coop");
+    }
+}
