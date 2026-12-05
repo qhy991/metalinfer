@@ -62,8 +62,10 @@ def _load_receipt(name: str) -> dict:
 def render_vs_mlx_svg(theme_name: str) -> str:
     t = THEMES[theme_name]
     rows_spec = [
+        ("h3_qkv_rope_bf16_vs_mlx", "h3_qkv_rope_bf16", "SEQ=1K, H=24, D=128 BF16 · Coop QKV+RoPE"),
         ("interleaved_qk_norm_rope_vs_mlx", "interleaved_qk_norm_rope", "L=1K, H=24, D=128 BF16 · Q/K RMSNorm+RoPE"),
         ("gdn_fused_prep_vs_mlx", "gdn_fused_prep", "T=512, C=6144 BF16 · Conv+SiLU+Split+L2Norm"),
+        ("h3_gate_adaln_bf16_vs_mlx", "h3_gate_adaln_bf16", "R=1K, W=3072 BF16 · Gate+RMSNorm+AdaLN"),
         ("attn_res_vs_mlx", "attn_res", "R=256, NS=3, Q=2, H=2048 · Softmax mix"),
         ("l2_clip_fused_vs_mlx", "l2_clip_fused", "L=512, H=32, D=128 F32 · Scale+L2Clip+Tau"),
         ("moe_swiglu_scaled_vs_mlx", "moe_swiglu_scaled", "P=256, I=768 BF16 · Softcap SwiGLU+Scale"),

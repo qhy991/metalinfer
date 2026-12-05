@@ -30,8 +30,10 @@ All headline comparisons benchmark **directly against stock MLX (`0.32.4`) and o
 </p>
 
 - Raw 40-block AB/BA receipts (exclusive GPU lock, parity checked before timing, MLX `0.32.4–0.32.5`):
+  [`h3_qkv_rope_bf16`](evidence/receipts/h3_qkv_rope_bf16_vs_mlx.md) (`8.70×`, 40/40),
   [`interleaved_qk_norm_rope`](evidence/receipts/interleaved_qk_norm_rope_vs_mlx.md) (`8.11×`, 40/40),
   [`gdn_fused_prep`](evidence/receipts/gdn_fused_prep_vs_mlx.md) (`6.04×`, 40/40),
+  [`h3_gate_adaln_bf16`](evidence/receipts/h3_gate_adaln_bf16_vs_mlx.md) (`5.98×`, 40/40),
   [`attn_res`](evidence/receipts/attn_res_vs_mlx.md) (`5.69×`, 40/40),
   [`l2_clip_fused`](evidence/receipts/l2_clip_fused_vs_mlx.md) (`3.61×`, 40/40),
   [`moe_swiglu_scaled`](evidence/receipts/moe_swiglu_scaled_vs_mlx.md) (`3.50×`, 40/40),
