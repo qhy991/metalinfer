@@ -109,8 +109,13 @@ def main() -> int:
         time.sleep(1.0)  # let the sampler come up before the first interval
 
         mark(power_py, intervals, "idle_before", ["sleep", str(args.idle_seconds)])
-        loop = subprocess.run([args.binary, "power-loop", args.kernel, str(args.load_seconds)],
-                              capture_output=True, text=True)
+        loop = mark(
+            power_py,
+            intervals,
+            "load",
+            [args.binary, "power-loop", args.kernel, str(args.load_seconds)],
+            check=False,
+        )
         loop_line = parse_loop(loop.stdout)
         if loop.returncode != 0 or loop_line is None:
             return fail("power loop failed: rc=%d\n%s%s" % (loop.returncode, loop.stdout, loop.stderr))
@@ -149,8 +154,13 @@ def main() -> int:
                 pass
 
 
-def mark(power_py, intervals, label, cmd):
-    subprocess.run(power_py + ["mark", "--out", str(intervals), "--label", label, "--"] + cmd, check=True)
+def mark(power_py, intervals, label, cmd, *, check: bool = True):
+    return subprocess.run(
+        power_py + ["mark", "--out", str(intervals), "--label", label, "--"] + cmd,
+        capture_output=True,
+        text=True,
+        check=check,
+    )
 
 
 def parse_loop(stdout: str):

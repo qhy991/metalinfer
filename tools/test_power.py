@@ -8,6 +8,8 @@ checks the prorating, coverage, and baseline arithmetic. Run:
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import importlib
 import os
 import sys
@@ -117,6 +119,25 @@ class ReceiptTest(unittest.TestCase):
         self.assertFalse(receipt["valid"])
         self.assertFalse(receipt["gates"]["no_foreign"])
 
+
+    def test_mark_captures_stdout_and_writes_load_interval(self):
+        import sys, tempfile
+        import power_bench
+        with tempfile.TemporaryDirectory() as tmp:
+            intervals = Path(tmp) / "intervals.jsonl"
+            power_py = [sys.executable, str(Path(__file__).with_name("power.py"))]
+            res = power_bench.mark(
+                power_py,
+                intervals,
+                "load",
+                [sys.executable, "-c", "print('LOOP kernel=k iterations=2 calls=32 elapsed_s=0.100')"],
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0)
+            parsed = power_bench.parse_loop(res.stdout)
+            self.assertEqual(parsed["calls"], 32)
+            rows = power.load_jsonl(intervals)
+            self.assertEqual([r["label"] for r in rows], ["load"])
 
 if __name__ == "__main__":
     unittest.main()
