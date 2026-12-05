@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  integrity:
+    name: Repo Integrity, Power Math & Wheel Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check shader catalog, receipts, and SVG chart sync
+        run: python3 -I tools/check_repo.py
+      - name: Run hermetic power math & mark tests
+        run: python3 -I tools/test_power.py
+      - name: Build Python wheel and verify bundled kernels
+        run: |
+          pip install --quiet hatchling build
+          python3 -m build --wheel --outdir /tmp/wheel-check
+          python3 -c '
+          import zipfile, glob
+          whl = glob.glob("/tmp/wheel-check/*.whl")[0]
+          with zipfile.ZipFile(whl) as zf:
+              names = zf.namelist()
+              gpu = [n for n in names if n.startswith("metalinfer/_kernels/gpu/") and n.endswith(".metal")]
+              assert len(gpu) >= 80, f"expected >=80 bundled GPU shaders, got {len(gpu)}"
+              assert "metalinfer/NOTICE" in names
+              print(f"Wheel OK: {whl} ({len(gpu)} GPU shaders bundled)")
+          '
+
+  apple-silicon:
+    name: Apple Silicon Rust Compile & MLX Parity
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v4
+      - name: Rust compile-check and tests (warnings denied)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace
+      - name: Build release bench binary & list catalog
+        run: |
+          cargo build --release -p metalinfer-bench
+          target/release/metalinfer-bench list
+      - name: Python MLX parity tests
+        run: uv run python -m unittest discover -s python/tests -v
