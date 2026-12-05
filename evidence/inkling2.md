@@ -206,3 +206,16 @@ timing, MLX `0.32.5` on Apple M5 Ultra (`applegpu_g17d`):
 | `l2_clip_fused` | `B=1, L=512, H=32, D=128, F32` | `19.64 us` | `70.98 us` | `-72.32%` (`3.61×`) | `40/40` (`t=14.61`) | `evidence/receipts/l2_clip_fused_vs_mlx.md` |
 | `moe_swiglu_scaled` | `P=256, I=768, E=64, BF16` | `11.39 us` | `39.82 us` | `-71.39%` (`3.50×`) | `40/40` (`t=68.72`) | `evidence/receipts/moe_swiglu_scaled_vs_mlx.md` |
 | `prefill_residual_rms` | `R=512, D=2048, F32` | `18.36 us` | `19.14 us` | `-4.08%` (`1.04×`) | `21/40` (near-parity) | `evidence/receipts/prefill_residual_rms_vs_mlx.md` |
+
+### Whole-machine power receipts (`metalinfer-power.v1`, `Mac17,15`, 2026-12-05)
+
+Exclusive dual-lock runs (`10 s` idle before / `20 s` batched load / `10 s` idle
+after, `100 ms` `ane-powermetrics`, 100% coverage on all three windows, all four
+validity gates passed). Per `doc/measure.md`, read per-call energy alongside
+call latency and compare power numbers only on the same machine:
+
+| Kernel | Calls (20 s) | Call time | Idle GPU | Load GPU | GPU energy / call | CPU energy / call | GPU EDP (J·s) | Receipt |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `xattn_verify` (`ctx=4096, R=4, Hq=32`) | `188,032` | `106.4 us` | `13.6 mW` | `56.25 W` | `5.994 mJ` | `0.146 mJ` | `6.38e-07` | `evidence/receipts/xattn_verify-power.json` |
+| `multirow_gemv_qkv3` (`R=4, 2048→6144`) | `1,161,792` | `17.2 us` | `8.3 mW` | `52.33 W` | `0.903 mJ` | `0.026 mJ` | `1.55e-08` | `evidence/receipts/multirow_gemv_qkv3-power.json` |
+| `sample_gumbel_gpu` (`R=4, V=131072`) | `1,077,760` | `18.6 us` | `4.7 mW` | `22.54 W` | `0.419 mJ` | `0.060 mJ` | `7.77e-09` | `evidence/receipts/sample_gumbel_gpu-power.json` |

@@ -1,0 +1,58 @@
+{
+ "schema": "metalinfer-power.v1",
+ "kernel": "multirow_gemv_qkv3",
+ "valid": true,
+ "notes": "clean window",
+ "host": "infini-studiodeMac-Studio.local",
+ "hw_model": "Mac17,15",
+ "macos": "27.2.1",
+ "interval_ms": 100,
+ "sampler": "/usr/local/sbin/ane-powermetrics",
+ "locks": [
+  "/tmp/enginetailor-metal.lock",
+  "/Users/infini-studio/.cache/enginetailor/metal-measure.lock"
+ ],
+ "load_seconds": 20.0,
+ "idle_seconds": 10.0,
+ "calls": 1161792,
+ "iterations": 18153,
+ "loop_elapsed_s": 20.001,
+ "ms_per_call": 0.017215646174186083,
+ "coverage": {
+  "idle_before": 1.0,
+  "load": 1.0,
+  "idle_after": 1.0
+ },
+ "baseline_mean_w": {
+  "cpu": 1.4540185066000544,
+  "gpu": 0.008272858993152304,
+  "ane": 0.0
+ },
+ "load_mean_w": {
+  "cpu": 2.940993916482008,
+  "gpu": 52.333905968210566,
+  "ane": 0.0
+ },
+ "load_joules": {
+  "cpu": 58.94693514882002,
+  "gpu": 1048.93904876985,
+  "ane": 0.0
+ },
+ "joules_above_baseline": {
+  "cpu": 29.803748509296792,
+  "gpu": 1048.7732341859326,
+  "ane": 0.0
+ },
+ "j_per_call": {
+  "cpu": 2.5653256787184618e-05,
+  "gpu": 0.0009027203098195999,
+  "ane": 0.0
+ },
+ "edp_gpu_j_s": 1.554091344810587e-08,
+ "gates": {
+  "coverage_ok": true,
+  "idle_gpu_ok": true,
+  "no_foreign": true,
+  "no_baseline_drift": true
+ }
+}

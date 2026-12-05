@@ -129,6 +129,16 @@ apxinf `#271` head at the pinned revisions.
 
 See `evidence/inkling2.md`.
 
+### 4. Whole-Machine Power Receipts (`metalinfer-power.v1`, Apple M5 Ultra `Mac17,15`)
+
+Measured via `tools/power_bench.py` (`10 s` idle / `20 s` batched load / `10 s` idle, dual measurement locks, 100% sample coverage, all validity gates passed; see [doc/measure.md](doc/measure.md)):
+
+| kernel | call time | idle GPU | load GPU | GPU energy / call | GPU EDP (J·s) | receipt |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `xattn_verify` (`ctx=4K, R=4, Hq=32`) | `106.4 us` | `13.6 mW` | `56.25 W` | `5.994 mJ` | `6.38e-07` | [JSON](evidence/receipts/xattn_verify-power.json) |
+| `multirow_gemv_qkv3` (`R=4, 2048→6144`) | `17.2 us` | `8.3 mW` | `52.33 W` | `0.903 mJ` | `1.55e-08` | [JSON](evidence/receipts/multirow_gemv_qkv3-power.json) |
+| `sample_gumbel_gpu` (`R=4, V=131K`) | `18.6 us` | `4.7 mW` | `22.54 W` | `0.419 mJ` | `7.77e-09` | [JSON](evidence/receipts/sample_gumbel_gpu-power.json) |
+
 ## Quick start
 
 ### Python / MLX (zero C++ build, drop-in `mx.array` API)
