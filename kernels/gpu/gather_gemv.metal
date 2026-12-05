@@ -27,49 +27,51 @@
     int bn = (simdN + thrN) * TN;
     int out_row = tid.x * blockM + bm;
     const uint n_cand = min(count[0], uint(out_vec_size));
-    if (out_row >= int(n_cand)) return;
-    const device T* rowp[TM];
-    for (int tm = 0; tm < TM; tm++) {
-      const int slot = min(out_row + tm, int(n_cand) - 1);
-      rowp[tm] = mat + size_t(cand[slot]) * matrix_ld;
-    }
-
-    const int n_iter = in_vec_size / blockN;
-    const int last_iter = blockN * n_iter;
-    const int leftover = in_vec_size - last_iter;
-
-    for (int i = 0; i < n_iter; ++i) {
-      for (int r = 0; r < R; r++) {
-        for (int tn = 0; tn < TN; tn++) {
-          v_coeff[r][tn] = static_cast<float>(vec[r * in_vec_size + bn + tn]);
-        }
-      }
+    const bool row_valid = out_row < int(n_cand);
+    if (row_valid) {
+      const device T* rowp[TM];
       for (int tm = 0; tm < TM; tm++) {
-        for (int tn = 0; tn < TN; tn++) {
-          inter[tn] = rowp[tm][bn + tn];
-        }
+        const int slot = min(out_row + tm, int(n_cand) - 1);
+        rowp[tm] = mat + size_t(cand[slot]) * matrix_ld;
+      }
+
+      const int n_iter = in_vec_size / blockN;
+      const int last_iter = blockN * n_iter;
+      const int leftover = in_vec_size - last_iter;
+
+      for (int i = 0; i < n_iter; ++i) {
         for (int r = 0; r < R; r++) {
           for (int tn = 0; tn < TN; tn++) {
-            result[r][tm] += inter[tn] * v_coeff[r][tn];
+            v_coeff[r][tn] = static_cast<float>(vec[r * in_vec_size + bn + tn]);
           }
         }
-      }
-      bn += blockN;
-    }
-    if (leftover > 0) {
-      for (int r = 0; r < R; r++) {
-        for (int tn = 0; tn < TN; tn++) {
-          v_coeff[r][tn] = bn + tn < in_vec_size
-              ? static_cast<float>(vec[r * in_vec_size + bn + tn]) : 0.0f;
+        for (int tm = 0; tm < TM; tm++) {
+          for (int tn = 0; tn < TN; tn++) {
+            inter[tn] = rowp[tm][bn + tn];
+          }
+          for (int r = 0; r < R; r++) {
+            for (int tn = 0; tn < TN; tn++) {
+              result[r][tm] += inter[tn] * v_coeff[r][tn];
+            }
+          }
         }
+        bn += blockN;
       }
-      for (int tm = 0; tm < TM; tm++) {
-        for (int tn = 0; tn < TN; tn++) {
-          inter[tn] = bn + tn < in_vec_size ? rowp[tm][bn + tn] : T(0);
-        }
+      if (leftover > 0) {
         for (int r = 0; r < R; r++) {
           for (int tn = 0; tn < TN; tn++) {
-            result[r][tm] += inter[tn] * v_coeff[r][tn];
+            v_coeff[r][tn] = bn + tn < in_vec_size
+                ? static_cast<float>(vec[r * in_vec_size + bn + tn]) : 0.0f;
+          }
+        }
+        for (int tm = 0; tm < TM; tm++) {
+          for (int tn = 0; tn < TN; tn++) {
+            inter[tn] = bn + tn < in_vec_size ? rowp[tm][bn + tn] : T(0);
+          }
+          for (int r = 0; r < R; r++) {
+            for (int tn = 0; tn < TN; tn++) {
+              result[r][tm] += inter[tn] * v_coeff[r][tn];
+            }
           }
         }
       }
@@ -88,22 +90,24 @@
             tgp_memory[r][sgN * (blockM + TM) + bm + tm] = result[r][tm];
           }
         }
-        threadgroup_barrier(mem_flags::mem_none);
-        if (sgN == 0) {
-          for (int sgn = 1; sgn < BN; sgn++) {
-            for (int r = 0; r < R; r++) {
-              for (int tm = 0; tm < TM; tm++) {
-                result[r][tm] += tgp_memory[r][sgn * (blockM + TM) + bm + tm];
-              }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (thrN == 0 && sgN == 0) {
+        for (int sgn = 1; sgn < BN; sgn++) {
+          for (int r = 0; r < R; r++) {
+            for (int tm = 0; tm < TM; tm++) {
+              result[r][tm] += tgp_memory[r][sgn * (blockM + TM) + bm + tm];
             }
           }
         }
       }
     }
-    if (simdN == 0 && thrN == 0) {
+    if (row_valid && simdN == 0 && thrN == 0) {
       for (int r = 0; r < R; r++) {
         for (int tm = 0; tm < TM; tm++) {
-          out[r * out_vec_size + out_row + tm] = static_cast<T>(result[r][tm]);
+          if (out_row + tm < int(n_cand)) {
+            out[r * out_vec_size + out_row + tm] = static_cast<T>(result[r][tm]);
+          }
         }
       }
     }
