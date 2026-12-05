@@ -9,6 +9,7 @@ repo.
 | `apxinf.md` | apxinf | GPU lane wins over MLX composed baselines and the ANEForge closed stack |
 | `ane.md` | apxinf, EngineTailor | ANE lane: tile exchange kernels, Core ML placement results, ANEForge comparisons |
 | `inkling2.md` | apxinf, EngineTailor | Inkling-2 decode, MoE `slot_m4`, verify attention, and Gumbel-Max sampling gates & receipts |
+| `minimax-h3.md` | EngineTailor (`h3-metal`) | MiniMax-H3 native Metal 4 NAX/INT8/AdaLN shader inventory and extraction roadmap (notes only) |
 
 ## Power receipts
 
