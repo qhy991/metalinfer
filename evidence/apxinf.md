@@ -63,3 +63,15 @@ architecture string, no cross-run speedup arithmetic, and the timing
 boundary stated. This is the contract in `doc/measure.md`. Kernels that
 change reduction order or rounding also need numerical qualification per
 architecture.
+
+## Isolated paired AB/BA receipts vs Stock MLX (`applegpu_g17d`, 2026-12-05)
+
+40-block alternating AB/BA runs under exclusive GPU locks (`/tmp/enginetailor-metal.lock`
+and `~/.cache/enginetailor/metal-measure.lock`), parity-checked before timing,
+MLX `0.32.5` on Apple M5 Ultra (`applegpu_g17d`):
+
+| Kernel | Shape | MetalInfer median | MLX stock median | Median Δ (Speedup) | Paired wins | Receipt |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `interleaved_qk_norm_rope` | `B=1, L=1024, H=24, D=128, BF16` | `56.07 us` | `454.83 us` | `-87.67%` (`8.11×`) | `40/40` (`t=16.14`) | `evidence/receipts/interleaved_qk_norm_rope_vs_mlx.md` |
+| `gdn_fused_prep` | `T=512, Hk=Hv=16, Dk=Dv=128, S=4, BF16` | `32.10 us` | `193.85 us` | `-83.44%` (`6.04×`) | `40/40` (`t=9.56`) | `evidence/receipts/gdn_fused_prep_vs_mlx.md` |
+| `causal_depthwise_conv` | `B=1, L=512, C=6144, K=4, BF16` | `26.28 us` | `90.86 us` | `-71.08%` (`3.46×`) | `40/40` (`t=7.03`) | `evidence/receipts/causal_depthwise_conv_vs_mlx.md` |

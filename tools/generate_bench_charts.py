@@ -62,6 +62,12 @@ def _load_receipt(name: str) -> dict:
 def render_vs_mlx_svg(theme_name: str) -> str:
     t = THEMES[theme_name]
     rows_spec = [
+        ("interleaved_qk_norm_rope_vs_mlx", "interleaved_qk_norm_rope", "L=1K, H=24, D=128 BF16 · Q/K RMSNorm+RoPE"),
+        ("gdn_fused_prep_vs_mlx", "gdn_fused_prep", "T=512, C=6144 BF16 · Conv+SiLU+Split+L2Norm"),
+        ("attn_res_vs_mlx", "attn_res", "R=256, NS=3, Q=2, H=2048 · Softmax mix"),
+        ("l2_clip_fused_vs_mlx", "l2_clip_fused", "L=512, H=32, D=128 F32 · Scale+L2Clip+Tau"),
+        ("moe_swiglu_scaled_vs_mlx", "moe_swiglu_scaled", "P=256, I=768 BF16 · Softcap SwiGLU+Scale"),
+        ("causal_depthwise_conv_vs_mlx", "causal_depthwise_conv", "L=512, C=6144, K=4 BF16 · Causal DWConv"),
         ("sample_gumbel_vs_mlx", "sample_gumbel", "R=4, V=131K, T=0.7 · GPU Gumbel-Max"),
         ("xattn_verify_vs_mlx", "xattn_verify", "ctx=4K, R=4, Hq=32 · Banded verify SDPA"),
         ("multirow_gemv_qkv3_vs_mlx", "multirow_gemv_qkv3", "R=4, 2048→6144 BF16 · 3-way QKV"),
@@ -69,12 +75,12 @@ def render_vs_mlx_svg(theme_name: str) -> str:
         ("moe_slot_m4_qmv_swiglu_vs_mlx", "moe_slot_m4_qmv_swiglu", "R=6, E=64, NVFP4 · Fused MoE + SwiGLU"),
     ]
     rows = []
-    mlx_ver = ""
+    mlx_vers = set()
     dev_name = ""
     arch = ""
     for key, label, desc in rows_spec:
         r = _load_receipt(key)
-        mlx_ver = r["mlx_version"]
+        mlx_vers.add(r["mlx_version"])
         dev_name = r["device"]
         arch = r["architecture"]
         c_med = r["candidate_stats"]["median_us"]
@@ -82,28 +88,30 @@ def render_vs_mlx_svg(theme_name: str) -> str:
         speedup = b_med / c_med
         rows.append((label, desc, c_med, b_med, speedup, r["wins"], r["blocks"]))
 
-    w, h = 760, 444
+    vers_sorted = sorted(mlx_vers)
+    mlx_ver_label = vers_sorted[0] if len(vers_sorted) == 1 else f"{vers_sorted[0]}–{vers_sorted[-1]}"
+
+    row_h = 46
+    top_y = 104
+    bottom_y = top_y + 12 + len(rows) * row_h
+    w, h = 760, bottom_y + 52
     left = 244
     bar_max_w = 276
-    max_x = 3.0
-    top_y = 104
-    bottom_y = 378
+    max_x = 9.0
 
     lines = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" fill="none" role="img" aria-label="MetalInfer vs MLX {mlx_ver} kernel speedup">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" fill="none" role="img" aria-label="MetalInfer vs MLX {mlx_ver_label} kernel speedup">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{t["bg"]}" stroke="{t["card_border"]}"/>',
-        f'  <text x="24" y="38" font-family="{FONT}" font-size="18" font-weight="700" fill="{t["title"]}">Isolated Kernel Speedup vs Stock MLX {mlx_ver}</text>',
+        f'  <text x="24" y="38" font-family="{FONT}" font-size="18" font-weight="700" fill="{t["title"]}">Isolated Kernel Speedup vs Stock MLX {mlx_ver_label}</text>',
         f'  <text x="24" y="58" font-family="{FONT}" font-size="11.5" fill="{t["subtitle"]}">{dev_name} ({arch}) · Paired AB/BA (40 blocks, exclusive GPU lock) · Higher is faster (MLX = 1.00×)</text>',
-        # Dedicated legend row
         f'  <rect x="24" y="72" width="12" height="12" rx="3" fill="{t["cand"]}"/>',
         f'  <text x="42" y="82" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["label"]}">MetalInfer</text>',
         f'  <rect x="124" y="72" width="12" height="12" rx="3" fill="{t["base"]}"/>',
-        f'  <text x="142" y="82" font-family="{FONT}" font-size="12" fill="{t["subtitle"]}">MLX {mlx_ver} stock (1.00×)</text>',
+        f'  <text x="142" y="82" font-family="{FONT}" font-size="12" fill="{t["subtitle"]}">MLX {mlx_ver_label} stock (1.00×)</text>',
         f'  <text x="{w - 24}" y="82" text-anchor="end" font-family="{FONT}" font-size="11" font-weight="600" fill="{t["sublabel"]}">Median (MetalInfer vs MLX)</text>',
     ]
 
-    # Grid lines
-    for tick in [0.0, 1.0, 2.0, 3.0]:
+    for tick in [0.0, 1.0, 3.0, 6.0, 9.0]:
         x = left + (tick / max_x) * bar_max_w
         stroke = t["axis"] if tick == 1.0 else t["grid"]
         dash = ' stroke-dasharray="4 3"' if tick == 1.0 else ""
@@ -117,35 +125,34 @@ def render_vs_mlx_svg(theme_name: str) -> str:
             f'  <text x="{x:.1f}" y="{bottom_y + 18}" text-anchor="middle" font-family="{MONO}" font-size="10.5" font-weight="{weight}" fill="{t["sublabel"]}">{lbl}</text>'
         )
 
-    row_h = 54
     for i, (label, desc, c_med, b_med, speedup, wins, blocks) in enumerate(rows):
-        y0 = top_y + 8 + i * row_h
+        y0 = top_y + 6 + i * row_h
         lines.append(
-            f'  <text x="24" y="{y0 + 14}" font-family="{MONO}" font-size="12" font-weight="600" fill="{t["label"]}">{label}</text>'
+            f'  <text x="24" y="{y0 + 13}" font-family="{MONO}" font-size="11.5" font-weight="600" fill="{t["label"]}">{label}</text>'
         )
         lines.append(
-            f'  <text x="24" y="{y0 + 30}" font-family="{FONT}" font-size="10" fill="{t["sublabel"]}">{desc}</text>'
+            f'  <text x="24" y="{y0 + 28}" font-family="{FONT}" font-size="9.5" fill="{t["sublabel"]}">{desc}</text>'
         )
         bw = (1.0 / max_x) * bar_max_w
         cw = (min(speedup, max_x) / max_x) * bar_max_w
         lines.append(
-            f'  <rect x="{left}" y="{y0 + 23}" width="{bw:.1f}" height="10" rx="3" fill="{t["base"]}" opacity="0.85"/>'
+            f'  <rect x="{left}" y="{y0 + 21}" width="{bw:.1f}" height="9" rx="3" fill="{t["base"]}" opacity="0.85"/>'
         )
         lines.append(
-            f'  <rect x="{left}" y="{y0 + 4}" width="{cw:.1f}" height="15" rx="4" fill="{t["cand"]}"/>'
+            f'  <rect x="{left}" y="{y0 + 3}" width="{cw:.1f}" height="14" rx="4" fill="{t["cand"]}"/>'
         )
         bx = left + cw + 8
         lines.append(
-            f'  <rect x="{bx:.1f}" y="{y0 + 2}" width="48" height="19" rx="9.5" fill="{t["badge_bg"]}" stroke="{t["badge_border"]}"/>'
+            f'  <rect x="{bx:.1f}" y="{y0 + 1}" width="48" height="18" rx="9" fill="{t["badge_bg"]}" stroke="{t["badge_border"]}"/>'
         )
         lines.append(
-            f'  <text x="{bx + 24:.1f}" y="{y0 + 15}" text-anchor="middle" font-family="{MONO}" font-size="10.5" font-weight="700" fill="{t["cand_text"]}">{speedup:.2f}×</text>'
+            f'  <text x="{bx + 24:.1f}" y="{y0 + 14}" text-anchor="middle" font-family="{MONO}" font-size="10.5" font-weight="700" fill="{t["cand_text"]}">{speedup:.2f}×</text>'
         )
         lines.append(
-            f'  <text x="{w - 24}" y="{y0 + 14}" text-anchor="end" font-family="{MONO}" font-size="11" font-weight="600" fill="{t["label"]}">{c_med:.1f} vs {b_med:.1f} us</text>'
+            f'  <text x="{w - 24}" y="{y0 + 13}" text-anchor="end" font-family="{MONO}" font-size="11" font-weight="600" fill="{t["label"]}">{c_med:.1f} vs {b_med:.1f} us</text>'
         )
         lines.append(
-            f'  <text x="{w - 24}" y="{y0 + 30}" text-anchor="end" font-family="{MONO}" font-size="10" fill="{t["sublabel"]}">{wins}/{blocks} paired wins</text>'
+            f'  <text x="{w - 24}" y="{y0 + 28}" text-anchor="end" font-family="{MONO}" font-size="10" fill="{t["sublabel"]}">{wins}/{blocks} paired wins</text>'
         )
 
     lines.append(

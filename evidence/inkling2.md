@@ -194,3 +194,15 @@ the apxinf #271 head. Remaining work is `MetalKernel::new_strided` call sites
 and multi-template `format!` generators (dynamic grid/K/epilogue combinations
 per layer), which are parameterized by the specs above rather than extracted as
 fixed sources.
+
+### Additional isolated vs-MLX paired AB/BA receipts (`applegpu_g17d`, 2026-12-05)
+
+40-block alternating AB/BA runs under exclusive GPU locks, parity-checked before
+timing, MLX `0.32.5` on Apple M5 Ultra (`applegpu_g17d`):
+
+| Kernel | Shape | MetalInfer median | MLX stock median | Median Δ (Speedup) | Paired wins | Receipt |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `attn_res` | `R=256, NS=3, Q=2, H=2048, F32` | `15.62 us` | `88.87 us` | `-82.42%` (`5.69×`) | `40/40` (`t=30.11`) | `evidence/receipts/attn_res_vs_mlx.md` |
+| `l2_clip_fused` | `B=1, L=512, H=32, D=128, F32` | `19.64 us` | `70.98 us` | `-72.32%` (`3.61×`) | `40/40` (`t=14.61`) | `evidence/receipts/l2_clip_fused_vs_mlx.md` |
+| `moe_swiglu_scaled` | `P=256, I=768, E=64, BF16` | `11.39 us` | `39.82 us` | `-71.39%` (`3.50×`) | `40/40` (`t=68.72`) | `evidence/receipts/moe_swiglu_scaled_vs_mlx.md` |
+| `prefill_residual_rms` | `R=512, D=2048, F32` | `18.36 us` | `19.14 us` | `-4.08%` (`1.04×`) | `21/40` (near-parity) | `evidence/receipts/prefill_residual_rms_vs_mlx.md` |

@@ -29,13 +29,20 @@ All headline comparisons benchmark **directly against stock MLX (`0.32.4`) and o
   </picture>
 </p>
 
-- Raw 40-block AB/BA receipts (exclusive GPU lock, parity checked before timing):
-  [`sample_gumbel`](evidence/receipts/sample_gumbel_vs_mlx.md) (`2.78×`),
-  [`xattn_verify`](evidence/receipts/xattn_verify_vs_mlx.md) (`1.41×`),
-  [`multirow_gemv_qkv3`](evidence/receipts/multirow_gemv_qkv3_vs_mlx.md) (`1.21×`; also [`1.85×` vs 3× separate GEMV](evidence/receipts/multirow_gemv_qkv3.md)),
-  [`sample_topkp`](evidence/receipts/sample_topkp_vs_mlx.md) (`1.19×`),
-  [`moe_slot_m4_qmv_swiglu`](evidence/receipts/moe_slot_m4_qmv_swiglu_vs_mlx.md) (`1.17×`).
-- Negative / architecture-gated receipts kept in the record for transparency:
+- Raw 40-block AB/BA receipts (exclusive GPU lock, parity checked before timing, MLX `0.32.4–0.32.5`):
+  [`interleaved_qk_norm_rope`](evidence/receipts/interleaved_qk_norm_rope_vs_mlx.md) (`8.11×`, 40/40),
+  [`gdn_fused_prep`](evidence/receipts/gdn_fused_prep_vs_mlx.md) (`6.04×`, 40/40),
+  [`attn_res`](evidence/receipts/attn_res_vs_mlx.md) (`5.69×`, 40/40),
+  [`l2_clip_fused`](evidence/receipts/l2_clip_fused_vs_mlx.md) (`3.61×`, 40/40),
+  [`moe_swiglu_scaled`](evidence/receipts/moe_swiglu_scaled_vs_mlx.md) (`3.50×`, 40/40),
+  [`causal_depthwise_conv`](evidence/receipts/causal_depthwise_conv_vs_mlx.md) (`3.46×`, 40/40),
+  [`sample_gumbel`](evidence/receipts/sample_gumbel_vs_mlx.md) (`2.78×`, 39/40),
+  [`xattn_verify`](evidence/receipts/xattn_verify_vs_mlx.md) (`1.41×`, 40/40),
+  [`multirow_gemv_qkv3`](evidence/receipts/multirow_gemv_qkv3_vs_mlx.md) (`1.21×`, 38/40; also [`1.85×` vs 3× separate GEMV](evidence/receipts/multirow_gemv_qkv3.md)),
+  [`sample_topkp`](evidence/receipts/sample_topkp_vs_mlx.md) (`1.19×`, 40/40),
+  [`moe_slot_m4_qmv_swiglu`](evidence/receipts/moe_slot_m4_qmv_swiglu_vs_mlx.md) (`1.17×`, 38/40).
+- Near-parity / negative / architecture-gated receipts kept in the record for transparency:
+  [`prefill_residual_rms`](evidence/receipts/prefill_residual_rms_vs_mlx.md) (`1.04×`, 21/40 vs `h + a + mx.fast.rms_norm`),
   [`packed_residual_rmsnorm`](evidence/receipts/packed_residual_rmsnorm_vs_mlx.md) (wins `-25.6%` vs two custom launches and `-4.8%` on M4 `applegpu_g16g`, gated off on M5 Ultra vs stock `mx.fast.rms_norm`),
   [`moe_slot_m4_qmv`](evidence/receipts/moe_slot_m4_qmv_vs_mlx.md) (unfused standalone `w2` without shared plan amortization).
 
