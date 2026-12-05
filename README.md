@@ -7,17 +7,34 @@
 </p>
 
 <p align="center">
-  High-performance inference kernels for Apple Silicon GPU (Metal) &amp; Apple Neural Engine (ANE) — a standalone Metal kernel library and paired-benchmark suite (in the spirit of FlashInfer / CUTLASS for Apple Silicon).
+  <strong>High-performance inference kernels for Apple Silicon GPU (Metal) &amp; ANE</strong><br/>
+  Standalone MSL kernel library, zero-build MLX drop-in package, pure-Rust Metal launcher, and paired latency + power benchmark suite.
 </p>
 
-Each kernel ships with its correctness gate and its measured comparison against
-the stack it replaced. The kernels come from apxinf and EngineTailor. This repo
-holds the kernels and their bench receipts. The engines keep the model graphs
-that call them.
+<p align="center">
+  <a href="https://github.com/qhy991/metalinfer/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/qhy991/metalinfer/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-blue.svg" /></a>
+  <img alt="Platform" src="https://img.shields.io/badge/Apple%20Silicon-Metal%203%2B%20%26%204-black.svg" />
+  <img alt="Shaders" src="https://img.shields.io/badge/shaders-83%20GPU%20%2B%202%20ANE-orange.svg" />
+  <img alt="Receipts" src="https://img.shields.io/badge/receipts-20%20vs--MLX%20%C2%B7%205%20Power-brightgreen.svg" />
+</p>
+
+---
+
+### At a Glance
+
+- **Up to `9.23×` isolated kernel speedup** vs stock MLX (`0.32.4–0.32.5`) on Apple M5 Ultra (`applegpu_g17d`) across **17 winning kernels** (20 total paired 40-block AB/BA receipts, parity-verified before timing).
+- **Up to `-70.7%` whole-machine energy / call (`34.57×` EDP)** vs stock MLX in same-run locked `ane-powermetrics` comparisons (`metalinfer-power-paired.v1`).
+- **One MSL single source of truth, two zero-overhead host backends**:
+  - **Python / MLX**: zero-C++-build drop-in `mx.array` API (`pip install`).
+  - **Rust / Native Metal**: zero-MLX `Launcher` + `KernelSpec` library and GPU-timestamp bench CLI.
+- **Measurement-first discipline** ([doc/measure.md](doc/measure.md)): every claim names device, shape, baseline, and raw receipt; near-parity and negative controls stay in the record; enforced by CI and `tools/check_repo.py`.
+
+---
 
 ## Benchmarks
 
-All headline comparisons benchmark **directly against stock MLX (`0.32.4`) and oMLX (`0.8.2`)** on Apple Silicon, strictly separating **isolated kernel receipts** from **engine-level reference results** per [doc/measure.md](doc/measure.md).
+All headline comparisons benchmark **directly against stock MLX (`0.32.4–0.32.5`) and oMLX (`0.8.2`)** on Apple Silicon, strictly separating **isolated single-kernel receipts** (§1–§2) from **engine-level reference results** (§3–§4) per [doc/measure.md](doc/measure.md).
 
 ### 1. Isolated Kernels vs Stock MLX (Apple M5 Ultra, `applegpu_g17d`)
 
@@ -25,34 +42,67 @@ All headline comparisons benchmark **directly against stock MLX (`0.32.4`) and o
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./assets/bench-vs-mlx-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="./assets/bench-vs-mlx-light.svg" />
-    <img alt="MetalInfer Isolated Kernel Speedup vs Stock MLX 0.32.4" src="./assets/bench-vs-mlx-light.svg" width="760" />
+    <img alt="MetalInfer Isolated Kernel Speedup vs Stock MLX" src="./assets/bench-vs-mlx-light.svg" width="760" />
   </picture>
 </p>
 
-- Raw 40-block AB/BA receipts (exclusive GPU lock, parity checked before timing, MLX `0.32.4–0.32.5`):
-  [`h3_quantize_bf16_int8_rows`](evidence/receipts/h3_quantize_bf16_int8_rows_vs_mlx.md) (`9.23×`, 40/40),
-  [`h3_qkv_rope_bf16`](evidence/receipts/h3_qkv_rope_bf16_vs_mlx.md) (`8.70×`, 40/40),
-  [`h3_gate_adaln_quantize_int8`](evidence/receipts/h3_gate_adaln_quantize_int8_vs_mlx.md) (`7.44×`, 40/40),
-  [`interleaved_qk_norm_rope`](evidence/receipts/interleaved_qk_norm_rope_vs_mlx.md) (`8.11×`, 40/40),
-  [`gdn_fused_prep`](evidence/receipts/gdn_fused_prep_vs_mlx.md) (`6.04×`, 40/40),
-  [`h3_gate_adaln_bf16`](evidence/receipts/h3_gate_adaln_bf16_vs_mlx.md) (`5.98×`, 40/40),
-  [`attn_res`](evidence/receipts/attn_res_vs_mlx.md) (`5.69×`, 40/40),
-  [`l2_clip_fused`](evidence/receipts/l2_clip_fused_vs_mlx.md) (`3.61×`, 40/40),
-  [`moe_swiglu_scaled`](evidence/receipts/moe_swiglu_scaled_vs_mlx.md) (`3.50×`, 40/40),
-  [`causal_depthwise_conv`](evidence/receipts/causal_depthwise_conv_vs_mlx.md) (`3.46×`, 40/40),
-  [`sample_gumbel`](evidence/receipts/sample_gumbel_vs_mlx.md) (`2.78×`, 39/40),
-  [`layer_norm_modulate_4096`](evidence/receipts/layer_norm_modulate_4096_vs_mlx.md) (`2.61×`, 40/40),
-  [`gated_residual_layer_norm_modulate_4096`](evidence/receipts/gated_residual_layer_norm_modulate_4096_vs_mlx.md) (`1.93×`, 39/40),
-  [`xattn_verify`](evidence/receipts/xattn_verify_vs_mlx.md) (`1.41×`, 40/40),
-  [`multirow_gemv_qkv3`](evidence/receipts/multirow_gemv_qkv3_vs_mlx.md) (`1.21×`, 38/40; also [`1.85×` vs 3× separate GEMV](evidence/receipts/multirow_gemv_qkv3.md)),
-  [`sample_topkp`](evidence/receipts/sample_topkp_vs_mlx.md) (`1.19×`, 40/40),
-  [`moe_slot_m4_qmv_swiglu`](evidence/receipts/moe_slot_m4_qmv_swiglu_vs_mlx.md) (`1.17×`, 38/40).
-- Near-parity / negative / architecture-gated receipts kept in the record for transparency:
-  [`prefill_residual_rms`](evidence/receipts/prefill_residual_rms_vs_mlx.md) (`1.04×`, 21/40 vs `h + a + mx.fast.rms_norm`),
-  [`packed_residual_rmsnorm`](evidence/receipts/packed_residual_rmsnorm_vs_mlx.md) (wins `-25.6%` vs two custom launches and `-4.8%` on M4 `applegpu_g16g`, gated off on M5 Ultra vs stock `mx.fast.rms_norm`),
-  [`moe_slot_m4_qmv`](evidence/receipts/moe_slot_m4_qmv_vs_mlx.md) (unfused standalone `w2` without shared plan amortization).
+All 20 isolated receipts below were measured under exclusive GPU locks (40 alternating AB/BA blocks, parity verified before timing):
 
-### 2. Long-Context Decode Scaling vs oMLX 0.8.2 (Engine-Level Reference)
+| Kernel | Domain | Shape | MetalInfer (med) | MLX stock (med) | Speedup (Δ) | Wins | Receipt |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| `h3_quantize_bf16_int8_rows` | INT8 Quant | `R=1024, W=3072, BF16→INT8` | `16.23 us` | `149.81 us` | **`9.23×`** (`-89.2%`) | `40/40` | [receipt](evidence/receipts/h3_quantize_bf16_int8_rows_vs_mlx.md) |
+| `h3_qkv_rope_bf16` | DiT / Attn | `SEQ=1024, H=24, D=128, BF16` | `38.72 us` | `336.83 us` | **`8.70×`** (`-88.5%`) | `40/40` | [receipt](evidence/receipts/h3_qkv_rope_bf16_vs_mlx.md) |
+| `interleaved_qk_norm_rope` | DiT / Attn | `B=1, L=1024, H=24, D=128, BF16` | `56.07 us` | `454.83 us` | **`8.11×`** (`-87.7%`) | `40/40` | [receipt](evidence/receipts/interleaved_qk_norm_rope_vs_mlx.md) |
+| `h3_gate_adaln_quantize_int8` | DiT + INT8 | `R=1024, W=3072, BF16→INT8` | `52.62 us` | `391.65 us` | **`7.44×`** (`-86.6%`) | `40/40` | [receipt](evidence/receipts/h3_gate_adaln_quantize_int8_vs_mlx.md) |
+| `gdn_fused_prep` | GDN / SSM | `T=512, C=6144, S=4, BF16` | `32.10 us` | `193.85 us` | **`6.04×`** (`-83.4%`) | `40/40` | [receipt](evidence/receipts/gdn_fused_prep_vs_mlx.md) |
+| `h3_gate_adaln_bf16` | DiT / Norm | `R=1024, W=3072, BF16` | `56.76 us` | `339.65 us` | **`5.98×`** (`-83.3%`) | `40/40` | [receipt](evidence/receipts/h3_gate_adaln_bf16_vs_mlx.md) |
+| `attn_res` | Attention | `R=256, NS=3, Q=2, H=2048, F32` | `15.62 us` | `88.87 us` | **`5.69×`** (`-82.4%`) | `40/40` | [receipt](evidence/receipts/attn_res_vs_mlx.md) |
+| `l2_clip_fused` | Attention | `B=1, L=512, H=32, D=128, F32` | `19.64 us` | `70.98 us` | **`3.61×`** (`-72.3%`) | `40/40` | [receipt](evidence/receipts/l2_clip_fused_vs_mlx.md) |
+| `moe_swiglu_scaled` | MoE | `P=256, I=768, E=64, BF16` | `11.39 us` | `39.82 us` | **`3.50×`** (`-71.4%`) | `40/40` | [receipt](evidence/receipts/moe_swiglu_scaled_vs_mlx.md) |
+| `causal_depthwise_conv` | GDN / Conv | `B=1, L=512, C=6144, K=4, BF16` | `26.28 us` | `90.86 us` | **`3.46×`** (`-71.1%`) | `40/40` | [receipt](evidence/receipts/causal_depthwise_conv_vs_mlx.md) |
+| `sample_gumbel` | Sampling | `R=4, V=131K, T=0.7, F32` | `38.14 us` | `105.98 us` | **`2.78×`** (`-64.0%`) | `39/40` | [receipt](evidence/receipts/sample_gumbel_vs_mlx.md) |
+| `layer_norm_modulate_4096` | DiT / Norm | `B=1, T=1024, D=4096, BF16` | `19.04 us` | `49.62 us` | **`2.61×`** (`-61.6%`) | `40/40` | [receipt](evidence/receipts/layer_norm_modulate_4096_vs_mlx.md) |
+| `gated_residual_layer_norm_modulate_4096` | DiT / Norm | `B=1, T=1024, D=4096, BF16` | `54.72 us` | `105.78 us` | **`1.93×`** (`-48.3%`) | `39/40` | [receipt](evidence/receipts/gated_residual_layer_norm_modulate_4096_vs_mlx.md) |
+| `xattn_verify` | Attention | `ctx=4K, R=4, Hq=32, BF16` | `123.38 us` | `174.34 us` | **`1.41×`** (`-29.2%`) | `40/40` | [receipt](evidence/receipts/xattn_verify_vs_mlx.md) |
+| `multirow_gemv_qkv3` | GEMV | `R=4, 2048→6144, BF16` | `30.80 us` | `37.26 us` | **`1.21×`** (`-17.4%`) | `38/40` | [receipt](evidence/receipts/multirow_gemv_qkv3_vs_mlx.md) · [vs 3×GEMV](evidence/receipts/multirow_gemv_qkv3.md) |
+| `sample_topkp` | Sampling | `R=4, V=131K, top_p=0.95, F32` | `396.63 us` | `472.87 us` | **`1.19×`** (`-16.1%`) | `40/40` | [receipt](evidence/receipts/sample_topkp_vs_mlx.md) |
+| `moe_slot_m4_qmv_swiglu` | MoE | `R=6, E=64, K=8, NVFP4` | `74.13 us` | `86.58 us` | **`1.17×`** (`-14.4%`) | `38/40` | [receipt](evidence/receipts/moe_slot_m4_qmv_swiglu_vs_mlx.md) |
+
+<details>
+<summary><strong>Near-parity &amp; negative / architecture-gated controls (3 receipts kept for transparency)</strong></summary>
+
+| Kernel | Status | Shape | MetalInfer (med) | MLX stock (med) | Speedup (Δ) | Wins | Receipt |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| `prefill_residual_rms` | near-parity | `R=512, D=2048, F32` | `18.36 us` | `19.14 us` | `1.04×` (`-4.1%`) | `21/40` | [receipt](evidence/receipts/prefill_residual_rms_vs_mlx.md) |
+| `moe_slot_m4_qmv` | negative | `R=6, E=64, K=8, NVFP4 (unfused w2)` | `43.15 us` | `38.81 us` | `0.90×` (`+11.2%`) | `5/40` | [receipt](evidence/receipts/moe_slot_m4_qmv_vs_mlx.md) |
+| `packed_residual_rmsnorm` | gated | `width=2048, BF16 (M4 win; M5 gated off)` | `11.77 us` | `8.51 us` | `0.72×` (`+38.4%`) | `11/40` | [receipt](evidence/receipts/packed_residual_rmsnorm_vs_mlx.md) |
+
+</details>
+
+---
+
+### 2. Whole-Machine Power &amp; Energy-Delay Product (`Mac17,15`, macOS `27.2.1`)
+
+Measured under dual measurement locks with `ane-powermetrics` (`100 ms` cadence, `100%` sample coverage on every window, idle GPU `4.7–13.6 mW`, all four validity gates passing; see [doc/measure.md](doc/measure.md)).
+
+#### Same-Run Paired Energy vs Stock MLX (`tools/power_bench_mlx.py`, `metalinfer-power-paired.v1`)
+
+| Kernel | Latency speedup | GPU energy / call Δ | Whole-machine energy / call Δ | Total EDP improvement | Receipt |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `h3_qkv_rope_bf16` | `10.13×` | `-67.4%` (`3.07×`) | **`-70.7%`** (`3.41×`) | **`34.57×`** | [JSON](evidence/receipts/h3_qkv_rope_bf16-power-vs-mlx.json) |
+| `gdn_fused_prep` | `6.09×` | `-63.2%` (`2.72×`) | **`-65.3%`** (`2.88×`) | **`17.54×`** | [JSON](evidence/receipts/gdn_fused_prep-power-vs-mlx.json) |
+
+#### Standalone Batched GPU Load (`tools/power_bench.py`, `metalinfer-power.v1`)
+
+| Kernel | Call time | Idle GPU | Load GPU | GPU energy / call | GPU EDP (J·s) | Receipt |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `xattn_verify` (`ctx=4K, R=4, Hq=32`) | `106.4 us` | `13.6 mW` | `56.25 W` | `5.994 mJ` | `6.38e-07` | [JSON](evidence/receipts/xattn_verify-power.json) |
+| `multirow_gemv_qkv3` (`R=4, 2048→6144`) | `17.2 us` | `8.3 mW` | `52.33 W` | `0.903 mJ` | `1.55e-08` | [JSON](evidence/receipts/multirow_gemv_qkv3-power.json) |
+| `sample_gumbel_gpu` (`R=4, V=131K`) | `18.6 us` | `4.7 mW` | `22.54 W` | `0.419 mJ` | `7.77e-09` | [JSON](evidence/receipts/sample_gumbel_gpu-power.json) |
+
+---
+
+### 3. Long-Context Decode Scaling vs oMLX 0.8.2 (Engine-Level Reference)
 
 <p align="center">
   <picture>
@@ -62,95 +112,40 @@ All headline comparisons benchmark **directly against stock MLX (`0.32.4`) and o
   </picture>
 </p>
 
-> Additional MLX-baseline engine wins in [evidence/apxinf.md](evidence/apxinf.md) and [evidence/inkling2.md](evidence/inkling2.md): `d3-lite` GDN `fused_prep` **-17.5%** vs stock MLX on M4 (`2,705.2 ms` vs `3,278.4 ms`), `Qwen-Image` Metal 4 MPP BF16 GEMM **1.09×** on M4, and Inkling-2-Mini exact Gumbel-Max MTP sampling **~2.0×** (`151–161 tok/s` vs `~78–81 tok/s` sync fallback) at 100% token-for-token parity.
+> Additional engine-level MLX-baseline references in [evidence/apxinf.md](evidence/apxinf.md) and [evidence/inkling2.md](evidence/inkling2.md): `d3-lite` GDN `fused_prep` **-17.5%** on M4 (`2,705.2 ms` vs `3,278.4 ms`), `Qwen-Image` Metal 4 MPP BF16 GEMM **1.09×** on M4, and Inkling-2-Mini exact Gumbel-Max MTP sampling **~2.0×** (`151–161 tok/s` vs `~78–81 tok/s` sync fallback) at 100% token-for-token parity.
 
-### 3. Engine-Level Reference: OpenCode Production Workload (Apple M5 Ultra 96 GB)
-4 prompts, 7.3K–15.4K ctx, 512 gen tokens, same-condition run in apxinf.
-These are engine results, not isolated kernel receipts.
+### 4. OpenCode Production Workload (Engine-Level Reference, Apple M5 Ultra 96 GB)
 
-| arm | decode mean | prefill mean |
+4 prompts, 7.3K–15.4K ctx, 512 gen tokens, same-condition run in `apxinf`. These are engine results, not isolated single-kernel receipts.
+
+| Arm | Decode mean | Prefill mean |
 | --- | --- | --- |
-| apxinf baseline | 143.8 tok/s (6.953 ms/tok) | 4,552 tok/s |
-| megakernel-zoo default (NGRAM=1) | 149.5 tok/s (6.687 ms/tok) | 1,996 tok/s |
-| apxinf PR #270 BF16 lossless | 166.6 tok/s (+11.4% vs mkzoo) | 5,196 tok/s |
-| apxinf PR #271 Dense Q8 | 192.1 tok/s (+28.5% vs mkzoo) | 5,494 tok/s |
-| apxinf PR #271 Dense Q4 | 186.4 tok/s (+24.7% vs mkzoo) | 5,536 tok/s |
+| `apxinf` baseline | 143.8 tok/s (6.953 ms/tok) | 4,552 tok/s |
+| `megakernel-zoo` default (`NGRAM=1`) | 149.5 tok/s (6.687 ms/tok) | 1,996 tok/s |
+| `apxinf` PR `#270` BF16 lossless | 166.6 tok/s (+11.4% vs mkzoo) | 5,196 tok/s |
+| `apxinf` PR `#271` Dense Q8 | 192.1 tok/s (+28.5% vs mkzoo) | 5,494 tok/s |
+| `apxinf` PR `#271` Dense Q4 | 186.4 tok/s (+24.7% vs mkzoo) | 5,536 tok/s |
 
-At 7.3K ctx with non-greedy sampling, baseline and #270 fall back to
-`~78–81 tok/s` (1-token sync). #271 exact Gumbel-Max MTP sampling reaches
-`151.4–161.0 tok/s` at 100% token-for-token parity. Full per-prompt table
-and the quantization load cost (`+54 ms` for Q8/Q4, `0 ms` for BF16) are in
-[evidence/inkling2.md](evidence/inkling2.md).
+At 7.3K ctx with non-greedy sampling, baseline and `#270` fall back to `~78–81 tok/s` (1-token sync); `#271` exact Gumbel-Max MTP sampling reaches `151.4–161.0 tok/s` at 100% token-for-token parity. Full per-prompt table and load costs are in [evidence/inkling2.md](evidence/inkling2.md).
 
-## What is here
+---
 
-Four sections. The first three are kernel lanes. The fourth is evidence.
+## Kernel Lanes &amp; Evidence
 
-**GPU Metal kernels.** Metal 4 `MetalPerformancePrimitives` GEMM and epilogue
-fusions, plus elementwise and recurrence fusions. The strongest inherited win
-over an MLX composed baseline is the d3-lite native `fused_prep` arm at
-2705.2 ms against the MLX stock 3278.4 ms, a 17.5% reduction on M4
-(`evidence/apxinf.md`, source `ET-TO-APXINF-MIGRATION.md:425-439` in
-apxinf). That number was measured in apxinf, not in this repo. Local paired
-ABBA receipts on `applegpu_g17d` include:
+This repository holds **83 GPU `.metal` shaders**, **2 ANE boundary `.metal` shaders**, and the header-only **NAX full-attention** template — strictly decoupled from model graphs, tokenizers, and serving loops.
 
-- `evidence/receipts/packed_residual_rmsnorm.md`: fused residual add + RMSNorm
-  vs two launches, `-21.5%` mean (`-25.6%` median, `38/40` paired wins).
-- `evidence/receipts/multirow_gemv_qkv3.md`: 3-way routed sliding-attention
-  `in_proj` GEMV (`4x6144` BF16) vs three separate GEMV launches, `-38.09%`
-  mean (`-45.89%` median, `38/40` paired wins, bit exact).
+| Lane | Evidence &amp; Inventory | Highlight Kernels |
+| --- | --- | --- |
+| **General GPU, GDN &amp; DiT** | [evidence/apxinf.md](evidence/apxinf.md) | `interleaved_qk_norm_rope` (`8.11×`), `gdn_fused_prep` (`6.04×`), `causal_depthwise_conv` (`3.46×`), `layer_norm_modulate_4096` (`2.61×`), `gated_residual_layer_norm_modulate_4096` (`1.93×`), Metal 4 MPP BF16/F16 GEMM, Steel/Q4 decode |
+| **Inkling-2 Decode, MoE &amp; Sampling** | [evidence/inkling2.md](evidence/inkling2.md) | `attn_res` (`5.69×`), `l2_clip_fused` (`3.61×`), `moe_swiglu_scaled` (`3.50×`), `sample_gumbel` (`2.78×`), `xattn_verify` (`1.41×`), `multirow_gemv_qkv3` (`1.21×` vs MLX / `1.85×` vs 3×GEMV), `moe_slot_m4_qmv_swiglu` (`1.17×`), full `#271` `loop_glue` &amp; `q8_screen_*` set, header-only `nax_full_attention` |
+| **MiniMax-H3 (`h3-metal`) DiT &amp; INT8** | [evidence/minimax-h3.md](evidence/minimax-h3.md) | `h3_quantize_bf16_int8_rows` (`9.23×`), `h3_qkv_rope_bf16` (`8.70×`, `-70.7%` energy), `h3_gate_adaln_quantize_int8` (`7.44×`), `h3_gate_adaln_bf16` (`5.98×`) + 83-kernel shader roadmap |
+| **ANE Tile Exchange** | [evidence/ane.md](evidence/ane.md) | `ane_tile_handoff.metal`, `ane_tile_merge.metal` (GPU↔ANE boundary plumbing; Core ML ML Program writer stays in `apxinf-coreml`) |
 
-**ANE kernels.** The GPU to ANE tile exchange: `ane_tile_handoff.metal` and
-`ane_tile_merge.metal`. The measured win over the closed ANEForge compiler is
-the Clef ANE MLP tile at 9.30 ms against 10.57 ms at the production INT8
-shape (`evidence/ane.md`, source `ANEFORGE-EVAL.md:54-66` in apxinf). That
-is a system result. The apxinf arm wins through Core ML graph partitioning
-and the tile exchange, not through a Metal shader. The ANE programs
-themselves are ML Program packages written by the apxinf `apxinf-coreml`
-crate. They are not Metal shaders. They stay with the engine that builds
-them.
+See [kernels/gpu/README.md](kernels/gpu/README.md) for the complete 83-kernel table.
 
-**inkling2 decode, verify &amp; sampling kernels.** Speculative-decode, MoE,
-attention, and exact sampling kernels extracted from apxinf (`#255`, `#270`,
-`#271`) and EngineTailor:
+---
 
-- M=4 shared-weight MoE deduplication QMV (`moe_slot_plan_m4`,
-  `moe_slot_m4_qmv`, `moe_slot_m4_qmv_swiglu`)
-- Multi-row exact BF16 GEMV &amp; 3-way QKV (`multirow_gemv_bf16`,
-  `multirow_gemv_qkv3`) and certified Q8 g64 LM-head screen
-  (`q8_screen_lm_head`, `q8_screen_select`)
-- Split-KV banded / sliding-window verify attention (`xattn_pass1_rows`,
-  `xattn_pass2`), flash banded attention, and top-k MoE router
-- Deterministic GPU SplitMix64 Gumbel-Max speculative sampling
-  (`sample_gumbel_p1`, `argmax_p2`, `sample_topkp_stats`,
-  `sample_topkp_collect`, `markov_sample_p1`, `markov_sample_p2`,
-  `accept_len`)
-
-The inventory covers these families. It is not yet the full apxinf Metal
-backend. `evidence/inkling2.md` lists the kernel families still pending
-extraction. Each `.metal` file in `kernels/gpu/` is byte-identical to the
-apxinf `#271` head at the pinned revisions.
-
-See `evidence/inkling2.md`.
-
-### 4. Whole-Machine Power Receipts (`metalinfer-power.v1`, Apple M5 Ultra `Mac17,15`)
-
-Measured via `tools/power_bench.py` (`10 s` idle / `20 s` batched load / `10 s` idle, dual measurement locks, 100% sample coverage, all validity gates passed; see [doc/measure.md](doc/measure.md)):
-
-| kernel | call time | idle GPU | load GPU | GPU energy / call | GPU EDP (J·s) | receipt |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `xattn_verify` (`ctx=4K, R=4, Hq=32`) | `106.4 us` | `13.6 mW` | `56.25 W` | `5.994 mJ` | `6.38e-07` | [JSON](evidence/receipts/xattn_verify-power.json) |
-| `multirow_gemv_qkv3` (`R=4, 2048→6144`) | `17.2 us` | `8.3 mW` | `52.33 W` | `0.903 mJ` | `1.55e-08` | [JSON](evidence/receipts/multirow_gemv_qkv3-power.json) |
-| `sample_gumbel_gpu` (`R=4, V=131K`) | `18.6 us` | `4.7 mW` | `22.54 W` | `0.419 mJ` | `7.77e-09` | [JSON](evidence/receipts/sample_gumbel_gpu-power.json) |
-
-Same-run paired energy vs Stock MLX (`tools/power_bench_mlx.py`, schema `metalinfer-power-paired.v1`, 100% coverage on all 4 windows):
-
-| kernel | latency speedup | GPU energy / call Δ | whole-machine energy / call Δ | total EDP improvement | receipt |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `h3_qkv_rope_bf16` | `10.13×` | `-67.4%` (`3.07×`) | **`-70.7%`** (`3.41×`) | **`34.57×`** | [JSON](evidence/receipts/h3_qkv_rope_bf16-power-vs-mlx.json) |
-| `gdn_fused_prep` | `6.09×` | `-63.2%` (`2.72×`) | **`-65.3%`** (`2.88×`) | **`17.54×`** | [JSON](evidence/receipts/gdn_fused_prep-power-vs-mlx.json) |
-
-## Quick start
+## Quick Start
 
 ### Python / MLX (zero C++ build, drop-in `mx.array` API)
 
@@ -162,97 +157,113 @@ pip install git+https://github.com/qhy991/metalinfer.git
 import mlx.core as mx
 import metalinfer as mi
 
-# 1. Fused residual add + RMSNorm (auto-falls back to stock MLX for unsupported shapes)
-res, norm = mi.packed_residual_rmsnorm(x, delta, weight, eps=1e-5)
+# 1. Dynamic per-row symmetric BF16 -> INT8 quantization (9.23x vs stock MLX)
+q, scales = mi.h3_quantize_bf16_int8_rows(x)
 
-# 2. 3-way routed sliding-attention QKV GEMV in a single launch
-qkv = mi.multirow_gemv_qkv3(w_qkv, x3, c0, c1, c2)
+# 2. Cooperative BF16 QKV split + Q/K RMSNorm + split-half RoPE (8.70x, -70.7% energy)
+q, k, v = mi.h3_qkv_rope_bf16(qkv, q_weight, k_weight, rope_cos, rope_sin, num_heads=24)
 
-# 3. M=4 shared-weight MoE deduplication QMV (drop-in for mx.gather_qmm NVFP4/MXFP4)
-y = mi.moe_slot_m4_qmv(x, w_q, scales, expert_indices, num_experts=64, top_k=8)
+# 3. Fused Gated-DeltaNet operand chain: conv + SiLU + QKV split + L2 norm (6.04x)
+q, k, v = mi.gdn_fused_prep(x, conv_w, num_k_heads=16, num_v_heads=16, head_k_dim=128, head_v_dim=128)
 
-# 4. Deterministic GPU SplitMix64 Gumbel-Max & sparse top-k/top-p speculative sampling
+# 4. M=4 shared-weight MoE deduplication QMV + SwiGLU (drop-in for mx.gather_qmm NVFP4)
+y = mi.moe_slot_m4_qmv_swiglu(x, w_gate_up, scales, expert_indices, num_experts=64, top_k=8)
+
+# 5. Deterministic GPU SplitMix64 Gumbel-Max & sparse top-k/top-p speculative sampling (2.78x)
 tokens = mi.sample_gumbel(logits, seed=42, base_pos=pos, temperature=0.7)
-tokens_p = mi.sample_topkp(logits, seed=42, base_pos=pos, temperature=0.7, top_p=0.95)
 ```
 
-Run the paired ABBA benchmark directly against stock MLX on your Mac:
+Run the quickstart example, paired AB/BA benchmarks, or same-run paired power benchmark on your Mac:
 
 ```bash
-python -m metalinfer.bench --op all
-# Save raw JSON + Markdown receipts (use --lock on shared workstations):
+# Minimal runnable example
+uv run python examples/python_mlx_quickstart.py
+
+# Paired AB/BA latency benchmarks vs stock MLX (use --lock on shared workstations)
 python -m metalinfer.bench --op all --save-dir evidence/receipts
+
+# Same-run paired whole-machine power & EDP vs stock MLX
+uv run python tools/power_bench_mlx.py --op h3_qkv_rope_bf16 --load-seconds 15
 ```
 
 ### Rust / Native Metal (zero MLX dependency)
 
 ```bash
-# Compile-check all kernels and run unit/smoke tests
-cargo test --workspace
+# Run the native Rust quickstart example
+cargo run --release --example native_quickstart -p metalinfer
 
-# List registered kernels and lanes
+# Compile-check all shaders and run workspace tests (zero warnings)
+RUSTFLAGS="-D warnings" cargo test --workspace
+
+# List lanes, 13 correctness gates, benches, and 5 power-loop targets
 cargo run --release -p metalinfer-bench -- list
 
-# Run a correctness gate against a host reference
-cargo run --release -p metalinfer-bench -- gate multirow_gemv_qkv3
-cargo run --release -p metalinfer-bench -- gate sample_topkp_collect
+# Run correctness gates against host references
+cargo run --release -p metalinfer-bench -- gate h3_quantize_bf16_int8_rows
+cargo run --release -p metalinfer-bench -- gate h3_qkv_rope_bf16
 cargo run --release -p metalinfer-bench -- gate xattn_verify
 
-# Run a paired ABBA GPU-timestamp benchmark and write a receipt
+# Run a paired AB/BA GPU-timestamp benchmark
 cargo run --release -p metalinfer-bench -- bench multirow_gemv_qkv3
 ```
 
+### One-Command Full Verification
+
+```bash
+./scripts/verify.sh
+```
+
+Runs `tools/check_repo.py`, `tools/test_power.py` (8 tests), `RUSTFLAGS="-D warnings" cargo test --workspace`, all 13 Rust GPU gates, all 20 Python MLX parity tests, both Python &amp; Rust quickstart examples, and `uv build --wheel`.
+
+---
+
 ## Design
 
-The kernels are MSL source files. They do not build at this repo's build time.
-A host library compiles them at run time into `MTLLibrary` objects. The host
-library owns the device, the command queue, and the buffer bindings.
+The kernels are MSL source files (`kernels/gpu/*.metal`, `kernels/ane/*.metal`, `kernels/include/*.h`). They are **never duplicated** in Rust or Python and compile at run time into `MTLLibrary` / `MTLComputePipelineState` objects.
 
-A kernel declares its contract in a small spec record: name, source, argument
-layout, output shapes, and the grid and threadgroup it needs. One launcher
-turns that spec into a launch. A bench binary takes a spec and a shape and
-reports the paired timings.
+- **Rust (`crates/metalinfer`)**: a kernel declares a `KernelSpec` (name, source, argument layout, output shapes, template args) and workload dimensions live in one module (`metalinfer::shapes`). `wrapper::build` generates the `[[kernel]]` signature preserving indexed strided/atomic `Binding` invariants, and `Launcher` compiles &amp; encodes onto a Metal command stream.
+- **Python (`python/metalinfer`)**: `_loader.py` reads the exact same `.metal` bodies (bundled into the wheel under `metalinfer/_kernels/`) and compiles them through `mx.fast.metal_kernel` with zero C++ build step.
 
-This shape keeps two things apart. The `metal_kernel` launcher is engine
-independent, so an engine can call a kernel without owning the whole runtime.
-The bench harness is also engine independent, so a kernel's numbers are not
-tied to one engine's model.
+This separation keeps kernels engine-independent and benchmark receipts decoupled from any single model graph.
 
-## Layout
+---
+
+## Repository Layout
 
 ```
-assets/                     SVG brand kit (static & animated, dark/light/mono)
-python/metalinfer/          Python MLX drop-in package & paired vs-MLX bench CLI
-python/tests/               Python MLX parity test suite
-crates/metalinfer/          Rust native Metal host library: device, launcher, specs
-crates/metalinfer-bench/    Rust bench binary and correctness gates
-kernels/gpu/                MSL shaders for the GPU (single source of truth)
-kernels/ane/                MSL shaders for the GPU to ANE handoff
-kernels/include/            headers shared by shaders
-evidence/                   per engine measurement inventory
-evidence/receipts/          raw paired samples and local bench receipts
-doc/measure.md              paired benchmark and qualification contract
-CONTRIBUTING.md             contributor principles and new-kernel checklist
-AGENTS.md                   invariants and verification rules for AI agents
-tools/                      extraction scripts
+.github/workflows/ci.yml    CI: Ubuntu integrity + wheel check, macOS Apple Silicon compile & MLX parity
+assets/                     Dark/light SVG brand kit and receipt-bound benchmark charts
+crates/metalinfer/          Pure-Rust native Metal host library (Device, Launcher, shapes, specs, examples)
+crates/metalinfer-bench/    Rust CLI: catalog, 13 correctness gates, AB/BA GPU-timestamp bench, power-loop
+python/metalinfer/          Zero-build Python MLX drop-in package & paired vs-MLX bench CLI
+python/tests/               20 Python MLX numerical parity tests
+examples/                   Minimal runnable Python/MLX quickstart
+kernels/gpu/                83 GPU MSL kernel bodies (single source of truth)
+kernels/ane/                2 GPU↔ANE tile-exchange MSL kernels
+kernels/include/            Shared MSL headers (limits, Steel/NAX attention, Metal 4 MPP)
+evidence/                   Per-engine evidence inventories (apxinf, inkling2, minimax-h3, ane)
+evidence/receipts/          20 vs-MLX JSON+MD receipts, 2 native Rust receipts, 5 valid power receipts
+tools/                      Power harnesses (power.py, power_bench.py, power_bench_mlx.py), check_repo.py,
+                            generate_bench_charts.py, extraction scripts, hermetic power tests
+scripts/verify.sh           One-command full verification gate
+doc/measure.md              Binding paired-benchmark and power-receipt qualification contract
+CONTRIBUTING.md             Contributor principles and new-kernel checklist
+AGENTS.md                   Invariants and verification rules for AI coding agents
 ```
 
-## Claims
+---
 
-Every performance claim in this repo names the device, the shape, and the
-baseline. A claim without a paired sample is not a claim. Cross run speedup
-arithmetic is out. See `doc/measure.md` for the contract.
+## Measurement Contract &amp; Claims
 
-Do not compare these kernels against Accelerate, the AMX, or llama.cpp unless
-the comparison is same condition. No measurement of that kind exists in this
-repo today.
+Every performance or power claim in this repository names the device, shape, baseline, and raw receipt path. A claim without a paired sample is not a claim; cross-run speedup arithmetic is forbidden; invalid power receipts (`"valid": false`) are rejected by `tools/check_repo.py`. See [doc/measure.md](doc/measure.md).
 
-## Contributing &amp; Principles
+Do not compare these kernels against Accelerate, AMX, or `llama.cpp` unless measured under identical conditions. No measurement of that kind exists in this repository today.
 
-- Human contributors: read [CONTRIBUTING.md](CONTRIBUTING.md) and [doc/measure.md](doc/measure.md) for the kernel acceptance contract, coding standards, and step-by-step checklist.
-- AI coding agents (Claude Code, Codex, Antigravity, Cursor, etc.): read [AGENTS.md](AGENTS.md) before modifying kernels, launcher code, or benchmark receipts.
+## Contributing &amp; AI Agents
+
+- **Human contributors**: read [CONTRIBUTING.md](CONTRIBUTING.md) and [doc/measure.md](doc/measure.md) for coding standards and the new-kernel qualification checklist.
+- **AI coding agents**: read [AGENTS.md](AGENTS.md) before modifying kernels, launcher code, or benchmark receipts.
 
 ## License
 
-Apache-2.0 with MIT derived sections. `NOTICE` lists every upstream and the
-revisions they come from. Carry `NOTICE` with any copy.
+Apache-2.0 with MIT and BSD-3-Clause derived sections. [NOTICE](NOTICE) lists every upstream source and revision; carry `NOTICE` with any copy.
