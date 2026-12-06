@@ -2205,3 +2205,74 @@ pub fn h3_quantize_bf16_int8_rows(rows: usize, width: usize) -> (KernelSpec, [us
     ];
     (spec, [rows * 256, 1, 1], [256, 1, 1])
 }
+
+/// True in-place PagedAttention KV-cache scatter (`key`/`value` -> `k_cache`/`v_cache` via `slot_mapping`).
+pub fn paged_kv_write(
+    dtype: DType,
+    num_tokens: usize,
+    num_blocks: usize,
+    block_size: usize,
+    hkv: usize,
+    head_dim: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("paged_kv_write", gpu_body!("paged_kv_write.metal"));
+    spec.inputs = vec!["key".into(), "value".into(), "slot_mapping".into()];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("NUM_TOKENS", TemplateArg::Int(num_tokens as i32)),
+        ("HKV", TemplateArg::Int(hkv as i32)),
+        ("HEAD_DIM", TemplateArg::Int(head_dim as i32)),
+        ("BLOCK_SIZE", TemplateArg::Int(block_size as i32)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec {
+            name: "k_cache".into(),
+            shape: vec![num_blocks, block_size, hkv, head_dim],
+            dtype,
+        },
+        OutputSpec {
+            name: "v_cache".into(),
+            shape: vec![num_blocks, block_size, hkv, head_dim],
+            dtype,
+        },
+    ];
+    (spec, [head_dim, hkv, num_tokens], [head_dim.min(256), 1, 1])
+}
+
+/// 8-SIMD-group online-softmax GQA PagedAttention decode.
+pub fn paged_attention_decode(
+    dtype: DType,
+    batch: usize,
+    hq: usize,
+    hkv: usize,
+    head_dim: usize,
+    block_size: usize,
+    max_blocks_per_seq: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new(
+        "paged_attention_decode",
+        gpu_body!("paged_attention_decode.metal"),
+    );
+    spec.inputs = vec![
+        "query".into(),
+        "k_cache".into(),
+        "v_cache".into(),
+        "block_tables".into(),
+        "context_lens".into(),
+        "scale".into(),
+    ];
+    spec.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("HQ", TemplateArg::Int(hq as i32)),
+        ("HKV", TemplateArg::Int(hkv as i32)),
+        ("HEAD_DIM", TemplateArg::Int(head_dim as i32)),
+        ("BLOCK_SIZE", TemplateArg::Int(block_size as i32)),
+        ("MAX_BLOCKS_PER_SEQ", TemplateArg::Int(max_blocks_per_seq as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![batch, hq, head_dim],
+        dtype,
+    }];
+    (spec, [256 * hq, batch, 1], [256, 1, 1])
+}

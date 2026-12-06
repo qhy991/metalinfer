@@ -92,6 +92,8 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | `gated_residual_layer_norm_modulate_4096.metal` | EngineTailor (Qwen-Image 2.1) | Fused tanh-gated residual + LayerNorm-4096 + AdaLN scale modulation (BF16) |
 | `h3_gate_adaln_quantize_int8.metal` | h3-metal (MiniMax-H3) | Fused BF16 residual gate + SIMD RMSNorm + AdaLN + dynamic per-row symmetric INT8 quantizer |
 | `h3_quantize_bf16_int8_rows.metal` | h3-metal (MiniMax-H3) | Dynamic per-row symmetric BF16 → INT8 quantizer with SIMD max-abs reduction |
+| `paged_kv_write.metal` | this repo | True in-place PagedAttention KV-cache scatter (`slot_mapping` -> physical pages; Rust Native & PyTorch MPS) |
+| `paged_attention_decode.metal` | this repo | 8-SIMD-group online-softmax GQA PagedAttention decode (Rust Native, PyTorch MPS & MLX) |
 
 ## NAX full attention
 

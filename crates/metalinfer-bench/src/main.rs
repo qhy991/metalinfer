@@ -60,7 +60,7 @@ fn arg(args: &[String], i: usize, usage: &str) -> String {
 }
 
 fn list() -> Result<(), String> {
-    println!("MetalInfer Kernel & Bench Catalog (83 GPU .metal + 2 ANE .metal + NAX header-only)");
+    println!("MetalInfer Kernel & Bench Catalog (85 GPU .metal + 2 ANE .metal + NAX header-only)");
     println!();
     println!("Lanes:");
     println!("  apxinf / general GPU (evidence/apxinf.md):  packed_residual_rmsnorm, causal_depthwise_conv,");
@@ -71,15 +71,18 @@ fn list() -> Result<(), String> {
     println!("    sample_gumbel_p1 / argmax_p2, sample_topkp_*, markov_*, accept_len, loopmix_*,");
     println!("    prefill_residual_rms, moe_swiglu_scaled, l2_clip_fused, attn_res, nax_full_attention");
     println!("  minimax-h3 (evidence/minimax-h3.md):        h3_qkv_rope_bf16_coop, h3_gate_adaln_bf16_exact_simd,");
-    println!("    h3_gate_adaln_quantize_int8, h3_quantize_bf16_int8_rows");
-    println!("  ANE boundary (evidence/ane.md):             ane_tile_handoff, ane_tile_merge");
+    println!("    h3_gate_adaln_quantize_int8, h3_quantize_bf16_int8_rows,");
+    println!("  paged_kv_write, paged_attention_decode");
+    println!("  paged attention (evidence/pytorch-mps.md):  paged_kv_write (in-place), paged_attention_decode");
+  println!("  ANE boundary (evidence/ane.md):             ane_tile_handoff, ane_tile_merge");
     println!();
     println!("Registered Rust correctness gates (`metalinfer-bench gate <name>`):");
     println!("  packed_residual_rmsnorm, causal_depthwise_conv, moe_slot_plan_m4,");
     println!("  multirow_gemv_bf16, multirow_gemv_qkv3, sample_gumbel_gpu,");
     println!("  sample_topkp_collect, xattn_verify, accept_len,");
     println!("  h3_gate_adaln_bf16, h3_qkv_rope_bf16,");
-    println!("  h3_gate_adaln_quantize_int8, h3_quantize_bf16_int8_rows");
+    println!("  h3_gate_adaln_quantize_int8, h3_quantize_bf16_int8_rows,");
+    println!("  paged_kv_write, paged_attention_decode");
     println!();
     println!("Registered Rust paired ABBA benches (`metalinfer-bench bench <name>`):");
     println!("  packed_residual_rmsnorm, multirow_gemv_qkv3");
@@ -105,6 +108,8 @@ fn gate(name: &str) -> Result<(), String> {
         "h3_qkv_rope_bf16" => gate_h3_qkv_rope_bf16(),
         "h3_gate_adaln_quantize_int8" => gate_h3_gate_adaln_quantize_int8(),
         "h3_quantize_bf16_int8_rows" => gate_h3_quantize_bf16_int8_rows(),
+        "paged_kv_write" => gate_paged_kv_write(),
+        "paged_attention_decode" => gate_paged_attention_decode(),
         other => Err(format!(
             "no gate for `{other}`. See evidence/*.md for each kernel's contract."
         )),
@@ -1314,6 +1319,135 @@ fn gate_h3_gate_adaln_quantize_int8() -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("GATE FAIL h3_gate_adaln_quantize_int8: max_gr={max_gr_err} max_dequant={max_dequant_err}"))
+    }
+}
+
+fn gate_paged_kv_write() -> Result<(), String> {
+    let num_tokens = 4usize;
+    let num_blocks = 8usize;
+    let block_size = 16usize;
+    let hkv = 4usize;
+    let d = 128usize;
+    let slots = vec![3i32, 19, -1, 111]; // block 0 off 3, block 1 off 3, skip, block 6 off 15
+
+    let k_b = bf16_bytes(&(0..num_tokens * hkv * d).map(|i| (((i * 7 + 1) % 79) as f32 - 39.0) * 0.05).collect::<Vec<_>>());
+    let v_b = bf16_bytes(&(0..num_tokens * hkv * d).map(|i| (((i * 11 + 3) % 83) as f32 - 41.0) * 0.05).collect::<Vec<_>>());
+    let cache_len = num_blocks * block_size * hkv * d;
+    let zeros = vec![0u16; cache_len];
+
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let k_t = upload_bf16(dev, &k_b, &[num_tokens, hkv, d]);
+    let v_t = upload_bf16(dev, &v_b, &[num_tokens, hkv, d]);
+    let slot_t = upload_i32(dev, &slots, &[num_tokens]);
+    // Allocate existing cache buffers and mutate them IN PLACE
+    let k_cache = upload_bf16(dev, &zeros, &[num_blocks, block_size, hkv, d]);
+    let v_cache = upload_bf16(dev, &zeros, &[num_blocks, block_size, hkv, d]);
+
+    let (spec, grid, tg) = specs::paged_kv_write(DType::BF16, num_tokens, num_blocks, block_size, hkv, d);
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(&mut stream, &spec, &[k_t, v_t, slot_t], &[k_cache.clone(), v_cache.clone()], grid, tg)
+        .map_err(|e| e.to_string())?;
+    stream.run();
+
+    let got_k = read_u16(&k_cache.buffer, cache_len);
+    let got_v = read_u16(&v_cache.buffer, cache_len);
+    for (tok, &slot) in slots.iter().enumerate() {
+        if slot < 0 { continue; }
+        let b = (slot as usize) / block_size;
+        let o = (slot as usize) % block_size;
+        for h in 0..hkv {
+            for j in 0..d {
+                let src = (tok * hkv + h) * d + j;
+                let dst = ((b * block_size + o) * hkv + h) * d + j;
+                if got_k[dst] != k_b[src] || got_v[dst] != v_b[src] {
+                    return Err(format!("GATE FAIL paged_kv_write mismatch at tok={tok} slot={slot}"));
+                }
+            }
+        }
+    }
+    println!("GATE PASS paged_kv_write, {num_tokens} tokens -> {num_blocks}x{block_size}x{hkv}x{d}, in-place bit-exact");
+    Ok(())
+}
+
+fn gate_paged_attention_decode() -> Result<(), String> {
+    let batch = 2usize;
+    let hq = 8usize;
+    let hkv = 2usize;
+    let d = 128usize;
+    let block_size = 16usize;
+    let num_blocks = 16usize;
+    let max_blocks = 8usize;
+    let ctx_lens = vec![37i32, 21];
+    let mut bt = vec![0i32; batch * max_blocks];
+    bt[0] = 5; bt[1] = 2; bt[2] = 9;
+    bt[max_blocks] = 11; bt[max_blocks + 1] = 3;
+    let scale = (d as f32).powf(-0.5);
+
+    let q_b = bf16_bytes(&(0..batch * hq * d).map(|i| (((i * 7 + 3) % 53) as f32 - 26.0) * 0.04).collect::<Vec<_>>());
+    let kc_b = bf16_bytes(&(0..num_blocks * block_size * hkv * d).map(|i| (((i * 13 + 5) % 61) as f32 - 30.0) * 0.03).collect::<Vec<_>>());
+    let vc_b = bf16_bytes(&(0..num_blocks * block_size * hkv * d).map(|i| (((i * 17 + 7) % 67) as f32 - 33.0) * 0.03).collect::<Vec<_>>());
+
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let q_t = upload_bf16(dev, &q_b, &[batch, hq, d]);
+    let kc_t = upload_bf16(dev, &kc_b, &[num_blocks, block_size, hkv, d]);
+    let vc_t = upload_bf16(dev, &vc_b, &[num_blocks, block_size, hkv, d]);
+    let bt_t = upload_i32(dev, &bt, &[batch, max_blocks]);
+    let cl_t = upload_i32(dev, &ctx_lens, &[batch]);
+    let sc_t = upload_f32(dev, &[scale], &[1]);
+    let out_t = Tensor::allocate(dev, &[batch, hq, d], DType::BF16).map_err(|e| e.to_string())?;
+
+    let (spec, grid, tg) = specs::paged_attention_decode(DType::BF16, batch, hq, hkv, d, block_size, max_blocks);
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(&mut stream, &spec, &[q_t, kc_t, vc_t, bt_t, cl_t, sc_t], std::slice::from_ref(&out_t), grid, tg)
+        .map_err(|e| e.to_string())?;
+    stream.run();
+
+    let got = read_u16(&out_t.buffer, batch * hq * d);
+    let mut max_abs = 0.0f32;
+    for b in 0..batch {
+        let cl = ctx_lens[b] as usize;
+        for h in 0..hq {
+            let hk = h / (hq / hkv);
+            let mut scores = Vec::with_capacity(cl);
+            let mut m = f32::NEG_INFINITY;
+            for t in 0..cl {
+                let pb = bt[b * max_blocks + t / block_size] as usize;
+                let bo = t % block_size;
+                let mut dot = 0.0f32;
+                for j in 0..d {
+                    let qv = bf16_to_f32(q_b[(b * hq + h) * d + j]) * scale;
+                    let kv = bf16_to_f32(kc_b[((pb * block_size + bo) * hkv + hk) * d + j]);
+                    dot += qv * kv;
+                }
+                m = m.max(dot);
+                scores.push(dot);
+            }
+            let mut l = 0.0f32;
+            let mut acc = vec![0.0f32; d];
+            for (t, &s) in scores.iter().enumerate() {
+                let w = (s - m).exp();
+                l += w;
+                let pb = bt[b * max_blocks + t / block_size] as usize;
+                let bo = t % block_size;
+                for j in 0..d {
+                    acc[j] += w * bf16_to_f32(vc_b[((pb * block_size + bo) * hkv + hk) * d + j]);
+                }
+            }
+            for j in 0..d {
+                let expected = acc[j] / l;
+                max_abs = max_abs.max((bf16_to_f32(got[(b * hq + h) * d + j]) - expected).abs());
+            }
+        }
+    }
+    if max_abs <= 1e-2 {
+        println!("GATE PASS paged_attention_decode, B={batch} Hq={hq} Hkv={hkv} D={d}, max_abs={max_abs:.6}");
+        Ok(())
+    } else {
+        Err(format!("GATE FAIL paged_attention_decode: max_abs={max_abs:.6}"))
     }
 }
 

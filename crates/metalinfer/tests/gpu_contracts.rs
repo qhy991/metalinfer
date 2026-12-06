@@ -913,3 +913,41 @@ fn dit_and_quant_kernels_compile() {
         launcher.compile(&spec, &inputs, &outputs).expect("compile h3_quantize_bf16_int8_rows");
     }
 }
+
+#[test]
+fn paged_attention_kernels_compile() {
+    use metalinfer::shapes::paged_attn as pa;
+    let launcher = Launcher::system_default().expect("Metal device");
+
+    {
+        let (spec, _, _) = specs::paged_kv_write(
+            DType::BF16, pa::BATCH, pa::NUM_BLOCKS, pa::BLOCK_SIZE, pa::HKV, pa::HEAD_DIM,
+        );
+        let inputs = [
+            alloc(&launcher, &[pa::BATCH, pa::HKV, pa::HEAD_DIM], DType::BF16),
+            alloc(&launcher, &[pa::BATCH, pa::HKV, pa::HEAD_DIM], DType::BF16),
+            alloc(&launcher, &[pa::BATCH], DType::I32),
+        ];
+        let outputs = [
+            alloc(&launcher, &[pa::NUM_BLOCKS, pa::BLOCK_SIZE, pa::HKV, pa::HEAD_DIM], DType::BF16),
+            alloc(&launcher, &[pa::NUM_BLOCKS, pa::BLOCK_SIZE, pa::HKV, pa::HEAD_DIM], DType::BF16),
+        ];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile paged_kv_write");
+    }
+
+    {
+        let (spec, _, _) = specs::paged_attention_decode(
+            DType::BF16, pa::BATCH, pa::HQ, pa::HKV, pa::HEAD_DIM, pa::BLOCK_SIZE, pa::MAX_BLOCKS_PER_SEQ,
+        );
+        let inputs = [
+            alloc(&launcher, &[pa::BATCH, pa::HQ, pa::HEAD_DIM], DType::BF16),
+            alloc(&launcher, &[pa::NUM_BLOCKS, pa::BLOCK_SIZE, pa::HKV, pa::HEAD_DIM], DType::BF16),
+            alloc(&launcher, &[pa::NUM_BLOCKS, pa::BLOCK_SIZE, pa::HKV, pa::HEAD_DIM], DType::BF16),
+            alloc(&launcher, &[pa::BATCH, pa::MAX_BLOCKS_PER_SEQ], DType::I32),
+            alloc(&launcher, &[pa::BATCH], DType::I32),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs = [alloc(&launcher, &[pa::BATCH, pa::HQ, pa::HEAD_DIM], DType::BF16)];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile paged_attention_decode");
+    }
+}

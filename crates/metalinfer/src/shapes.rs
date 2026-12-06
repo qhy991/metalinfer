@@ -220,3 +220,14 @@ pub mod minimax_h3 {
     /// Fixture sequence length for compile contracts and gates.
     pub const GATE_SEQ: usize = 16;
 }
+
+/// PagedAttention lane (in-place KV cache scatter & online-softmax GQA decode).
+pub mod paged_attn {
+    pub const BLOCK_SIZE: usize = 16;
+    pub const NUM_BLOCKS: usize = 64;
+    pub const MAX_BLOCKS_PER_SEQ: usize = 32;
+    pub const HQ: usize = 16;
+    pub const HKV: usize = 4;
+    pub const HEAD_DIM: usize = 128;
+    pub const BATCH: usize = 4;
+}
