@@ -1022,6 +1022,58 @@ def bench_h3_gate_adaln_quantize_int8(blocks: int) -> dict:
         inner=20,
     )
 
+
+def bench_paged_attention_decode(blocks: int) -> dict:
+    mx.random.seed(29)
+    bsz, hq, hkv, d, blk_sz, max_blks = 4, 32, 4, 128, 16, 128
+    ctx = max_blks * blk_sz  # 2048 tokens per sequence
+    num_phys = bsz * max_blks + 64
+    scale = d ** -0.5
+
+    q = mx.random.normal((bsz, hq, d), dtype=mx.bfloat16) * 0.2
+    k_cache = mx.random.normal((num_phys, blk_sz, hkv, d), dtype=mx.bfloat16) * 0.2
+    v_cache = mx.random.normal((num_phys, blk_sz, hkv, d), dtype=mx.bfloat16) * 0.2
+    # Deterministic non-contiguous block table across the physical pool
+    perm = [(i * 37 + 13) % num_phys for i in range(bsz * max_blks)]
+    block_table = mx.array(perm, dtype=mx.int32).reshape(bsz, max_blks)
+    context_lens = mx.array([ctx, ctx - 37, ctx - 113, ctx - 5], dtype=mx.int32)
+    pos = mx.arange(ctx, dtype=mx.int32)[None, None, None, :]
+    valid_mask = pos < context_lens[:, None, None, None]
+    mx.eval(q, k_cache, v_cache, block_table, context_lens, valid_mask)
+
+    def cand():
+        return mi.paged_attention_decode(
+            q, k_cache, v_cache, block_table, context_lens, scale=scale
+        )
+
+    def base():
+        # Strongest stock MLX baseline: gather paged blocks into contiguous KV + mx.fast.sdpa (native GQA)
+        kg = k_cache[block_table].reshape(bsz, ctx, hkv, d).transpose(0, 2, 1, 3)
+        vg = v_cache[block_table].reshape(bsz, ctx, hkv, d).transpose(0, 2, 1, 3)
+        return mx.fast.scaled_dot_product_attention(
+            q[:, :, None, :], kg, vg, scale=scale, mask=valid_mask
+        ).squeeze(2)
+
+    def parity() -> str:
+        c = cand()
+        b = base()
+        mx.eval(c, b)
+        diff = mx.max(mx.abs(c.astype(mx.float32) - b.astype(mx.float32))).item()
+        assert diff <= 2e-2, f"paged_attention_decode parity failed: max_abs={diff}"
+        return f"PASS (max_abs={diff:.6f})"
+
+    return _paired_abba(
+        name="paged_attention_decode_vs_mlx",
+        shape=f"B={bsz}, Hq={hq}, Hkv={hkv}, D={d}, block_size={blk_sz}, ctx={ctx}, BF16",
+        candidate_desc="metalinfer.paged_attention_decode (zero-copy direct block-table online-softmax GQA)",
+        baseline_desc="MLX stock (block_table KV gather + transpose + mx.fast.scaled_dot_product_attention)",
+        candidate_fn=cand,
+        baseline_fn=base,
+        parity_fn=parity,
+        blocks=blocks,
+        inner=12,
+    )
+
 BENCHMARKS: dict[str, Callable[[int], dict]] = {
     "packed_residual_rmsnorm": bench_packed_residual_rmsnorm,
     "multirow_gemv_qkv3": bench_multirow_gemv_qkv3,
@@ -1043,6 +1095,7 @@ BENCHMARKS: dict[str, Callable[[int], dict]] = {
     "gated_residual_layer_norm_modulate_4096": bench_gated_residual_layer_norm_modulate_4096,
     "h3_quantize_bf16_int8_rows": bench_h3_quantize_bf16_int8_rows,
     "h3_gate_adaln_quantize_int8": bench_h3_gate_adaln_quantize_int8,
+    "paged_attention_decode": bench_paged_attention_decode,
 }
 
 

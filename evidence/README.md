@@ -10,6 +10,7 @@ repo.
 | `ane.md` | apxinf, EngineTailor | ANE lane: tile exchange kernels, Core ML placement results, ANEForge comparisons |
 | `inkling2.md` | apxinf, EngineTailor | Inkling-2 decode, MoE `slot_m4`, verify attention, and Gumbel-Max sampling gates & receipts |
 | `minimax-h3.md` | EngineTailor (`h3-metal`) | MiniMax-H3 DiT fusion gates & paired vs-MLX receipts (`h3_qkv_rope_bf16`, `h3_gate_adaln_bf16`) + shader inventory |
+| `pytorch-mps.md` | MetalInfer (`metalinfer.torch`) | PyTorch MPS backend (`torch.mps.compile_shader`), true in-place `paged_kv_write`, `paged_attention_decode`, and 7 paired AB/BA vs-PyTorch-MPS receipts |
 
 ## Power receipts
 
