@@ -1278,3 +1278,59 @@ def h3_gate_adaln_quantize_int8(
         output_dtypes=[mx.bfloat16, mx.int8, mx.float32],
     )
     return gr, q, s
+
+
+def paged_attention_decode(
+    query: mx.array,
+    k_cache: mx.array,
+    v_cache: mx.array,
+    block_tables: mx.array,
+    context_lens: mx.array,
+    *,
+    scale: Optional[float] = None,
+) -> mx.array:
+    """8-SIMD-group online-softmax GQA PagedAttention decode (read-only KV cache).
+
+    Uses ``kernels/gpu/paged_attention_decode.metal``.
+    ``query``: ``[BATCH, HQ, HEAD_DIM]`` (BF16/F16/F32).
+    ``k_cache``, ``v_cache``: ``[NUM_BLOCKS, BLOCK_SIZE, HKV, HEAD_DIM]``.
+    ``block_tables``: ``[BATCH, MAX_BLOCKS_PER_SEQ]`` int32.
+    ``context_lens``: ``[BATCH]`` int32.
+    """
+    if query.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
+        raise ValueError(f"invalid shapes: query={query.shape}, k_cache={k_cache.shape}, v_cache={v_cache.shape}")
+    batch, hq, head_dim = query.shape
+    _, block_size, hkv, d_kv = k_cache.shape
+    if d_kv != head_dim or head_dim % 32 != 0 or hq % hkv != 0:
+        raise ValueError(f"incompatible heads/dim: HQ={hq}, HKV={hkv}, D={head_dim}")
+    max_blocks = block_tables.shape[1]
+    sc = (head_dim ** -0.5) if scale is None else scale
+    scale_arr = mx.array([sc], dtype=mx.float32)
+    kernel = compile_kernel(
+        "metalinfer_paged_attention_decode",
+        ("query", "k_cache", "v_cache", "block_tables", "context_lens", "scale"),
+        ("out",),
+        read_gpu_source("paged_attention_decode.metal"),
+    )
+    return kernel(
+        inputs=[
+            query,
+            k_cache,
+            v_cache,
+            block_tables.astype(mx.int32),
+            context_lens.astype(mx.int32),
+            scale_arr,
+        ],
+        template=[
+            ("T", query.dtype),
+            ("HQ", hq),
+            ("HKV", hkv),
+            ("HEAD_DIM", head_dim),
+            ("BLOCK_SIZE", block_size),
+            ("MAX_BLOCKS_PER_SEQ", max_blocks),
+        ],
+        grid=(256 * hq, batch, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(batch, hq, head_dim)],
+        output_dtypes=[query.dtype],
+    )[0]

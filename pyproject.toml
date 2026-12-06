@@ -5,14 +5,32 @@ build-backend = "hatchling.build"
 [project]
 name = "metalinfer"
 version = "0.1.0"
-description = "High-performance inference kernels for Apple Silicon GPU (Metal) & ANE — drop-in MLX & native Metal kernel library"
+description = "High-performance inference kernels for Apple Silicon GPU (Metal) & ANE — drop-in MLX, PyTorch MPS & native Rust Metal kernel library"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
-keywords = ["apple-silicon", "metal", "mlx", "llm", "inference", "kernels", "moe", "speculative-decoding"]
-dependencies = [
-    "mlx>=0.26.0",
+keywords = [
+    "apple-silicon",
+    "metal",
+    "mlx",
+    "pytorch",
+    "mps",
+    "paged-attention",
+    "llm",
+    "inference",
+    "kernels",
+    "moe",
+    "speculative-decoding",
 ]
+dependencies = []
+
+[project.optional-dependencies]
+mlx = ["mlx>=0.26.0"]
+torch = ["torch>=2.6.0"]
+all = ["mlx>=0.26.0", "torch>=2.6.0"]
+
+[dependency-groups]
+dev = ["mlx>=0.26.0", "torch>=2.6.0"]
 
 [project.urls]
 Homepage = "https://github.com/qhy991/metalinfer"
@@ -20,6 +38,7 @@ Repository = "https://github.com/qhy991/metalinfer"
 
 [project.scripts]
 metalinfer-bench-py = "metalinfer.bench:main"
+metalinfer-bench-torch = "metalinfer.bench_torch:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["python/metalinfer"]

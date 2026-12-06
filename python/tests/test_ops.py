@@ -412,5 +412,37 @@ class TestMetalInferOps(unittest.TestCase):
         self.assertLessEqual(float(mx.max(mx.abs(s - ref_s)).item()), 1e-5)
         self.assertLessEqual(int(mx.max(mx.abs(q.astype(mx.int32) - ref_q.astype(mx.int32))).item()), 1)
 
+    def test_paged_attention_decode_parity(self) -> None:
+        mx.random.seed(207)
+        batch, hq, hkv, d, block_size, num_blocks, max_blocks = 2, 16, 4, 128, 16, 32, 8
+        ctx_lens = [45, 29]
+        bt_list = [[5, 2, 19, 0, 0, 0, 0, 0], [11, 7, 0, 0, 0, 0, 0, 0]]
+        q = (mx.random.normal((batch, hq, d)) * 0.25).astype(mx.bfloat16)
+        kc = (mx.random.normal((num_blocks, block_size, hkv, d)) * 0.25).astype(mx.bfloat16)
+        vc = (mx.random.normal((num_blocks, block_size, hkv, d)) * 0.25).astype(mx.bfloat16)
+        bt = mx.array(bt_list, dtype=mx.int32)
+        cl = mx.array(ctx_lens, dtype=mx.int32)
+        scale = d ** -0.5
+        got = mi.paged_attention_decode(q, kc, vc, bt, cl, scale=scale)
+        mx.eval(got)
+        # Reference per sequence
+        refs = []
+        gqa = hq // hkv
+        for b in range(batch):
+            L = ctx_lens[b]
+            blks = [bt_list[b][t // block_size] for t in range(L)]
+            offs = [t % block_size for t in range(L)]
+            kb = kc[mx.array(blks), mx.array(offs)].astype(mx.float32)  # [L, HKV, D]
+            vb = vc[mx.array(blks), mx.array(offs)].astype(mx.float32)
+            kb = mx.repeat(kb, gqa, axis=1).transpose(1, 0, 2)  # [HQ, L, D]
+            vb = mx.repeat(vb, gqa, axis=1).transpose(1, 0, 2)
+            qb = q[b].astype(mx.float32)[:, None, :] * scale  # [HQ, 1, D]
+            w = mx.softmax(mx.matmul(qb, kb.transpose(0, 2, 1)), axis=-1)
+            refs.append(mx.matmul(w, vb).squeeze(1).astype(mx.bfloat16))
+        ref = mx.stack(refs, axis=0)
+        mx.eval(ref)
+        diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
+        self.assertLessEqual(diff, 2e-2)
+
 if __name__ == "__main__":
     unittest.main()
