@@ -28,13 +28,13 @@ jobs:
           with zipfile.ZipFile(whl) as zf:
               names = zf.namelist()
               gpu = [n for n in names if n.startswith("metalinfer/_kernels/gpu/") and n.endswith(".metal")]
-              assert len(gpu) >= 80, f"expected >=80 bundled GPU shaders, got {len(gpu)}"
+              assert len(gpu) >= 85, f"expected >=80 bundled GPU shaders, got {len(gpu)}"
               assert "metalinfer/NOTICE" in names
               print(f"Wheel OK: {whl} ({len(gpu)} GPU shaders bundled)")
           '
 
   apple-silicon:
-    name: Apple Silicon Rust Compile & MLX Parity
+    name: Apple Silicon Rust Compile, MLX & PyTorch MPS Parity
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -48,5 +48,5 @@ jobs:
         run: |
           cargo build --release -p metalinfer-bench
           target/release/metalinfer-bench list
-      - name: Python MLX parity tests
+      - name: Python MLX + PyTorch MPS parity tests
         run: uv run python -m unittest discover -s python/tests -v

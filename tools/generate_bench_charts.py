@@ -76,6 +76,7 @@ def render_vs_mlx_svg(theme_name: str) -> str:
         ("layer_norm_modulate_4096_vs_mlx", "layer_norm_modulate_4096", "T=1K, D=4096 BF16 · LayerNorm+AdaLN"),
         ("gated_residual_layer_norm_modulate_4096_vs_mlx", "gated_res_ln_mod_4096", "T=1K, D=4096 BF16 · TanhGate+LN+AdaLN"),
         ("xattn_verify_vs_mlx", "xattn_verify", "ctx=4K, R=4, Hq=32 · Banded verify SDPA"),
+        ("paged_attention_decode_vs_mlx", "paged_attention_decode", "B=4, Hq=32, Hkv=4, ctx=2K · Direct block-table"),
         ("multirow_gemv_qkv3_vs_mlx", "multirow_gemv_qkv3", "R=4, 2048→6144 BF16 · 3-way QKV"),
         ("sample_topkp_vs_mlx", "sample_topkp", "R=4, V=131K, top_p=0.95 · Sparse nucleus"),
         ("moe_slot_m4_qmv_swiglu_vs_mlx", "moe_slot_m4_qmv_swiglu", "R=6, E=64, NVFP4 · Fused MoE + SwiGLU"),
@@ -255,6 +256,79 @@ def render_vs_omlx_svg(theme_name: str) -> str:
     return "\n".join(lines)
 
 
+
+def render_vs_torch_mps_svg(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    rows_spec = [
+        ("h3_gate_adaln_quantize_int8_vs_torch_mps", "h3_gate_adaln_quantize_int8", "R=1K, W=3072 BF16→INT8 · Gate+AdaLN+Quant"),
+        ("h3_qkv_rope_bf16_vs_torch_mps", "h3_qkv_rope_bf16", "SEQ=1K, H=24, D=128 BF16 · Coop QKV+RoPE"),
+        ("gdn_fused_prep_vs_torch_mps", "gdn_fused_prep", "T=512, C=6144 BF16 · Conv+SiLU+Split+L2Norm"),
+        ("h3_quantize_bf16_int8_rows_vs_torch_mps", "h3_quantize_bf16_int8_rows", "R=1K, W=3072 BF16→INT8 · Dynamic quant"),
+        ("attn_res_vs_torch_mps", "attn_res", "R=256, NS=3, Q=2, H=2048 · Softmax mix"),
+        ("paged_kv_write_vs_torch_mps", "paged_kv_write (in-place)", "T=64, 512×16 pool BF16 · Zero-copy scatter"),
+        ("paged_attention_decode_vs_torch_mps", "paged_attention_decode", "B=4, Hq=32, Hkv=4, ctx=2K · Direct block-table"),
+    ]
+    rows = []
+    torch_vers = set()
+    dev_name = ""
+    arch = ""
+    for key, label, desc in rows_spec:
+        r = _load_receipt(key)
+        torch_vers.add(r["torch_version"])
+        dev_name = r["device"]
+        arch = r["architecture"]
+        c_med = r["candidate_stats"]["median_us"]
+        b_med = r["baseline_stats"]["median_us"]
+        speedup = b_med / c_med
+        rows.append((label, desc, c_med, b_med, speedup, r["wins"], r["blocks"]))
+
+    vers_sorted = sorted(torch_vers)
+    ver_label = vers_sorted[0] if len(vers_sorted) == 1 else f"{vers_sorted[0]}–{vers_sorted[-1]}"
+
+    row_h = 46
+    top_y = 104
+    bottom_y = top_y + 12 + len(rows) * row_h
+    w, h = 760, bottom_y + 52
+    left = 244
+    bar_max_w = 276
+    max_x = 22.0
+
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" fill="none" role="img" aria-label="MetalInfer vs PyTorch MPS {ver_label} kernel speedup">',
+        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{t["bg"]}" stroke="{t["card_border"]}"/>',
+        f'  <text x="24" y="38" font-family="{FONT}" font-size="18" font-weight="700" fill="{t["title"]}">Isolated Kernel Speedup vs. Stock PyTorch MPS {ver_label}</text>',
+        f'  <text x="24" y="59" font-family="{FONT}" font-size="12" fill="{t["subtitle"]}">{dev_name} ({arch}) · 40-block paired AB/BA medians · Same kernels/gpu/*.metal MSL via torch.mps.compile_shader</text>',
+        f'  <rect x="24" y="74" width="12" height="10" rx="2.5" fill="{t["cand"]}"/>',
+        f'  <text x="42" y="83" font-family="{FONT}" font-size="11" font-weight="600" fill="{t["label"]}">MetalInfer (metalinfer.torch)</text>',
+        f'  <line x1="226" y1="79" x2="246" y2="79" stroke="{t["axis"]}" stroke-width="1.5" stroke-dasharray="3 2"/>',
+        f'  <text x="252" y="83" font-family="{FONT}" font-size="11" fill="{t["sublabel"]}">1.0× Stock PyTorch MPS baseline</text>',
+    ]
+
+    for tick in (0, 1, 5, 10, 15, 20):
+        tx = left + (tick / max_x) * bar_max_w
+        dash = ' stroke-dasharray="4 3"' if tick == 1 else ""
+        stroke = t["axis"] if tick in (0, 1) else t["grid"]
+        lines.append(f'  <line x1="{tx:.1f}" y1="{top_y}" x2="{tx:.1f}" y2="{bottom_y}" stroke="{stroke}" stroke-width="1"{dash}/>')
+        if tick in (1, 5, 10, 15, 20):
+            lines.append(f'  <text x="{tx:.1f}" y="{bottom_y + 18}" text-anchor="middle" font-family="{MONO}" font-size="10.5" fill="{t["sublabel"]}">{tick}×</text>')
+
+    for idx, (label, desc, c_med, b_med, speedup, wins, blocks) in enumerate(rows):
+        y = top_y + 12 + idx * row_h
+        bar_w = max(8.0, min(bar_max_w, (speedup / max_x) * bar_max_w))
+        lines.append(f'  <text x="24" y="{y + 15}" font-family="{MONO}" font-size="11.5" font-weight="600" fill="{t["label"]}">{label}</text>')
+        lines.append(f'  <text x="24" y="{y + 31}" font-family="{FONT}" font-size="10" fill="{t["sublabel"]}">{desc}</text>')
+        lines.append(f'  <rect x="{left}" y="{y + 6}" width="{bar_w:.1f}" height="22" rx="4.5" fill="{t["cand"]}"/>')
+        bx = left + bar_w + 8
+        lines.append(f'  <rect x="{bx:.1f}" y="{y + 7}" width="54" height="20" rx="10" fill="{t["badge_bg"]}" stroke="{t["badge_border"]}"/>')
+        lines.append(f'  <text x="{bx + 27:.1f}" y="{y + 20.5}" text-anchor="middle" font-family="{MONO}" font-size="10.5" font-weight="700" fill="{t["cand_text"]}">{speedup:.2f}×</text>')
+        lines.append(f'  <text x="{w - 22}" y="{y + 20.5}" text-anchor="end" font-family="{MONO}" font-size="10.5" fill="{t["sublabel"]}">{c_med:.1f} vs {b_med:.1f} µs ({wins}/{blocks})</text>')
+
+    lines.append(
+        f'  <text x="24" y="{h - 14}" font-family="{FONT}" font-size="10" fill="{t["sublabel"]}">All 7/7 ops win 40/40 paired AB/BA blocks under exclusive GPU locks · Parity verified before timing · evidence/receipts/*_vs_torch_mps.json</text>'
+    )
+    lines.append("</svg>\n")
+    return "\n".join(lines)
+
 def main() -> int:
     ASSETS.mkdir(parents=True, exist_ok=True)
     for theme in ("light", "dark"):
@@ -264,6 +338,9 @@ def main() -> int:
         p2 = ASSETS / f"bench-vs-omlx-{theme}.svg"
         p2.write_text(render_vs_omlx_svg(theme), encoding="utf-8")
         print("wrote", p2)
+        p3 = ASSETS / f"bench-vs-torch-mps-{theme}.svg"
+        p3.write_text(render_vs_torch_mps_svg(theme), encoding="utf-8")
+        print("wrote", p3)
     return 0
 
 
