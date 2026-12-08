@@ -94,6 +94,22 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | `h3_quantize_bf16_int8_rows.metal` | h3-metal (MiniMax-H3) | Dynamic per-row symmetric BF16 → INT8 quantizer with SIMD max-abs reduction |
 | `paged_kv_write.metal` | this repo | True in-place PagedAttention KV-cache scatter (`slot_mapping` -> physical pages; Rust Native & PyTorch MPS) |
 | `paged_attention_decode.metal` | this repo | 8-SIMD-group online-softmax GQA PagedAttention decode (Rust Native, PyTorch MPS & MLX) |
+| `hyper_norm.metal` | hybrid-moe (Qwen4) | Grouped N-stream Hyper-Connection RMSNorm with FP32 scale, matching MLX v0.32.4 reduction order |
+| `hyper_down_act.metal` | hybrid-moe (Qwen4) | Fused concatenated `[down; inject]` GEMV + contract-off BF16 `silu(v/C)` and `2*sigmoid(v/C)` epilogue |
+| `hyper_up_mix.metal` | hybrid-moe (Qwen4) | Fused Hyper-Connection up-projection + `sigmoid(up) * normed` sequential 4-stream mean |
+| `moe_router_softmax_topk.metal` | hybrid-moe (Qwen4) | Single-token MoE router FP32 softmax + descending top-k expert selection and renormalization |
+| `mxfp8_gather_gate_up_swiglu.metal` | hybrid-moe (Qwen4) | Fused MXFP8 (group-32 shared exponent) gathered `gate+up` GEMV with SwiGLU activation epilogue |
+| `mxfp8_down_shared_combine.metal` | hybrid-moe (Qwen4) | Fused MXFP8 routed-expert down-projection + weighted combine with gated shared expert |
+| `gdn_decode_step.metal` | hybrid-moe (Qwen4) | Single-launch Gated-Delta-Net decode step (conv1d state update, Q/K norm, FP32 recurrence, gated RMSNorm) |
+| `gated_delta_pipelined_16.metal` | hybrid-moe (Qwen4) | 16-lane pipelined Gated-Delta-Net prefill recurrence kernel |
+| `qsa_indexer_scores.metal` | hybrid-moe (Qwen4) | Prefill sparse-attention indexer scorer with exact BF16->FP32 MMA reduction order |
+| `qsa_prep_qk.metal` | hybrid-moe (Qwen4) | Single-token QSA Q/K norm + MRoPE preparation |
+| `qsa_decode_index_score.metal` | hybrid-moe (Qwen4) | Single-token QSA block-index dot-product scorer |
+| `qsa_decode_select_mask.metal` | hybrid-moe (Qwen4) | Single-token QSA 4-banked tight radix top-k block selection & mask builder |
+| `qsa_dense_sdpa_pass1.metal` | hybrid-moe (Qwen4) | QSA Pass-1 dense split-K SDPA partial accumulator |
+| `qsa_masked_sdpa_pass1.metal` | hybrid-moe (Qwen4) | QSA Pass-1 block-masked split-K SDPA partial accumulator |
+| `qsa_sdpa_pass2_gate.metal` | hybrid-moe (Qwen4) | QSA Pass-2 split-K merge with exact `sigmoid(gate) * output` epilogue |
+| `lmhead_screen_gather.metal` | hybrid-moe (Qwen4) | Exact BF16 survivor gather/recheck stage for certified Q8 `lm_head` argmax screen |
 
 ## NAX full attention
 

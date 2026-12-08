@@ -2276,3 +2276,121 @@ pub fn paged_attention_decode(
     }];
     (spec, [256 * hq, batch, 1], [256, 1, 1])
 }
+
+/// Grouped N-stream Hyper-Connection RMSNorm matching MLX v0.32.4 reduction order.
+pub fn hyper_norm(groups: usize, width: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("hyper_norm", gpu_body!("hyper_norm.metal"))
+        .with_exactness(crate::ExactnessClass::BitExactMlx)
+        .with_fp_contract_off();
+    spec.inputs = vec!["x".into(), "w".into(), "eps".into()];
+    spec.templates = vec![
+        ("GROUPS", TemplateArg::Int(groups as i32)),
+        ("WIDTH", TemplateArg::Int(width as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, 1, groups * width],
+        dtype: DType::BF16,
+    }];
+    spec.qualified_architectures = &["applegpu_g17d"];
+    (spec, [512 * groups, 1, 1], [512, 1, 1])
+}
+
+/// Fused concatenated `[down; inject]` Hyper-Connection GEMV + contract-off BF16 epilogue.
+pub fn hyper_down_act(
+    in_dim: usize,
+    out_rows: usize,
+    groups: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("hyper_down_act", gpu_body!("hyper_down_act.metal"))
+        .with_exactness(crate::ExactnessClass::BitExactMlx)
+        .with_fp_contract_off();
+    spec.inputs = vec!["normed".into(), "w".into()];
+    spec.templates = vec![
+        ("IN_DIM", TemplateArg::Int(in_dim as i32)),
+        ("OUT_ROWS", TemplateArg::Int(out_rows as i32)),
+        ("GROUPS", TemplateArg::Int(groups as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![1, 1, out_rows],
+        dtype: DType::BF16,
+    }];
+    spec.qualified_architectures = &["applegpu_g17d"];
+    (spec, [32 * out_rows, 1, 1], [256, 1, 1])
+}
+
+/// Fused Hyper-Connection up-projection + sequential N-stream BF16 mean mix.
+pub fn hyper_up_mix(
+    mid_dim: usize,
+    groups: usize,
+    width: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("hyper_up_mix", gpu_body!("hyper_up_mix.metal"))
+        .with_exactness(crate::ExactnessClass::BitExactMlx)
+        .with_fp_contract_off();
+    spec.inputs = vec!["act".into(), "w_up".into(), "normed".into()];
+    spec.templates = vec![
+        ("MID_DIM", TemplateArg::Int(mid_dim as i32)),
+        ("GROUPS", TemplateArg::Int(groups as i32)),
+        ("WIDTH", TemplateArg::Int(width as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "mixed".into(),
+        shape: vec![1, 1, width],
+        dtype: DType::BF16,
+    }];
+    spec.qualified_architectures = &["applegpu_g17d"];
+    (spec, [width, 1, 1], [width.min(256), 1, 1])
+}
+
+/// Single-token MoE router FP32 softmax + descending top-k expert selection.
+pub fn moe_router_softmax_topk(
+    num_experts: usize,
+    top_k: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new(
+        "moe_router_softmax_topk",
+        gpu_body!("moe_router_softmax_topk.metal"),
+    )
+    .with_exactness(crate::ExactnessClass::BitExactMlx)
+    .with_fp_contract_off();
+    spec.inputs = vec!["logits".into()];
+    spec.templates = vec![
+        ("NUM_EXPERTS", TemplateArg::Int(num_experts as i32)),
+        ("TOP_K", TemplateArg::Int(top_k as i32)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec {
+            name: "indices".into(),
+            shape: vec![1, top_k],
+            dtype: DType::U32,
+        },
+        OutputSpec {
+            name: "weights".into(),
+            shape: vec![1, top_k],
+            dtype: DType::BF16,
+        },
+    ];
+    spec.qualified_architectures = &["applegpu_g17d"];
+    (spec, [256, 1, 1], [256, 1, 1])
+}
+
+/// Prefill sparse-attention indexer scorer matching exact BF16->FP32 MMA reduction order.
+pub fn qsa_indexer_scores(
+    q_rows: usize,
+    k_rows: usize,
+    head_dim: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new("qsa_indexer_scores", gpu_body!("qsa_indexer_scores.metal"))
+        .with_exactness(crate::ExactnessClass::BitExactMlx);
+    spec.inputs = vec!["q".into(), "k".into(), "weights".into()];
+    spec.templates = vec![("HEAD_DIM", TemplateArg::Int(head_dim as i32))];
+    spec.output_shapes = vec![OutputSpec {
+        name: "scores".into(),
+        shape: vec![1, q_rows, k_rows],
+        dtype: DType::F32,
+    }];
+    spec.qualified_architectures = &["applegpu_g17d"];
+    (spec, [k_rows, q_rows, 1], [256, 1, 1])
+}

@@ -19,7 +19,7 @@ pub use device::{Architecture, Device, Stream};
 pub use dtype::DType;
 pub use error::{Error, Result};
 pub use launcher::{Launch, Launcher, Tensor};
-pub use spec::{KernelSpec, OutputSpec, TemplateArg};
+pub use spec::{ExactnessClass, KernelSpec, MlxKernelDescriptor, OutputSpec, TemplateArg};
 pub use tensor::row_major_strides;
 
 pub mod shapes;

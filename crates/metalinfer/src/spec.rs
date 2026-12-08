@@ -1,5 +1,41 @@
 use crate::DType;
 
+/// Numerical equivalence contract of a kernel against its stock MLX reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExactnessClass {
+    /// No explicit contract declared yet.
+    Unspecified,
+    /// Bit-identical to stock MLX on its qualified architectures (same reduction
+    /// order and `#pragma clang fp contract(off)` where required).
+    BitExactMlx,
+    /// Numerically faithful FP32-accumulated reordering (may differ by <= 1 ULP).
+    ReorderedFp32,
+    /// Quantized or decision-changing fast path (requires opt-in or certified fallback).
+    Quantized,
+}
+
+/// Zero-copy descriptor bridging a [`KernelSpec`] directly into an MLX
+/// `fast::metal_kernel` host (such as `apxinf-mlx::MetalKernel`) without
+/// duplicating `.metal` sources or launch geometry across repositories.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MlxKernelDescriptor {
+    pub name: String,
+    pub source: String,
+    pub header: String,
+    pub input_names: Vec<String>,
+    pub output_names: Vec<String>,
+    pub output_shapes: Vec<Vec<usize>>,
+    pub output_dtypes: Vec<DType>,
+    pub templates: Vec<(&'static str, TemplateArg)>,
+    pub grid: [usize; 3],
+    pub threadgroup: [usize; 3],
+    pub row_contiguous: bool,
+    pub atomic_outputs: bool,
+    pub init_value: Option<f32>,
+    pub exactness: ExactnessClass,
+    pub fp_contract_off: bool,
+}
+
 /// Compile-time argument of a custom Metal kernel template.
 ///
 /// The MSL `template<typename InT, int C, bool Flag>` header is built from
@@ -47,6 +83,11 @@ pub struct KernelSpec {
     /// Architectures this kernel has a paired receipt on. Empty means the
     /// kernel is architecture agnostic.
     pub qualified_architectures: &'static [&'static str],
+    /// Declared numerical equivalence contract against stock MLX.
+    pub exactness: ExactnessClass,
+    /// True when the MSL enforces `#pragma clang fp contract(off)` to match
+    /// stock reduction/rounding bit-for-bit.
+    pub fp_contract_off: bool,
 }
 
 impl KernelSpec {
@@ -62,6 +103,8 @@ impl KernelSpec {
             atomic_outputs: false,
             init_value: None,
             qualified_architectures: &[],
+            exactness: ExactnessClass::Unspecified,
+            fp_contract_off: false,
         }
     }
 
@@ -83,5 +126,67 @@ impl KernelSpec {
     pub fn with_init_value(mut self, value: f32) -> Self {
         self.init_value = Some(value);
         self
+    }
+
+    pub fn with_exactness(mut self, exactness: ExactnessClass) -> Self {
+        self.exactness = exactness;
+        self
+    }
+
+    pub fn with_fp_contract_off(mut self) -> Self {
+        self.fp_contract_off = true;
+        self
+    }
+
+    /// Export this kernel spec and its launch geometry into an
+    /// [`MlxKernelDescriptor`] consumable by `apxinf-mlx::MetalKernel` or MLX Python.
+    pub fn to_mlx_descriptor(
+        &self,
+        grid: [usize; 3],
+        threadgroup: [usize; 3],
+    ) -> MlxKernelDescriptor {
+        MlxKernelDescriptor {
+            name: self.name.clone(),
+            source: self.source.clone(),
+            header: self.header.clone(),
+            input_names: self.inputs.clone(),
+            output_names: self.output_shapes.iter().map(|o| o.name.clone()).collect(),
+            output_shapes: self.output_shapes.iter().map(|o| o.shape.clone()).collect(),
+            output_dtypes: self.output_shapes.iter().map(|o| o.dtype).collect(),
+            templates: self.templates.clone(),
+            grid,
+            threadgroup,
+            row_contiguous: self.row_contiguous,
+            atomic_outputs: self.atomic_outputs,
+            init_value: self.init_value,
+            exactness: self.exactness,
+            fp_contract_off: self.fp_contract_off,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mlx_descriptor_preserves_exactness_and_bindings() {
+        let mut spec = KernelSpec::new("demo_kernel", "// body")
+            .with_exactness(ExactnessClass::BitExactMlx)
+            .with_fp_contract_off();
+        spec.inputs = vec!["x".into(), "w".into()];
+        spec.output_shapes = vec![OutputSpec {
+            name: "out".into(),
+            shape: vec![1, 4, 2048],
+            dtype: DType::BF16,
+        }];
+        let desc = spec.to_mlx_descriptor([2048, 1, 1], [256, 1, 1]);
+        assert_eq!(desc.name, "demo_kernel");
+        assert_eq!(desc.input_names, vec!["x", "w"]);
+        assert_eq!(desc.output_names, vec!["out"]);
+        assert_eq!(desc.output_shapes, vec![vec![1, 4, 2048]]);
+        assert_eq!(desc.output_dtypes, vec![DType::BF16]);
+        assert_eq!(desc.exactness, ExactnessClass::BitExactMlx);
+        assert!(desc.fp_contract_off);
     }
 }
