@@ -212,6 +212,15 @@ Copyright 2026 Haiyan Qin. MIT. tools/power.py keeps the sampler contract
 coverage floor); tools/power_bench.py adds the lock discipline and the
 metalinfer-power.v1 receipt.
 
+
+The Qwen4 lane added on 2026-12-10 the bfloat math overloads to
+kernels/include/mlx_preamble.h: MLX 0.32.5
+mlx/backend/metal/kernels/bf16_math.h inlined after its `#pragma once`,
+with the two conversion functions of MLX's bf16.h that its simd half
+calls. Without them the Qwen4 headers that take a `bfloat16_t`
+argument to `metal::abs`, `metal::max` or `metal::precise::exp` do not
+compile outside MLX's implicit preamble. Copyright (c) 2023 Apple Inc.
+MIT License.
 The general-lane compilation repairs on 2026-12-04 added
 kernels/include/mlx_complex.h, an inlining of MLX 0.32.4
 mlx/backend/metal/kernels/complex.h (with its quoted bf16.h dependency

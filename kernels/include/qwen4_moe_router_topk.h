@@ -121,37 +121,4 @@ struct apxinf_router_topk<bfloat16_t, NE> {
     }
     apxinf_router_topk_store<bfloat16_t, K>(sel_p, sel_i, lane, indices, scores);
   }
-
-  template <int K>
-  static METAL_FUNC void write_fused(
-      const device bfloat16_t* logits, uint lane, threadgroup uint* tg_rhs,
-      device uint32_t* indices, device bfloat16_t* scores, bool write_global) {
-    uint key[PER];
-    keys(logits, lane, key);
-    uint head[3];
-    top3(key, 0xffffffffu, head);
-    int left = 3;
-    float sel_p[K];
-    uint sel_i[K];
-    for (int j = 0; j < K; ++j) {
-      const uint sel = step(key, head, left);
-      sel_p[j] = sel == 0u ? -INFINITY : as_type<float>(((sel >> 16) - 1u) << 16);
-      sel_i[j] = sel == 0u ? uint(NE) : (sel & 0xffffu);
-    }
-    if (lane == 0u) {
-      for (uint j = 0; j < K; ++j) {
-        tg_rhs[j] = sel_i[j];
-      }
-      if (write_global) {
-        float total = 0.0f;
-        for (uint j = 0; j < K; ++j) {
-          total += sel_p[j];
-        }
-        for (uint j = 0; j < K; ++j) {
-          indices[j] = sel_i[j];
-          scores[j] = bfloat16_t(metal::precise::divide(sel_p[j], total));
-        }
-      }
-    }
-  }
 };
