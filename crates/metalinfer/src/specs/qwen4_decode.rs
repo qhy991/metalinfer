@@ -1,4 +1,8 @@
 //! Qwen4 decode-lane spec builders.
+//!
+//! Both specs set `qualified_architectures = ["applegpu_g17d"]`, the
+//! architecture EngineTailor's qwen4 gate verified the Qwen4 model on. There is
+//! no paired metalinfer receipt for them.
 
 use crate::{DType, ExactnessClass, KernelSpec, OutputSpec, TemplateArg};
 

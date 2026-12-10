@@ -14,6 +14,10 @@
 //!
 //! A [`KernelSpec`] names its inputs but not their shapes, so each doc comment
 //! states the tensor the caller has to bind.
+//!
+//! Every spec sets `qualified_architectures = ["applegpu_g17d"]`, the
+//! architecture EngineTailor's qwen4 gate verified this family on. There is no
+//! paired metalinfer receipt for it.
 
 use crate::{DType, ExactnessClass, KernelSpec, OutputSpec, TemplateArg};
 

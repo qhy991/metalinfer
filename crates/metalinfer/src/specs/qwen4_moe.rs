@@ -4,6 +4,10 @@
 //! Geometry is an argument. The Qwen4 values come from [`crate::shapes::qwen4`]
 //! at the call site; `NSG`, `RPS`, `GS` and the buffer offsets are dispatch
 //! choices rather than checkpoint pins.
+//!
+//! Every spec sets `qualified_architectures = ["applegpu_g17d"]`, the
+//! architecture EngineTailor's qwen4 gate verified this family on. There is no
+//! paired metalinfer receipt for it.
 
 use crate::{DType, ExactnessClass, KernelSpec, OutputSpec, TemplateArg};
 

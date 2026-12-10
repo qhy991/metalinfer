@@ -116,6 +116,22 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | `qsa_masked_sdpa_pass1.metal` | EngineTailor qwen4 engine | Two-pass block-masked SDPA partial accumulator, ballot skipping |
 | `qsa_sdpa_pass2_gate.metal` | EngineTailor qwen4 engine | Two-pass merge with exact BF16 `sigmoid(gate) * output` epilogue |
 
+## Qwen4 lane
+
+The `hc_mega_*`, `mxfp8_*`, `qsa_*`, `gdn_decode_step` and
+`gated_delta_pipelined_16` bodies are the Qwen4-35B-A3B-FP8 set.
+`tools/extract_qwen4_engine.py` regenerates them and `kernels/include/qwen4_*.h`
+from the engine and ApxInf revisions `NOTICE` names. Their specs set
+`qualified_architectures = ["applegpu_g17d"]` on the strength of EngineTailor's
+qwen4 gate on an Apple M5 Ultra, not a paired metalinfer receipt: there is no
+Qwen4 receipt in `evidence/receipts/`.
+
+Most of them take a `bfloat16_t` argument to `metal::abs`, `metal::max` or
+`metal::precise::exp`. MLX supplies those overloads to every custom kernel
+through `bf16_math.h`, so their specs include `kernels/include/mlx_preamble.h`.
+That header is for the Rust launcher only; a host that runs through MLX
+already has the overloads.
+
 ## NAX full attention
 
 `nax_full_attention` is header-only. There is no `nax_full_attention.metal`.

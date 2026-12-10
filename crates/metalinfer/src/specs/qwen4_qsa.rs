@@ -35,7 +35,8 @@ pub const SELECT_THREADS: usize = 1024;
 /// Largest block count per thread `qsa_decode_select_mask` accepts.
 pub const SELECT_MAX_PER_THREAD: usize = 32;
 
-/// Architectures with a paired receipt for this family.
+/// The architecture the engine verified these bodies on. No paired
+/// metalinfer receipt exists for this family.
 const QUALIFIED: &[&str] = &["applegpu_g17d"];
 
 /// `qsa_prep_qk`: the q/k RMS norms and half-split MRoPE of `rows` projected rows.
