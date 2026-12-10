@@ -1,3 +1,4 @@
+
     constexpr int PT = D / 32;
     constexpr int HPT = 1;
     constexpr int STRIDE = BLOCKS;

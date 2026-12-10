@@ -1,3 +1,4 @@
+
     constexpr int SIMD_SIZE = 32;
     constexpr int VALUES_PER_THREAD = 8;
     constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;
@@ -14,18 +15,16 @@
     const size_t in_vec_size_w = size_t(K);
     const size_t in_vec_size_g = size_t(K / 32);
 
-    const size_t expert_w_off = expert * (size_t(NI) * in_vec_size_w);
-    const size_t expert_s_off = expert * (size_t(NI) * in_vec_size_g);
+    const size_t expert_w_off = expert * (size_t(2 * NI) * in_vec_size_w);
+    const size_t expert_s_off = expert * (size_t(2 * NI) * in_vec_size_g);
 
-    const device uint8_t* wg = (const device uint8_t*)w_gate
+    const device uint8_t* wg = (const device uint8_t*)w
         + expert_w_off + size_t(out_row) * in_vec_size_w + simd_lid * 8;
-    const device uint8_t* wu = (const device uint8_t*)w_up
-        + expert_w_off + size_t(out_row) * in_vec_size_w + simd_lid * 8;
+    const device uint8_t* wu = wg + size_t(NI) * in_vec_size_w;
 
-    const device uint8_t* sg = s_gate
+    const device uint8_t* sg = scales
         + expert_s_off + size_t(out_row) * in_vec_size_g + (simd_lid / SCALE_STEP_PER_THREAD);
-    const device uint8_t* su = s_up
-        + expert_s_off + size_t(out_row) * in_vec_size_g + (simd_lid / SCALE_STEP_PER_THREAD);
+    const device uint8_t* su = sg + size_t(NI) * in_vec_size_g;
 
     const device bfloat16_t* xp = x + simd_lid * VALUES_PER_THREAD;
 

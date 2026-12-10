@@ -3,6 +3,9 @@
 // namespace; this header supplies the three identifiers general-lane bodies
 // reference but that metal_stdlib alone does not define.
 
+#ifndef METALINFER_MLX_PREAMBLE_H
+#define METALINFER_MLX_PREAMBLE_H
+
 // mlx/include/mlx/backend/metal/kernels/bf16.h
 typedef bfloat bfloat16_t;
 
@@ -10,3 +13,5 @@ typedef bfloat bfloat16_t;
 typedef half float16_t;
 
 #define MLX_MTL_PRAGMA_UNROLL _Pragma("clang loop unroll(full)")
+
+#endif

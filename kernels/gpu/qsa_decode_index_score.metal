@@ -1,3 +1,4 @@
+
     constexpr int N_READS = 4;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -27,14 +28,25 @@
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     {
-        const float pos = float(pos_id[0]);
+        const int axis = POS_NDIM == 3 ? int(position_selector[lane]) : 0;
+        const float pos = float(pos_id[axis]);
         const float angle = pos * float(inv_freq[lane]);
-        const float c = metal::cos(angle);
-        const float s = metal::sin(angle);
-        const float xv = float(q_norm[sg][lane]);
-        const float xp = float(q_norm[sg][lane + 32]);
-        q_rot[sg][lane] = float(bfloat16_t(xv * c - xp * s));
-        q_rot[sg][lane + 32] = float(bfloat16_t(xp * c + xv * s));
+        if (rope_scale[0] != 1.0f) {
+#pragma clang fp contract(off)
+            const bfloat16_t c = bfloat16_t(metal::precise::cos(angle) * rope_scale[0]);
+            const bfloat16_t s = bfloat16_t(metal::precise::sin(angle) * rope_scale[0]);
+            const bfloat16_t xv = q_norm[sg][lane];
+            const bfloat16_t xp = q_norm[sg][lane + 32];
+            q_rot[sg][lane] = float(xv * c + (-xp) * s);
+            q_rot[sg][lane + 32] = float(xp * c + xv * s);
+        } else {
+            const float c = metal::cos(angle);
+            const float s = metal::sin(angle);
+            const float xv = float(q_norm[sg][lane]);
+            const float xp = float(q_norm[sg][lane + 32]);
+            q_rot[sg][lane] = float(bfloat16_t(xv * c - xp * s));
+            q_rot[sg][lane + 32] = float(bfloat16_t(xp * c + xv * s));
+        }
         q_rot[sg][64 + lane] = float(q_norm[sg][64 + lane]);
         q_rot[sg][96 + lane] = float(q_norm[sg][96 + lane]);
     }
@@ -69,5 +81,5 @@
             total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
         }
         const float sc = metal::precise::divide(total, divisor[0]);
-        order_keys[b] = apxinf_qsa_order_key(sc);
+        order_keys[b] = qsa_fused_order_key(sc);
     }

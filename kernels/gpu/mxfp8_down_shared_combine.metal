@@ -1,3 +1,4 @@
+
     constexpr int SIMD_SIZE = 32;
     constexpr int VALUES_PER_THREAD = 8;
     constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;
@@ -95,5 +96,5 @@
       const int r = int(simd_lid);
       const int h = out_row + r;
       out[h] = moe_exact_combine_row_bf16(
-          part, r, RPS, TOPK, scores, part[TOPK * RPS + r], gate[0]);
+          part, r, RPS, TOPK, scores, part[TOPK * RPS + r], proj[S3]);
     }

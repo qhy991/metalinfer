@@ -94,21 +94,27 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | `h3_quantize_bf16_int8_rows.metal` | h3-metal (MiniMax-H3) | Dynamic per-row symmetric BF16 → INT8 quantizer with SIMD max-abs reduction |
 | `paged_kv_write.metal` | this repo | True in-place PagedAttention KV-cache scatter (`slot_mapping` -> physical pages; Rust Native & PyTorch MPS) |
 | `paged_attention_decode.metal` | this repo | 8-SIMD-group online-softmax GQA PagedAttention decode (Rust Native, PyTorch MPS & MLX) |
-| `hyper_norm.metal` | hybrid-moe (Qwen4) | Grouped N-stream Hyper-Connection RMSNorm with FP32 scale, matching MLX v0.32.4 reduction order |
-| `hyper_down_act.metal` | hybrid-moe (Qwen4) | Fused concatenated `[down; inject]` GEMV + contract-off BF16 `silu(v/C)` and `2*sigmoid(v/C)` epilogue |
-| `hyper_up_mix.metal` | hybrid-moe (Qwen4) | Fused Hyper-Connection up-projection + `sigmoid(up) * normed` sequential 4-stream mean |
-| `moe_router_softmax_topk.metal` | hybrid-moe (Qwen4) | Single-token MoE router FP32 softmax + descending top-k expert selection and renormalization |
-| `mxfp8_gather_gate_up_swiglu.metal` | hybrid-moe (Qwen4) | Fused MXFP8 (group-32 shared exponent) gathered `gate+up` GEMV with SwiGLU activation epilogue |
-| `mxfp8_down_shared_combine.metal` | hybrid-moe (Qwen4) | Fused MXFP8 routed-expert down-projection + weighted combine with gated shared expert |
-| `gdn_decode_step.metal` | hybrid-moe (Qwen4) | Single-launch Gated-Delta-Net decode step (conv1d state update, Q/K norm, FP32 recurrence, gated RMSNorm) |
-| `gated_delta_pipelined_16.metal` | hybrid-moe (Qwen4) | 16-lane pipelined Gated-Delta-Net prefill recurrence kernel |
-| `qsa_indexer_scores.metal` | hybrid-moe (Qwen4) | Prefill sparse-attention indexer scorer with exact BF16->FP32 MMA reduction order |
-| `qsa_prep_qk.metal` | hybrid-moe (Qwen4) | Single-token QSA Q/K norm + MRoPE preparation |
-| `qsa_decode_index_score.metal` | hybrid-moe (Qwen4) | Single-token QSA block-index dot-product scorer |
-| `qsa_decode_select_mask.metal` | hybrid-moe (Qwen4) | Single-token QSA 4-banked tight radix top-k block selection & mask builder |
-| `qsa_dense_sdpa_pass1.metal` | hybrid-moe (Qwen4) | QSA Pass-1 dense split-K SDPA partial accumulator |
-| `qsa_masked_sdpa_pass1.metal` | hybrid-moe (Qwen4) | QSA Pass-1 block-masked split-K SDPA partial accumulator |
-| `qsa_sdpa_pass2_gate.metal` | hybrid-moe (Qwen4) | QSA Pass-2 split-K merge with exact `sigmoid(gate) * output` epilogue |
+| `hc_mega_norm_write.metal` | EngineTailor qwen4 engine | Hyper-Connection residual write + grouped RMSNorm + FP32 scale, one threadgroup per stream (`HH`, grid `[512, 4, 1]`) |
+| `hc_mega_norm_nowrite.metal` | EngineTailor qwen4 engine | Same grouped RMSNorm without the residual write |
+| `hc_mega_down_inj.metal` | EngineTailor qwen4 engine | `[down; inject]` GEMV + exact BF16 `silu(v/4)` / `2*sigmoid(v/4)` epilogue, two outputs |
+| `hc_mega_down_noinj.metal` | EngineTailor qwen4 engine | Down GEMV + exact BF16 `silu(v/4)` epilogue, one output |
+| `hc_mega_up_mix.metal` | EngineTailor qwen4 engine | Up GEMV + exact BF16 `sigmoid(up) * normed` sequential 4-stream mean |
+| `hc_mega_down_q_inj.metal` | EngineTailor qwen4 engine | Quantized-weight variant of `hc_mega_down_inj` (affine 4/8-bit, group 32/64/128), opt-in |
+| `hc_mega_down_q_noinj.metal` | EngineTailor qwen4 engine | Quantized-weight variant of `hc_mega_down_noinj`, opt-in |
+| `hc_mega_up_q_mix.metal` | EngineTailor qwen4 engine | Quantized-weight variant of `hc_mega_up_mix`, opt-in |
+| `moe_router_softmax_topk.metal` | apxinf qwen4 branch | Single-token MoE router FP32 softmax + descending top-k selection and renormalization |
+| `mxfp8_gather_gate_up_swiglu.metal` | EngineTailor qwen4 engine | Fused MXFP8 (group-32 shared exponent) gathered `gate+up` GEMV with SwiGLU epilogue, stacked gate/up |
+| `mxfp8_down_shared_combine.metal` | EngineTailor qwen4 engine | Fused MXFP8 routed down-projection + shared SwiGLU + shared down GEMV + weighted combine |
+| `mxfp8_down_shared_w8_combine.metal` | EngineTailor qwen4 engine | Same with an affine W8 shared-expert down projection, opt-in |
+| `gdn_decode_step.metal` | apxinf qwen4 branch | Single-launch Gated-DeltaNet decode step (conv1d state, Q/K norm, FP32 recurrence, gated RMSNorm) |
+| `gated_delta_pipelined_16.metal` | apxinf qwen4 branch | 16-lane pipelined Gated-DeltaNet prefill recurrence |
+| `qsa_indexer_scores.metal` | apxinf qwen4 branch | Prefill sparse-attention indexer scorer with exact BF16->FP32 MMA reduction order |
+| `qsa_prep_qk.metal` | EngineTailor qwen4 engine | Q/K RMSNorm + half-split MRoPE + transpose for the sparse-attention layers (D=256) |
+| `qsa_decode_index_score.metal` | EngineTailor qwen4 engine | Single-token indexer Q-norm + MRoPE + BF16->FP32 block score, order keys |
+| `qsa_decode_select_mask.metal` | EngineTailor qwen4 engine | Single-token 4-banked radix top-k block selection and key mask |
+| `qsa_dense_sdpa_pass1.metal` | EngineTailor qwen4 engine | Two-pass dense SDPA partial accumulator with 4-key-prefetch chains |
+| `qsa_masked_sdpa_pass1.metal` | EngineTailor qwen4 engine | Two-pass block-masked SDPA partial accumulator, ballot skipping |
+| `qsa_sdpa_pass2_gate.metal` | EngineTailor qwen4 engine | Two-pass merge with exact BF16 `sigmoid(gate) * output` epilogue |
 
 ## NAX full attention
 

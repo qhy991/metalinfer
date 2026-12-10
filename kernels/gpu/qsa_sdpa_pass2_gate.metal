@@ -1,3 +1,4 @@
+
     constexpr int BN = 32;
     constexpr int BD = 32;
     constexpr int elem_per_thread = D / BD;
@@ -52,6 +53,6 @@
         const size_t base = (size_t)q_offset * D + simd_gid * elem_per_thread;
         #pragma unroll
         for (int i = 0; i < elem_per_thread; i++) {
-            out[base + i] = static_cast<T>(o[i]) * apxinf_qsa_exact_sigmoid_bf16(gp[i]);
+            out[base + i] = static_cast<T>(o[i]) * qsa_exact_sigmoid_bf16(gp[i]);
         }
     }
