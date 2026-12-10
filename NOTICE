@@ -39,7 +39,7 @@ ec3a1d01e330f15fb0f8fffddf95ce8338d2c6df
 Haiyan Qin, MIT License, with the oMLX portions Apache-2.0. See
 https://github.com/qhy991/EngineTailor for the upstream.
 
-The four Qwen4 kernels with no engine counterpart (moe_router_softmax_topk,
+The four Qwen4 kernels with no MSL body in the engine (moe_router_softmax_topk,
 gdn_decode_step, gated_delta_pipelined_16, qsa_indexer_scores) and the
 kernels/include/qwen4_{moe_router_topk,gdn_decode,qsa_indexer}.h headers come
 from ApxInf branch feat/metal-qwen4-native at revision
