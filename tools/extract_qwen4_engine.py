@@ -14,6 +14,9 @@ one, is evaluated and written verbatim to `kernels/gpu/` or `kernels/include/`.
 counterpart (the MoE router top-k and the GDN decode step), and is checked for
 byte identity with the four APXinf-only bodies MetalInfer keeps.
 
+Both are read at the revisions NOTICE names, not from the working trees, so an
+uncommitted edit in either checkout cannot make `--check` fail.
+
 `--check` compares the files on disk with what would be written and exits 1 on
 any difference, without writing.
 """
@@ -23,7 +26,12 @@ from __future__ import annotations
 import ast
 import pathlib
 import re
+import subprocess
 import sys
+
+# The revisions NOTICE names for the extracted files.
+ENGINE_REVISION = "ec3a1d01e330f15fb0f8fffddf95ce8338d2c6df"
+APXINF_REVISION = "b02fb4215484543f05d07831ab2dde37dd94c45a"
 
 # module -> constant -> (kernels subdirectory, file name)
 ENGINE_FILES: dict[str, dict[str, tuple[str, str]]] = {
@@ -79,6 +87,25 @@ APXINF_BODIES = [
 ]
 
 
+def at_revision(path: pathlib.Path, revision: str) -> bytes:
+    """`path`'s bytes at `revision`, from the repository that holds it."""
+    top = subprocess.run(
+        ["git", "-C", str(path.parent), "rev-parse", "--show-toplevel"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    relative = path.resolve().relative_to(pathlib.Path(top)).as_posix()
+    shown = subprocess.run(
+        ["git", "-C", top, "show", f"{revision}:{relative}"],
+        capture_output=True,
+    )
+    if shown.returncode != 0:
+        detail = shown.stderr.decode("utf-8", "replace").strip()
+        raise SystemExit(f"{path}: not readable at {revision}: {detail}")
+    return shown.stdout
+
+
 def string_constants(path: pathlib.Path) -> dict[str, str]:
     """Module-level string constants, resolving names and `.replace()` chains."""
 
@@ -98,7 +125,8 @@ def string_constants(path: pathlib.Path) -> dict[str, str]:
         raise ValueError(f"unsupported expression: {ast.dump(node)[:80]}")
 
     constants: dict[str, str] = {}
-    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+    source = at_revision(path, ENGINE_REVISION).decode("utf-8")
+    for node in ast.parse(source).body:
         if not isinstance(node, ast.Assign) or len(node.targets) != 1:
             continue
         target = node.targets[0]
@@ -112,7 +140,7 @@ def string_constants(path: pathlib.Path) -> dict[str, str]:
 
 
 def rust_const(path: pathlib.Path, name: str) -> str:
-    text = path.read_text(encoding="utf-8")
+    text = at_revision(path, APXINF_REVISION).decode("utf-8")
     match = re.search(rf'const {name}: &str = r#"(.*?)"#;', text, re.S)
     if match is None:
         raise SystemExit(f"{path}: const {name} not found")
@@ -157,7 +185,7 @@ def main() -> int:
         path = kernels / "gpu" / filename
         if not path.is_file():
             problems.append(f"{path.name}: missing")
-        elif path.read_bytes() != native.read_bytes():
+        elif path.read_bytes() != at_revision(native, APXINF_REVISION):
             problems.append(f"{path.name}: differs from apxinf native/{filename}")
 
     written = 0
