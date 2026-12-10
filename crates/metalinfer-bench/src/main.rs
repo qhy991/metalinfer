@@ -65,18 +65,40 @@ fn arg(args: &[String], i: usize, usage: &str) -> String {
 }
 
 /// The Qwen4 gates. Each family module registers its own `(name, run)` rows.
-fn qwen4_gate(name: &str) -> Option<Result<(), String>> {
+fn qwen4_gates() -> impl Iterator<Item = &'static (&'static str, fn() -> Result<(), String>)> {
     qwen4_decode::GATES
         .iter()
         .chain(qwen4_hc_mega::GATES)
         .chain(qwen4_moe::GATES)
         .chain(qwen4_qsa::GATES)
+}
+
+fn qwen4_gate(name: &str) -> Option<Result<(), String>> {
+    qwen4_gates()
         .find(|(gate, _)| *gate == name)
         .map(|(_, run)| run())
 }
 
+/// `.metal` files under `kernels/gpu`, counted rather than written down, so
+/// the catalog cannot drift from the tree.
+fn gpu_shader_count() -> usize {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../kernels/gpu");
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "metal"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 fn list() -> Result<(), String> {
-    println!("MetalInfer Kernel & Bench Catalog (85 GPU .metal + 2 ANE .metal + NAX header-only)");
+    println!(
+        "MetalInfer Kernel & Bench Catalog ({} GPU .metal + 2 ANE .metal + NAX header-only)",
+        gpu_shader_count()
+    );
     println!();
     println!("Lanes:");
     println!("  apxinf / general GPU (evidence/apxinf.md):  packed_residual_rmsnorm, causal_depthwise_conv,");
@@ -99,6 +121,8 @@ fn list() -> Result<(), String> {
     println!("  h3_gate_adaln_bf16, h3_qkv_rope_bf16,");
     println!("  h3_gate_adaln_quantize_int8, h3_quantize_bf16_int8_rows,");
     println!("  paged_kv_write, paged_attention_decode");
+    let qwen4: Vec<&str> = qwen4_gates().map(|(gate, _)| *gate).collect();
+    println!("  qwen4: {}", qwen4.join(", "));
     println!();
     println!("Registered Rust paired ABBA benches (`metalinfer-bench bench <name>`):");
     println!("  packed_residual_rmsnorm, multirow_gemv_qkv3");
