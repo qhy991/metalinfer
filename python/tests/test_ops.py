@@ -60,6 +60,18 @@ class TestMetalInferOps(unittest.TestCase):
         err3 = float(mx.max(mx.abs(y3.astype(mx.float32) - ref3.astype(mx.float32))).item())
         self.assertLessEqual(err3, 2e-2)
 
+    def test_multirow_gemv_tgp_reduction_bn8_parity(self) -> None:
+        """Exercises `k >= 16 * n_out` (`BN=8`, `needs_tgp_reduction=true`) for narrow/router outputs."""
+        mx.random.seed(202)
+        for rows, n_out, k in [(1, 64, 1024), (4, 62, 1024), (3, 16, 2048)]:
+            w = mx.random.normal((n_out, k), dtype=mx.bfloat16) * 0.1
+            x = mx.random.normal((rows, k), dtype=mx.bfloat16) * 0.1
+            y = mi.multirow_gemv(w, x)
+            ref = x @ w.T
+            mx.eval(y, ref)
+            err = float(mx.max(mx.abs(y.astype(mx.float32) - ref.astype(mx.float32))).item())
+            self.assertLessEqual(err, 3e-2, f"BN=8 parity failed for shape ({rows}, {n_out}, {k}): err={err}")
+
     def test_moe_slot_m4_qmv_matches_gather_qmm_nvfp4(self) -> None:
         mx.random.seed(3)
         experts, out_dim, k = 16, 128, 512
