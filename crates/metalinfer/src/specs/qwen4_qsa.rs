@@ -2,8 +2,9 @@
 //!
 //! The bodies under `kernels/gpu/qsa_*.metal` and the headers under
 //! `kernels/include/qwen4_qsa_*.h` come from EngineTailor's qwen4 engine
-//! (`attn_fused.py`, `qsa_fast.py`); `qsa_indexer_scores` comes from ApxInf and
-//! has no engine counterpart. Each builder below declares one of them.
+//! (`attn_fused.py`, `qsa_fast.py`); `qsa_indexer_scores` is ApxInf's body,
+//! which the engine reaches through its native `sparse_index` bridge. Each
+//! builder below declares one of them.
 //!
 //! Every builder takes the geometry the kernel needs as arguments. The Qwen4
 //! values live in [`crate::shapes::qwen4`]; the constants here are the rotary,
@@ -418,11 +419,16 @@ pub fn qsa_sdpa_pass2_gate(
 /// `sqrt(128)`, accumulated through `simdgroup_bfloat8x8` into
 /// `simdgroup_float8x8`.
 ///
+/// The engine uses it only for `rows >= 32`, below which it takes the MLX
+/// path.
+///
 /// Exactness: ApxInf's `qsa_indexer.rs` says the MMA "preserves the exact FP32
-/// K-accumulation order of the reference prefill indexer". That reference is
-/// not named as MLX anywhere in the text, so this spec declares no MLX
-/// contract. Neither the body nor `qwen4_qsa_indexer.h` carries an
-/// `fp contract(off)` pragma, so the flag stays clear.
+/// K-accumulation order of the reference prefill indexer". The engine names
+/// that reference, `_portable_indexer_scores`, a float32 MLX sum, but the
+/// `qsa_indexer_scores` gate agrees with a host sum only to FP32 rounding, so
+/// this spec declares no bit-exact MLX contract. Neither the body nor
+/// `qwen4_qsa_indexer.h` carries an `fp contract(off)` pragma, so the flag
+/// stays clear.
 pub fn qsa_indexer_scores(rows: usize, keys: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
     let mut spec = KernelSpec::new("qsa_indexer_scores", gpu_body!("qsa_indexer_scores.metal"));
     spec.header =
