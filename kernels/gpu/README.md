@@ -109,7 +109,6 @@ Sources came from three engines. Their notices are in the root `NOTICE`.
 | `qsa_dense_sdpa_pass1.metal` | hybrid-moe (Qwen4) | QSA Pass-1 dense split-K SDPA partial accumulator |
 | `qsa_masked_sdpa_pass1.metal` | hybrid-moe (Qwen4) | QSA Pass-1 block-masked split-K SDPA partial accumulator |
 | `qsa_sdpa_pass2_gate.metal` | hybrid-moe (Qwen4) | QSA Pass-2 split-K merge with exact `sigmoid(gate) * output` epilogue |
-| `lmhead_screen_gather.metal` | hybrid-moe (Qwen4) | Exact BF16 survivor gather/recheck stage for certified Q8 `lm_head` argmax screen |
 
 ## NAX full attention
 

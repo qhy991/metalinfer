@@ -231,3 +231,35 @@ pub mod paged_attn {
     pub const HEAD_DIM: usize = 128;
     pub const BATCH: usize = 4;
 }
+
+/// The Qwen4-35B-A3B-FP8 lane. The values are the checkpoint pins asserted by
+/// EngineTailor's `enginetailor/models/qwen4/contracts.py`, except
+/// [`HC_LOWRANK`], which is the value the hyper-connection megakernel requires.
+pub mod qwen4 {
+    /// Residual-stream width, and the width of one hyper-connection stream.
+    pub const HIDDEN: usize = 2048;
+    /// Hyper-connection streams per site.
+    pub const HC_COUNT: usize = 4;
+    /// Rank of the hyper-connection down projection.
+    pub const HC_LOWRANK: usize = 256;
+    /// Routed experts.
+    pub const NUM_EXPERTS: usize = 256;
+    /// Experts selected per token.
+    pub const TOP_K: usize = 8;
+    /// Routed-expert intermediate width.
+    pub const MOE_INTERMEDIATE: usize = 512;
+    /// Shared-expert intermediate width.
+    pub const SHARED_EXPERT_INTERMEDIATE: usize = 512;
+    /// Query heads of the sparse-attention layers.
+    pub const ATTN_HEADS: usize = 16;
+    /// Key/value heads of the sparse-attention layers.
+    pub const KV_HEADS: usize = 2;
+    /// Head dimension of the sparse-attention layers.
+    pub const HEAD_DIM: usize = 256;
+    /// Token vocabulary.
+    pub const VOCAB: usize = 248_320;
+    /// Sparse-attention indexer head dimension.
+    pub const INDEXER_HEAD_DIM: usize = 128;
+    /// Keys pooled per indexer block.
+    pub const INDEXER_COMPRESS_RATIO: usize = 4;
+}

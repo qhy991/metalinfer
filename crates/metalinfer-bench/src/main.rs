@@ -21,6 +21,11 @@ use metalinfer::{DType, Launcher, TemplateArg, Tensor};
 use std::path::PathBuf;
 use std::time::Instant;
 
+mod qwen4_decode;
+mod qwen4_hc_mega;
+mod qwen4_moe;
+mod qwen4_qsa;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("list");
@@ -59,6 +64,17 @@ fn arg(args: &[String], i: usize, usage: &str) -> String {
     })
 }
 
+/// The Qwen4 gates. Each family module registers its own `(name, run)` rows.
+fn qwen4_gate(name: &str) -> Option<Result<(), String>> {
+    qwen4_decode::GATES
+        .iter()
+        .chain(qwen4_hc_mega::GATES)
+        .chain(qwen4_moe::GATES)
+        .chain(qwen4_qsa::GATES)
+        .find(|(gate, _)| *gate == name)
+        .map(|(_, run)| run())
+}
+
 fn list() -> Result<(), String> {
     println!("MetalInfer Kernel & Bench Catalog (85 GPU .metal + 2 ANE .metal + NAX header-only)");
     println!();
@@ -94,6 +110,9 @@ fn list() -> Result<(), String> {
 }
 /// Correctness gate. Runs one kernel against a host reference.
 fn gate(name: &str) -> Result<(), String> {
+    if let Some(result) = qwen4_gate(name) {
+        return result;
+    }
     match name {
         "packed_residual_rmsnorm" => gate_packed_residual_rmsnorm(),
         "causal_depthwise_conv" => gate_causal_depthwise_conv(),
