@@ -264,7 +264,7 @@ fn l2_row_sum(lanes: &[f32; 32]) -> f32 {
 
 /// `metal::precise::exp`. The device's implementation differs from the host's
 /// by up to one ULP, which is the whole reason this reference needs a
-/// tolerance at all; see the `gdn_decode_step` gate doc.
+/// tolerance at all; see the `gdn_decode_step` builder's doc.
 fn precise_exp(x: f32) -> f32 {
     (x as f64).exp() as f32
 }
@@ -375,14 +375,20 @@ struct DecodeReference {
 /// `inv = rsqrt(sumsq / DV + eps)` in FP32, `normed = norm_w * T(xs * inv)`,
 /// and `out = T(normed * sigmoid(z))` with the sigmoid in FP32.
 ///
-/// Two reductions cannot be reproduced bit for bit, and neither can the
-/// transcendentals. `simd_sum` and the L2 row sum are fixed trees, so the
-/// reference reproduces them exactly. `metal::precise::exp`, `rsqrt` and `log`
-/// are device implementations: measured against the host's over 20000 points
-/// they differ by up to 1 ULP for `exp` and `rsqrt` and 3 ULP for `log`. Every
-/// other operation in the body is an IEEE operation the host performs
-/// identically. So the reference is exact wherever the body is reproducible,
-/// and the tolerance covers only what is not.
+/// The transcendentals cannot be reproduced bit for bit. `simd_sum` and the L2
+/// row sum are fixed trees, so the reference reproduces them exactly.
+/// `metal::precise::exp`, `rsqrt` and `log` are device implementations:
+/// measured against the host's over 20000 points they differ by up to 1 ULP
+/// for `exp` and `rsqrt` and 3 ULP for `log`. Every other operation in the
+/// body is an IEEE operation the host performs identically. So the reference
+/// is exact wherever the body is reproducible, and the tolerance covers only
+/// what is not.
+///
+/// Known limit: a wrong `kv` reduction tree passes. Swapping it for the
+/// descending one moves 24217 of 524288 state elements by at most 1.5e-8,
+/// which is the size of the transcendental slack, so no tolerance that admits
+/// the slack rejects it. The two probes that pinned each tree's order are what
+/// cover this, not the gate.
 fn decode_reference(o: &DecodeOperands) -> DecodeReference {
     let DecodeOperands {
         hk,

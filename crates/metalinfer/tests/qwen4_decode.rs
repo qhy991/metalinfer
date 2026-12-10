@@ -123,7 +123,7 @@ fn gdn_decode_step_declares_its_contract() {
     );
     assert_eq!(grid, [32, DV / 8, HV]);
     assert_eq!(threadgroup, [32, DV / 8, 1]);
-    assert_eq!(spec.exactness, ExactnessClass::BitExactMlx);
+    assert_eq!(spec.exactness, ExactnessClass::Unspecified);
     assert!(!spec.fp_contract_off);
     assert!(!spec.atomic_outputs);
     assert_eq!(spec.init_value, None);
