@@ -40,9 +40,34 @@ const DV: usize = 128;
 /// head to its key head with `hv / (HV / HK)`.
 ///
 /// ApxInf's `gdn_decode.rs` calls the kernel "bit-exact" and says it matches
-/// "the reference `FourValues` FP32 state and BF16 output bit-for-bit", so the
-/// spec declares [`ExactnessClass::BitExactMlx`]. The MSL carries no
-/// `#pragma clang fp contract(off)`, so `fp_contract_off` stays false.
+/// "the reference `FourValues` FP32 state and BF16 output bit-for-bit". That
+/// claim is against stock MLX, which was not run here, so it is untested. The
+/// spec declares [`ExactnessClass::ReorderedFp32`], which is the class the
+/// measurement supports.
+///
+/// The measurement is the `qwen4_gdn_decode_step` and
+/// `qwen4_gdn_decode_step_shared_keys` gates in `metalinfer-bench`. They run
+/// the kernel against a host reference written from this body operation by
+/// operation, reproducing every BF16 rounding, the FP32 multiply-adds the
+/// compiler contracts to FMA, and both reduction trees. The kernel still
+/// differs from that reference, so it is not bit-identical to a model of
+/// itself, and bit-identity with MLX is a separate and unverified claim.
+///
+/// `conv_out` matches bit for bit; its path calls no transcendental. The
+/// `state_out` and `out` paths call `metal::precise::exp`, `rsqrt` and `log`,
+/// whose device implementations differ from the host's by up to one ULP for
+/// `exp` and `rsqrt` and three for `log`. Over 40 operand seeds at both
+/// geometries that leaves `state_out` within 6.0e-8 absolute at a peak of
+/// 0.48, about one FP32 ULP of the peak magnitude, and `out` within 4.9e-4,
+/// which is two BF16 ULPs. Elements of `state_out` near zero deviate by more
+/// than one ULP of their own magnitude, since the error is absolute rather
+/// than relative.
+///
+/// The deviation is transcendental rounding, not reduction reordering: the
+/// reference reproduces both simd trees exactly, so `ReorderedFp32` names the
+/// right tolerance class for the wrong reason. The MSL carries no
+/// `#pragma clang fp contract(off)`, so `fp_contract_off` stays false and the
+/// body relies on the compiler contracting the same way MLX's does.
 pub fn gdn_decode_step(hk: usize, hv: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
     assert!(
         hk > 0 && hv % hk == 0,
@@ -94,7 +119,7 @@ pub fn gdn_decode_step(hk: usize, hv: usize) -> (KernelSpec, [usize; 3], [usize;
         },
     ];
     spec.qualified_architectures = &["applegpu_g17d"];
-    spec.exactness = ExactnessClass::BitExactMlx;
+    spec.exactness = ExactnessClass::ReorderedFp32;
     (spec, [32, DV / 8, hv], [32, DV / 8, 1])
 }
 
