@@ -16,7 +16,7 @@
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-blue.svg" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/Apple%20Silicon-Metal%203%2B%20%26%204-black.svg" />
   <img alt="Backends" src="https://img.shields.io/badge/backends-PyTorch%20MPS%20%C2%B7%20MLX%20%C2%B7%20Rust-111827.svg" />
-  <img alt="Shaders" src="https://img.shields.io/badge/shaders-85%20GPU%20%2B%202%20ANE-orange.svg" />
+  <img alt="Shaders" src="https://img.shields.io/badge/shaders-106%20GPU%20%2B%202%20ANE-orange.svg" />
   <img alt="Receipts" src="https://img.shields.io/badge/receipts-7%20MPS%20%C2%B7%2021%20MLX%20%C2%B7%205%20Power-brightgreen.svg" />
 </p>
 
@@ -30,7 +30,7 @@
 - **One MSL single source of truth, three zero-overhead host backends**:
   - **Python / PyTorch MPS** (`metalinfer.torch`): wraps `kernels/gpu/*.metal` via `torch.mps.compile_shader`, supporting **true zero-copy `inout` mutation** (KV-cache scatter, in-place ops) with zero C++ build step.
   - **Python / MLX** (`metalinfer`): drop-in `mx.array` API via `mx.fast.metal_kernel` with zero C++ build step.
-  - **Rust / Native Metal** (`crates/metalinfer`): zero-Python `Launcher` + `KernelSpec` library, 15 correctness gates, and GPU-timestamp bench CLI.
+  - **Rust / Native Metal** (`crates/metalinfer`): zero-Python `Launcher` + `KernelSpec` library, 38 correctness gates, and GPU-timestamp bench CLI.
 - **Measurement-first discipline** ([doc/measure.md](doc/measure.md)): every claim names device, shape, baseline, and raw receipt; near-parity and negative controls stay in the record; enforced by CI and `tools/check_repo.py`.
 
 ---
@@ -162,7 +162,7 @@ At 7.3K ctx with non-greedy sampling, baseline and `#270` fall back to `~78–81
 
 ## Kernel Lanes &amp; Evidence
 
-This repository holds **85 GPU `.metal` shaders**, **2 ANE boundary `.metal` shaders**, and the header-only **NAX full-attention** template — strictly decoupled from model graphs, tokenizers, and serving loops.
+This repository holds **106 GPU `.metal` shaders**, **2 ANE boundary `.metal` shaders**, and the header-only **NAX full-attention** template — strictly decoupled from model graphs, tokenizers, and serving loops.
 
 | Lane | Evidence &amp; Inventory | Highlight Kernels |
 | --- | --- | --- |
@@ -170,9 +170,10 @@ This repository holds **85 GPU `.metal` shaders**, **2 ANE boundary `.metal` sha
 | **General GPU, GDN &amp; DiT** | [evidence/apxinf.md](evidence/apxinf.md) | `interleaved_qk_norm_rope` (`8.11×`), `gdn_fused_prep` (`6.04×` MLX / `7.18×` MPS), `causal_depthwise_conv` (`3.46×`), `layer_norm_modulate_4096` (`2.61×`), `gated_residual_layer_norm_modulate_4096` (`1.93×`), Metal 4 MPP BF16/F16 GEMM, Steel/Q4 decode |
 | **Inkling-2 Decode, MoE &amp; Sampling** | [evidence/inkling2.md](evidence/inkling2.md) | `attn_res` (`5.69×` MLX / `5.29×` MPS), `l2_clip_fused` (`3.61×`), `moe_swiglu_scaled` (`3.50×`), `sample_gumbel` (`2.78×`), `xattn_verify` (`1.41×`), `multirow_gemv_qkv3` (`1.21×` vs MLX / `1.85×` vs 3×GEMV), `moe_slot_m4_qmv_swiglu` (`1.17×`), full `#271` `loop_glue` &amp; `q8_screen_*` set, header-only `nax_full_attention` |
 | **MiniMax-H3 (`h3-metal`) DiT &amp; INT8** | [evidence/minimax-h3.md](evidence/minimax-h3.md) | `h3_quantize_bf16_int8_rows` (`9.23×` MLX / `6.78×` MPS), `h3_qkv_rope_bf16` (`8.70×` MLX / `9.78×` MPS, `-70.7%` energy), `h3_gate_adaln_quantize_int8` (`7.44×` MLX / `20.43×` MPS), `h3_gate_adaln_bf16` (`5.98×`) |
+| **Qwen4-35B-A3B-FP8 Decode** | [evidence/qwen4.md](evidence/qwen4.md) | `hc_mega_*` (3-launch hyper-connection megakernel), `mxfp8_*` (MXFP8 routed-expert gather, SwiGLU and combine), `qsa_*` (sparse-attention indexer, radix select, two-pass SDPA), `gdn_decode_step`, `gated_delta_pipelined_16`, `moe_router_softmax_topk` — 23 correctness gates, no paired receipt |
 | **ANE Tile Exchange** | [evidence/ane.md](evidence/ane.md) | `ane_tile_handoff.metal`, `ane_tile_merge.metal` (GPU↔ANE boundary plumbing; Core ML ML Program writer stays in `apxinf-coreml`) |
 
-See [kernels/gpu/README.md](kernels/gpu/README.md) for the complete 85-kernel table.
+See [kernels/gpu/README.md](kernels/gpu/README.md) for the complete 106-kernel table.
 
 ---
 
@@ -254,10 +255,13 @@ cargo run --release --example native_quickstart -p metalinfer
 # Compile-check all shaders and run workspace tests (zero warnings)
 RUSTFLAGS="-D warnings" cargo test --workspace
 
-# List lanes, 15 correctness gates, benches, and 5 power-loop targets
+# List lanes, 38 correctness gates, benches, and 5 power-loop targets
 cargo run --release -p metalinfer-bench -- list
 
-# Run correctness gates against host references
+# Run every correctness gate against its host reference
+cargo run --release -p metalinfer-bench -- gate all
+
+# Run one correctness gate
 cargo run --release -p metalinfer-bench -- gate paged_kv_write
 cargo run --release -p metalinfer-bench -- gate paged_attention_decode
 cargo run --release -p metalinfer-bench -- gate h3_qkv_rope_bf16
@@ -272,7 +276,7 @@ cargo run --release -p metalinfer-bench -- bench multirow_gemv_qkv3
 ./scripts/verify.sh
 ```
 
-Runs `tools/check_repo.py`, `tools/test_power.py` (8 tests), `RUSTFLAGS="-D warnings" cargo test --workspace`, all 15 Rust GPU gates, all 28 Python MLX + PyTorch MPS parity tests, all 3 quickstart examples (MLX, PyTorch MPS, Rust native), and `uv build --wheel`.
+Runs `tools/check_repo.py`, `tools/test_power.py` (8 tests), `RUSTFLAGS="-D warnings" cargo test --workspace`, all 38 Rust GPU gates, all 28 Python MLX + PyTorch MPS parity tests, all 3 quickstart examples (MLX, PyTorch MPS, Rust native), and `uv build --wheel`.
 
 ---
 
@@ -294,15 +298,15 @@ This separation keeps kernels engine-independent and benchmark receipts decouple
 .github/workflows/ci.yml    CI: Ubuntu integrity + wheel check, macOS Apple Silicon compile & MLX/MPS parity
 assets/                     Dark/light SVG brand kit and receipt-bound benchmark charts (MPS, MLX, oMLX)
 crates/metalinfer/          Pure-Rust native Metal host library (Device, Launcher, shapes, specs, examples)
-crates/metalinfer-bench/    Rust CLI: catalog, 15 correctness gates, AB/BA GPU-timestamp bench, power-loop
+crates/metalinfer-bench/    Rust CLI: catalog, 38 correctness gates, AB/BA GPU-timestamp bench, power-loop
 python/metalinfer/          Zero-build Python package: MLX backend, PyTorch MPS backend (metalinfer.torch),
                             paired vs-MLX and vs-PyTorch-MPS bench CLIs
 python/tests/               28 Python numerical parity tests (21 MLX + 7 PyTorch MPS groups / 11 MPS ops)
 examples/                   Minimal runnable MLX and PyTorch MPS quickstarts
-kernels/gpu/                85 GPU MSL kernel bodies (single source of truth)
+kernels/gpu/                106 GPU MSL kernel bodies (single source of truth)
 kernels/ane/                2 GPU↔ANE tile-exchange MSL kernels
 kernels/include/            Shared MSL headers (limits, Steel/NAX attention, Metal 4 MPP)
-evidence/                   Per-engine evidence inventories (pytorch-mps, apxinf, inkling2, minimax-h3, ane)
+evidence/                   Per-engine evidence inventories (pytorch-mps, apxinf, inkling2, minimax-h3, qwen4, ane)
 evidence/receipts/          7 vs-MPS, 21 vs-MLX, 2 native Rust, and 5 valid power receipts (JSON + MD)
 tools/                      Power harnesses (power.py, power_bench.py, power_bench_mlx.py), check_repo.py,
                             generate_bench_charts.py, extraction scripts, hermetic power tests
