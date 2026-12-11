@@ -490,8 +490,11 @@ fn gate_decode_select_mask() -> Result<(), String> {
     let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
     let dev = launcher.device().device();
 
-    // Two banks: distinct keys (the no-tie path) and a bank whose threshold
-    // value repeats (the tie-ranking path).
+    // Three banks. "distinct" has no repeated key. "ties" repeats its largest
+    // key exactly as often as the top-K takes, so the kernel still takes its
+    // no-tie path. "straddle" has three keys above a value with eleven
+    // copies, so five of the eleven are selected and the kernel ranks the
+    // ties.
     let mut banks: Vec<(&str, Vec<u32>)> = Vec::new();
     banks.push((
         "distinct",
@@ -503,7 +506,19 @@ fn gate_decode_select_mask() -> Result<(), String> {
     for i in (0..SELECT_BLOCKS).step_by(5) {
         ties[i] = 4099 * 40;
     }
-    banks.push(("ties", ties));
+    banks.push(("ties", ties.clone()));
+
+    let mut straddle = ties;
+    for i in (0..SELECT_BLOCKS).filter(|&i| i % 97 == 96) {
+        straddle[i] = 4099 * 40;
+    }
+    for i in [195, 680, 775] {
+        straddle[i] = 4099 * 95;
+    }
+    for i in [7, 300, 1001] {
+        straddle[i] = 4099 * 97;
+    }
+    banks.push(("straddle", straddle));
 
     for (label, keys) in banks {
         let spec = qsa::qsa_decode_select_mask(SELECT_BLOCKS, SELECT_TOPK, RATIO, SELECT_TAIL);
