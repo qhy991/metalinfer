@@ -8,13 +8,13 @@
 //! Outputs that come out of a reduction are compared in f32 with a stated
 //! tolerance and the observed worst error is reported.
 
-use crate::{bf16_bytes, bf16_to_f32, read_u16, upload_bf16, upload_f32, upload_u32};
+use crate::{bf16_bytes, bf16_to_f32, read_u16, upload_bf16, upload_f32, upload_u32, GateRow};
 use metalinfer::shapes::qwen4 as q;
 use metalinfer::specs::qwen4_hc_mega as hc;
 use metalinfer::{DType, Launcher, Tensor};
 
 /// `(gate name, run)` rows this family registers with `metalinfer-bench gate`.
-pub const GATES: &[(&str, fn() -> Result<(), String>)] = &[
+pub const GATES: &[GateRow] = &[
     ("qwen4_hc_mega_norm_write", gate_norm_write),
     ("qwen4_hc_mega_norm_nowrite", gate_norm_nowrite),
     ("qwen4_hc_mega_down_inj", gate_down_inj),
@@ -413,12 +413,9 @@ fn run_down(
     let mix_act = Tensor::allocate(device, &[LOWRANK], DType::BF16).map_err(|e| e.to_string())?;
     let inj = Tensor::allocate(device, &[1, 1, HC], DType::BF16).map_err(|e| e.to_string())?;
 
-    let got_mix;
-    let got_inj;
-    let row_values: Vec<Vec<f32>>;
     let mut stream = launcher.device().stream();
 
-    if !quantized {
+    let row_values: Vec<Vec<f32>> = if !quantized {
         let weights = ramp(rows * WIDTH, 61, 13, 1009, 0.002, -1.0);
         let weight_bits = bf16_bytes(&weights);
         let t_weights = upload_bf16(device, &weight_bits, &[rows, WIDTH]);
@@ -436,9 +433,9 @@ fn run_down(
             .launch(&mut stream, &spec, &[t_normed.clone(), t_weights.clone()], outputs, grid, threadgroup)
             .map_err(|e| e.to_string())?;
         stream.run();
-        row_values = (0..rows)
+        (0..rows)
             .map(|r| (0..WIDTH).map(|k| bf16_to_f32(weight_bits[r * WIDTH + k])).collect())
-            .collect();
+            .collect()
     } else {
         // Affine packing as MLX `mx.quantize` produces it: `32 / bits` elements
         // per word, element `j` in the low bits first, one scale and bias per
@@ -492,11 +489,11 @@ fn run_down(
             )
             .map_err(|e| e.to_string())?;
         stream.run();
-        row_values = row_values_local;
-    }
+        row_values_local
+    };
 
-    got_mix = read_u16(&mix_act.buffer, LOWRANK);
-    got_inj = read_u16(&inj.buffer, HC);
+    let got_mix = read_u16(&mix_act.buffer, LOWRANK);
+    let got_inj = read_u16(&inj.buffer, HC);
 
     let mut reduced = Reduced::new();
     for (r, row) in row_values.iter().enumerate() {
@@ -547,8 +544,7 @@ fn run_up(name: &str, quantized: bool, bits: usize, group_size: usize) -> Result
     for (bm, tm) in [(8usize, 2usize), (4, 4)] {
         let mixed = Tensor::allocate(device, &[1, 1, HIDDEN], DType::BF16).map_err(|e| e.to_string())?;
         let mut stream = launcher.device().stream();
-        let weights: Vec<Vec<f32>>;
-        if !quantized {
+        let weights: Vec<Vec<f32>> = if !quantized {
             let values = ramp(WIDTH * LOWRANK, 59, 17, 1009, 0.002, -1.0);
             let value_bits = bf16_bytes(&values);
             let t_weights = upload_bf16(device, &value_bits, &[WIDTH, LOWRANK]);
@@ -564,9 +560,9 @@ fn run_up(name: &str, quantized: bool, bits: usize, group_size: usize) -> Result
                 )
                 .map_err(|e| e.to_string())?;
             stream.run();
-            weights = (0..WIDTH)
+            (0..WIDTH)
                 .map(|r| (0..LOWRANK).map(|k| bf16_to_f32(value_bits[r * LOWRANK + k])).collect())
-                .collect();
+                .collect()
         } else {
             let per_word = 32 / bits;
             let groups = LOWRANK / group_size;
@@ -609,8 +605,8 @@ fn run_up(name: &str, quantized: bool, bits: usize, group_size: usize) -> Result
                 )
                 .map_err(|e| e.to_string())?;
             stream.run();
-            weights = rows;
-        }
+            rows
+        };
 
         let got = read_u16(&mixed.buffer, HIDDEN);
         for h in 0..HIDDEN {

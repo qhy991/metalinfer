@@ -12,8 +12,10 @@ use metalinfer::shapes::qwen4;
 use metalinfer::specs::qwen4_qsa as qsa;
 use metalinfer::{DType, Launcher, Tensor};
 
+use crate::GateRow;
+
 /// `(gate name, run)` rows this family registers with `metalinfer-bench gate`.
-pub const GATES: &[(&str, fn() -> Result<(), String>)] = &[
+pub const GATES: &[GateRow] = &[
     ("qsa_prep_qk", gate_prep_qk),
     ("qsa_prep_qk_yarn", gate_prep_qk_yarn),
     ("qsa_decode_index_score", gate_decode_index_score),

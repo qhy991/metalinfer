@@ -17,10 +17,10 @@ use metalinfer::shapes::qwen4;
 use metalinfer::specs::qwen4_moe;
 use metalinfer::{DType, Launcher, Tensor};
 
-use crate::{bf16_bytes, bf16_to_f32, read_u16, read_u32};
+use crate::{bf16_bytes, bf16_to_f32, read_u16, read_u32, GateRow};
 
 /// `(gate name, run)` rows this family registers with `metalinfer-bench gate`.
-pub const GATES: &[(&str, fn() -> Result<(), String>)] = &[
+pub const GATES: &[GateRow] = &[
     ("moe_router_softmax_topk", gate_router),
     ("mxfp8_gather_gate_up_swiglu", gate_gate_up),
     ("mxfp8_down_shared_combine", gate_down_shared_combine),

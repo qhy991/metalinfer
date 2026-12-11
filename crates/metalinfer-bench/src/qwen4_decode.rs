@@ -1,11 +1,13 @@
 //! Qwen4 Gated-DeltaNet decode gates.
 
-use super::{bf16_bytes, bf16_to_f32, read_f32, read_u16, upload_bf16, upload_f32, upload_i32};
+use super::{
+    bf16_bytes, bf16_to_f32, read_f32, read_u16, upload_bf16, upload_f32, upload_i32, GateRow,
+};
 use metalinfer::specs::qwen4_decode;
 use metalinfer::{DType, Launcher, Tensor};
 
 /// `(gate name, run)` rows this family registers with `metalinfer-bench gate`.
-pub const GATES: &[(&str, fn() -> Result<(), String>)] = &[
+pub const GATES: &[GateRow] = &[
     ("qwen4_gdn_decode_step", gate_gdn_decode_step),
     (
         "qwen4_gdn_decode_step_shared_keys",
@@ -495,14 +497,14 @@ fn decode_reference(o: &DecodeOperands) -> DecodeReference {
             }
             let mut kv_lanes = [[0f32; 32]; 4];
             for lane in 0..32usize {
-                for j in 0..4usize {
+                for (j, lanes) in kv_lanes.iter_mut().enumerate() {
                     let mut kv = 0f32;
                     for i in 0..4usize {
                         let k = 4 * lane + i;
                         s[j * dk + k] *= decay;
                         kv = s[j * dk + k].mul_add(tk[kh * dk + k], kv);
                     }
-                    kv_lanes[j][lane] = kv;
+                    lanes[lane] = kv;
                 }
             }
             let mut delta = [0f32; 4];
@@ -512,14 +514,14 @@ fn decode_reference(o: &DecodeOperands) -> DecodeReference {
             }
             let mut out_lanes = [[0f32; 32]; 4];
             for lane in 0..32usize {
-                for j in 0..4usize {
+                for (j, lanes) in out_lanes.iter_mut().enumerate() {
                     let mut value = 0f32;
                     for i in 0..4usize {
                         let k = 4 * lane + i;
                         s[j * dk + k] = tk[kh * dk + k].mul_add(delta[j], s[j * dk + k]);
                         value = s[j * dk + k].mul_add(tq[kh * dk + k], value);
                     }
-                    out_lanes[j][lane] = value;
+                    lanes[lane] = value;
                 }
             }
             for j in 0..4usize {

@@ -64,6 +64,9 @@ fn arg(args: &[String], i: usize, usage: &str) -> String {
     })
 }
 
+/// One `(gate name, run)` row a Qwen4 family module registers.
+pub type GateRow = (&'static str, fn() -> Result<(), String>);
+
 /// The Qwen4 gates. Each family module registers its own `(name, run)` rows.
 fn qwen4_gates() -> impl Iterator<Item = &'static (&'static str, fn() -> Result<(), String>)> {
     qwen4_decode::GATES

@@ -70,7 +70,7 @@ const DV: usize = 128;
 /// contracting the same way MLX's does.
 pub fn gdn_decode_step(hk: usize, hv: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
     assert!(
-        hk > 0 && hv % hk == 0,
+        hk > 0 && hv.is_multiple_of(hk),
         "gdn_decode_step needs HK > 0 dividing HV, got HK={hk} HV={hv}"
     );
     let channels = 2 * hk * DK + hv * DV;
@@ -160,11 +160,11 @@ pub fn gated_delta_pipelined_16(
         "gated_delta_pipelined_16 needs Dk == {DK}, got {dk}"
     );
     assert!(
-        dv > 0 && dv % 16 == 0,
+        dv > 0 && dv.is_multiple_of(16),
         "gated_delta_pipelined_16 needs Dv a positive multiple of 16, got {dv}"
     );
     assert!(
-        hk > 0 && hv % hk == 0,
+        hk > 0 && hv.is_multiple_of(hk),
         "gated_delta_pipelined_16 needs Hk > 0 dividing Hv, got Hk={hk} Hv={hv}"
     );
     assert!(
