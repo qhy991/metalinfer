@@ -120,7 +120,7 @@ fn mxfp8_down_shared_combine_declares_its_contract_and_compiles() {
         &["x_act", "w", "scales", "rhs", "scores", "proj", "w_sdown"],
         &["K", "KS", "N", "TOPK", "RPS", "S1", "S2", "S3"],
         &[("out", &[1, 1, n], DType::BF16)],
-        ExactnessClass::BitExactMlx,
+        ExactnessClass::Unspecified,
         true,
     );
     assert_eq!(grid, [32, (n / rps) * (top_k + 1), 1]);

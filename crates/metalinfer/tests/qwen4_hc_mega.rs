@@ -31,11 +31,11 @@ fn alloc(launcher: &Launcher, shape: &[usize], dtype: DType) -> Tensor {
     Tensor::allocate(launcher.device().device(), shape, dtype).expect("allocate tensor")
 }
 
-/// Every kernel in this family declares one exactness class and pins
-/// `#pragma clang fp contract(off)`.
-fn assert_common(spec: &metalinfer::KernelSpec, expected: ExactnessClass) {
+/// Every kernel in this family declares one exactness class and one
+/// `fp_contract_off` flag.
+fn assert_common(spec: &metalinfer::KernelSpec, expected: ExactnessClass, fp_contract_off: bool) {
     assert_eq!(spec.exactness, expected, "{} exactness", spec.name);
-    assert!(spec.fp_contract_off, "{} must pin fp contract off", spec.name);
+    assert_eq!(spec.fp_contract_off, fp_contract_off, "{} fp contract", spec.name);
     assert_eq!(spec.qualified_architectures, QUALIFIED, "{} architectures", spec.name);
     // The header the engine passes: the MLX preamble, then the exact epilogues.
     assert!(spec.header.contains("typedef bfloat bfloat16_t;"), "{} preamble", spec.name);
@@ -62,7 +62,7 @@ fn norm_kernels_compile_and_declare_their_contract() {
 
     {
         let (spec, grid, threadgroup) = hc::hc_mega_norm_write(q::HIDDEN, q::HC_COUNT);
-        assert_common(&spec, ExactnessClass::BitExactMlx);
+        assert_common(&spec, ExactnessClass::Unspecified, false);
         assert_eq!(spec.inputs, ["hin", "brn", "gte", "scl", "eps"]);
         assert_eq!(template_ints(&spec), [("HH", q::HIDDEN as i32)]);
         assert_eq!(spec.output_shapes.len(), 2);
@@ -94,7 +94,7 @@ fn norm_kernels_compile_and_declare_their_contract() {
 
     {
         let (spec, grid, threadgroup) = hc::hc_mega_norm_nowrite(q::HIDDEN, q::HC_COUNT);
-        assert_common(&spec, ExactnessClass::Unspecified);
+        assert_common(&spec, ExactnessClass::Unspecified, false);
         assert_eq!(spec.inputs, ["hin", "scl", "eps"]);
         assert_eq!(template_ints(&spec), [("HH", q::HIDDEN as i32)]);
         assert_eq!(spec.output_shapes.len(), 1);
@@ -122,7 +122,7 @@ fn down_kernels_compile_and_declare_their_contract() {
 
     {
         let (spec, grid, threadgroup) = hc::hc_mega_down_inj(WIDTH, LOWRANK, q::HC_COUNT, DOWN_TM);
-        assert_common(&spec, ExactnessClass::BitExactMlx);
+        assert_common(&spec, ExactnessClass::Unspecified, true);
         assert_eq!(spec.inputs, ["normed", "w_in"]);
         assert_eq!(
             template_ints(&spec),
@@ -158,7 +158,7 @@ fn down_kernels_compile_and_declare_their_contract() {
 
     {
         let (spec, grid, threadgroup) = hc::hc_mega_down_noinj(WIDTH, LOWRANK, DOWN_TM);
-        assert_common(&spec, ExactnessClass::BitExactMlx);
+        assert_common(&spec, ExactnessClass::Unspecified, true);
         assert_eq!(spec.inputs, ["normed", "w_in"]);
         assert_eq!(
             template_ints(&spec),
@@ -193,7 +193,7 @@ fn up_kernels_compile_for_every_bm_tm_variant() {
 
     for (bm, tm) in UP_VARIANTS {
         let (spec, grid, threadgroup) = hc::hc_mega_up_mix(q::HIDDEN, LOWRANK, bm, tm);
-        assert_common(&spec, ExactnessClass::BitExactMlx);
+        assert_common(&spec, ExactnessClass::Unspecified, true);
         assert_eq!(spec.inputs, ["mix_act", "w_up", "normed"]);
         assert_eq!(
             template_ints(&spec),
@@ -239,7 +239,7 @@ fn quantized_kernels_compile_for_every_bits_and_group_size() {
             {
                 let (spec, grid, threadgroup) =
                     hc::hc_mega_down_q_inj(WIDTH, LOWRANK, q::HC_COUNT, DOWN_TM, bits, group_size);
-                assert_common(&spec, ExactnessClass::Quantized);
+                assert_common(&spec, ExactnessClass::Quantized, true);
                 assert_eq!(spec.inputs, ["normed", "w_q", "w_s", "w_b"]);
                 assert_eq!(
                     template_ints(&spec),
@@ -280,7 +280,7 @@ fn quantized_kernels_compile_for_every_bits_and_group_size() {
             {
                 let (spec, grid, threadgroup) =
                     hc::hc_mega_down_q_noinj(WIDTH, LOWRANK, DOWN_TM, bits, group_size);
-                assert_common(&spec, ExactnessClass::Quantized);
+                assert_common(&spec, ExactnessClass::Quantized, true);
                 assert_eq!(spec.inputs, ["normed", "w_q", "w_s", "w_b"]);
                 assert_eq!(
                     template_ints(&spec),
@@ -317,7 +317,7 @@ fn quantized_kernels_compile_for_every_bits_and_group_size() {
             for (bm, tm) in UP_VARIANTS {
                 let (spec, grid, threadgroup) =
                     hc::hc_mega_up_q_mix(q::HIDDEN, LOWRANK, bm, tm, bits, group_size);
-                assert_common(&spec, ExactnessClass::Quantized);
+                assert_common(&spec, ExactnessClass::Quantized, true);
                 assert_eq!(spec.inputs, ["mix_act", "w_q", "w_s", "w_b", "normed"]);
                 assert_eq!(
                     template_ints(&spec),

@@ -11,17 +11,16 @@
 //! partition and dispatch numbers that describe how a kernel runs rather than
 //! what the workload looks like.
 //!
-//! [`ExactnessClass::BitExactMlx`] is declared only where EngineTailor compared
-//! that kernel's own output with stock MLX bit for bit, on a body identical to
-//! the one in `kernels/gpu`. The comparison is `mx.array_equal`, on `uint16`
-//! patterns for a BF16 output, recorded in EngineTailor's
-//! `qwen4-native-tip-reprofile-graph` run at candidate `37b80cc5`; `qsa_fast.py`
-//! and `attn_fused.py` are unchanged since. The other builders are
-//! [`ExactnessClass::Unspecified`], and each doc comment says what was measured
-//! in its place.
+//! No builder declares [`crate::ExactnessClass::BitExactMlx`]. EngineTailor's
+//! `qwen4-native-tip-reprofile-graph` run at candidate `37b80cc5` compared
+//! composed pipelines with stock MLX, with `mx.array_equal` on `uint16`
+//! patterns for a BF16 output: the index score with its mask on 30 trials,
+//! and each SDPA Pass 1 with Pass 2 and its gate on 120. `qsa_fast.py` and
+//! `attn_fused.py` are unchanged since. Each arm ran its own first stage, so
+//! no comparison isolates one body.
 
 use crate::shapes::qwen4;
-use crate::{DType, ExactnessClass, KernelSpec, OutputSpec, TemplateArg};
+use crate::{DType, KernelSpec, OutputSpec, TemplateArg};
 
 /// Rotary width the checkpoint rotates, `head_dim * partial_rotary_factor`
 /// (256 * 0.25). The engine passes `rotary.dim`; `qsa_fast.py` pins the
@@ -135,13 +134,12 @@ pub fn qsa_prep_qk(
 /// `position_selector` are indexed by `thread_index_in_simdgroup`, so 32
 /// entries is the whole table; the engine rejects any other width.
 ///
-/// Exactness: `Unspecified`. `qsa_fast.py`'s `decode_index_score_and_mask`
-/// records "Isolated 10L exactness 30/30 array_equal", and the run's RESULT
-/// says what that compared: the mask, against the MLX path's mask. The mask
-/// depends on the ranking of these order keys, not on their bit patterns, and
-/// no comparison of the keys themselves exists. The `qsa_decode_index_score`
-/// gate agrees with its host model on the ranking and on the bits of a
-/// minority of keys.
+/// Exactness: `Unspecified`. The 30/30 comparison the run records for the
+/// index score with its mask is of the mask, which [`qsa_decode_select_mask`]
+/// describes. The mask depends on the ranking of these order keys, not on
+/// their bit patterns, and no comparison of the keys themselves exists. The
+/// `qsa_decode_index_score` gate agrees with its host model on the ranking
+/// and on the bits of a minority of keys.
 pub fn qsa_decode_index_score(
     blocks: usize,
     pos_ndim: usize,
@@ -193,11 +191,15 @@ pub fn qsa_decode_index_score(
 /// plain `device bool*` and the spec sets neither `atomic_outputs` nor
 /// `init_value`: every mask byte is written.
 ///
-/// Exactness: `BitExactMlx`. The 30/30 `array_equal` of
-/// `decode_index_score_and_mask` is this kernel's own output, the mask, equal
-/// to the MLX path's mask over random and hard-magnitude (1e-2, 1.0, 1e2)
-/// trials. `qsa_fast.py` adds that it "selects exactly the same set
-/// (argpartition's [-k:] is the last k of MLX's stable ascending merge sort)".
+/// Exactness: `Unspecified`. `qsa_fast.py`'s `decode_index_score_and_mask`
+/// records "Isolated 10L exactness 30/30 array_equal across random and
+/// hard-magnitude (1e-2, 1.0, 1e2) trials", and the run's RESULT says what
+/// that compared: the mask, against the MLX path's mask. The mask is this
+/// kernel's own output, but each arm's mask came from its own scores, so the
+/// comparison does not isolate this body from [`qsa_decode_index_score`].
+/// `qsa_fast.py` adds that it "selects exactly the same set (argpartition's
+/// [-k:] is the last k of MLX's stable ascending merge sort)". The
+/// `qsa_decode_select_mask` gate matches a host sort on every mask byte.
 pub fn qsa_decode_select_mask(
     blocks: usize,
     block_topk: usize,
@@ -223,7 +225,6 @@ pub fn qsa_decode_select_mask(
         dtype: DType::Bool,
     }];
     spec.qualified_architectures = QUALIFIED;
-    spec.exactness = ExactnessClass::BitExactMlx;
     spec
 }
 

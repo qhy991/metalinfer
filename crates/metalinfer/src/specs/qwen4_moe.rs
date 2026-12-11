@@ -9,13 +9,18 @@
 //! architecture EngineTailor's qwen4 gate verified this family on. There is no
 //! paired metalinfer receipt for it.
 //!
-//! [`ExactnessClass::BitExactMlx`] on the two BF16 MXFP8 bodies rests on
-//! EngineTailor's `qwen4-native-mxfp8-gather-swiglu` and
-//! `qwen4-native-moe-down-combine` runs. Each compared the body's output with
-//! the stock MLX op sequence it replaces, using `mx.array_equal` on `uint16`
-//! patterns over 50 random and 280 hard-magnitude trials, all exact. Both
-//! bodies are identical at the commits those runs measured and at the
-//! revision `NOTICE` names. `moe_router_softmax_topk` has no such comparison.
+//! [`ExactnessClass::BitExactMlx`] on [`mxfp8_gather_gate_up_swiglu`] rests on
+//! EngineTailor's `qwen4-native-mxfp8-gather-swiglu` run at candidate
+//! `3963a8c2`. It compared the body's output with stock `mx.gather_qmm` in
+//! `mxfp8` mode followed by the library `swiglu`, using `mx.array_equal` on
+//! `uint16` patterns over 50 random and 280 hard-magnitude trials, all exact,
+//! for all three `(NSG, RPS)` variants. The body is identical at that commit
+//! and at the revision `NOTICE` names. No other builder declares a contract
+//! with MLX.
+//!
+//! The shared header turns FP contraction off around the BF16 epilogues and
+//! back on after them, so the weight dequantizers and the dot product run
+//! with the default contraction.
 
 use crate::{DType, ExactnessClass, KernelSpec, OutputSpec, TemplateArg};
 
@@ -41,11 +46,11 @@ const MXFP8_HEADER: &str = concat!(include_hdr!("mlx_preamble.h"), include_hdr!(
 /// `[32, (NI / (NSG * RPS)) * NSG, TOP_K]` and threadgroup `[32, NSG, 1]`.
 /// The engine's default variant is `NSG = 2`, `RPS = 1`.
 ///
-/// Exactness: the 330/330 comparison was against `mx.gather_qmm` in `mxfp8`
-/// mode followed by the library `swiglu`, for all three of the engine's
-/// `(NSG, RPS)` variants. The shared header gained the two
-/// `moe_exact_combine_*` functions after that run; this body does not call
-/// them.
+/// Exactness: [`ExactnessClass::BitExactMlx`]. The 330/330 comparison was
+/// against `mx.gather_qmm` in `mxfp8` mode followed by the library `swiglu`,
+/// for all three of the engine's `(NSG, RPS)` variants. The shared header
+/// gained the two `moe_exact_combine_*` functions after that run; this body
+/// does not call them.
 pub fn mxfp8_gather_gate_up_swiglu(
     k: usize,
     ni: usize,
@@ -97,9 +102,14 @@ pub fn mxfp8_gather_gate_up_swiglu(
 /// Returns `(spec, grid, threadgroup)` with grid
 /// `[32, (N / RPS) * (TOPK + 1), 1]` and threadgroup `[32, TOPK + 1, 1]`.
 ///
-/// Exactness: the 330/330 comparison was against the op sequence
-/// `mx.gather_qmm`, the shared SwiGLU, the shared `down_proj` GEMV and
-/// `fused_moe_combine`, with the full `E = 256` weights.
+/// Exactness: [`ExactnessClass::Unspecified`]. EngineTailor's
+/// `qwen4-native-moe-down-combine` run at candidate `33a5c40e` compared this
+/// body with the tip `41f75e14` op sequence, 330/330 `uint16` `array_equal`
+/// with the full `E = 256` weights. That sequence is `mx.gather_qmm`, the
+/// shared SwiGLU, the shared `down_proj` GEMV and oMLX's `fused_moe_combine`,
+/// a custom kernel rather than a stock MLX op, and no record compares that
+/// kernel with the stock composition it replaces. So the run shows this body
+/// matches the engine's decode path, not stock MLX.
 #[allow(clippy::too_many_arguments)]
 pub fn mxfp8_down_shared_combine(
     k: usize,
@@ -116,7 +126,6 @@ pub fn mxfp8_down_shared_combine(
         gpu_body!("mxfp8_down_shared_combine.metal"),
     )
     .header(MXFP8_HEADER)
-    .with_exactness(ExactnessClass::BitExactMlx)
     .with_fp_contract_off();
     spec.inputs = vec![
         "x_act".into(),
@@ -152,8 +161,7 @@ pub fn mxfp8_down_shared_combine(
 ///
 /// The shared simdgroup dequantizes inline, `w = scale * q + bias` per group of
 /// `GS` columns, so the routed half is unchanged and only the shared half is
-/// quantized. Opt-in, and the only MoE kernel here whose numerics are not
-/// bit-exact against the BF16 reference.
+/// quantized. Opt-in.
 ///
 /// Inputs: `x_act` BF16 `[1, 1, TOPK, 1, K]`; `w` U32 `[E, N, K / 4]`;
 /// `scales` U8 `[E, N, K / 32]`; `rhs` U32 `[1, 1, TOPK]`; `scores` BF16

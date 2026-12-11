@@ -138,7 +138,7 @@ fn qsa_specs_declare_their_contracts() {
             vec![1, 1, 1, BLOCKS * qwen4::INDEXER_COMPRESS_RATIO + tail],
             DType::Bool,
         )],
-        ExactnessClass::BitExactMlx,
+        ExactnessClass::Unspecified,
         false,
         true,
     );

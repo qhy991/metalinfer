@@ -10,7 +10,9 @@
 //!
 //! Every kernel takes the same header, `mlx_preamble.h` for `bfloat16_t` and
 //! the `bfloat` math overloads, then `qwen4_hc_mega.h` for the exact BF16
-//! epilogues and `hc_deq`.
+//! epilogues and `hc_deq`. That header turns FP contraction off around the
+//! BF16 epilogue functions and back on after them, so `fp_contract_off` is
+//! set only on the builders whose body calls one.
 //!
 //! A [`KernelSpec`] names its inputs but not their shapes, so each doc comment
 //! states the tensor the caller has to bind.
@@ -19,15 +21,17 @@
 //! architecture EngineTailor's qwen4 gate verified this family on. There is no
 //! paired metalinfer receipt for it.
 //!
-//! [`ExactnessClass::BitExactMlx`] on the BF16 bodies rests on EngineTailor's
-//! `qwen4-native-hc-megakernel` run at candidate `362ac320`. That run compared
-//! each body with stock MLX using `mx.array_equal` on `uint16` patterns: the
-//! norm reduction on 50 random and 280 hard-magnitude trials, each GEMV on 20
-//! mixed-scale trials, the BF16 epilogues on 4096 and 2048 values, and the
-//! composed site on 50 and 210 trials, all exact. The three templates and
-//! their header are identical at that commit and at the revision `NOTICE`
-//! names. [`hc_mega_norm_nowrite`] is the one BF16 body the run's record does
-//! not name.
+//! No builder declares [`ExactnessClass::BitExactMlx`]. EngineTailor's
+//! `qwen4-native-hc-megakernel` run at candidate `362ac320` compared the
+//! composed site with the stock MLX path using `mx.array_equal` on `uint16`
+//! patterns, 50 random and 210 hard-magnitude trials, all exact on `written`,
+//! `inj` and `mixed`, for both its two-launch and its three-launch variant.
+//! It also probed the pieces it transcribed, the norm reduction on 50 and 280
+//! trials, each GEMV on 20, and the BF16 epilogues on 4096 and 2048 values.
+//! The record does not say that a probe ran one of these bodies alone on its
+//! own output. The three templates and their header are identical at that
+//! commit and at the revision `NOTICE` names. Each doc comment says what was
+//! measured for its body.
 
 use crate::{DType, ExactnessClass, KernelSpec, OutputSpec, TemplateArg};
 
@@ -56,6 +60,15 @@ fn header() -> String {
 /// [hidden / 4, 1, 1]`, which is the engine's `[512, 4, 1]` and `[512, 1, 1]`
 /// at Qwen4's `hidden`. The thread group must be a multiple of 32 and at most
 /// 1024, because the body reduces through `threadgroup float local_sums[32]`.
+///
+/// Exactness: [`ExactnessClass::Unspecified`]. The site probe compared
+/// `written`, which is this body's `won` output, with the stock path's, 50/50
+/// and 210/210. The probe does not name `normed`, which the two launches
+/// after it read, and the 330/330 norm probe does not say which of the two
+/// generated norm bodies it ran.
+///
+/// The body reduces with the compiler's default contraction, as the stock
+/// `rms_single_row` does.
 pub fn hc_mega_norm_write(
     hidden: usize,
     hc_count: usize,
@@ -63,9 +76,7 @@ pub fn hc_mega_norm_write(
     let width = hidden * hc_count;
     let threads = hidden / 4;
     let mut spec = KernelSpec::new("hc_mega_norm_write", gpu_body!("hc_mega_norm_write.metal"))
-        .header(header())
-        .with_exactness(ExactnessClass::BitExactMlx)
-        .with_fp_contract_off();
+        .header(header());
     spec.inputs = vec![
         "hin".into(),
         "brn".into(),
@@ -101,9 +112,8 @@ pub fn hc_mega_norm_write(
 ///
 /// Exactness: [`ExactnessClass::Unspecified`]. The body is
 /// [`hc_mega_norm_write`]'s template with the residual write removed, so it
-/// reduces the same way. The run's record does not say which of the two
-/// generated norm bodies its probe ran, so this body has no recorded
-/// comparison with MLX.
+/// reduces the same way. The site probe compared `written`, which only the
+/// write body produces, so this body has no recorded comparison with MLX.
 pub fn hc_mega_norm_nowrite(
     hidden: usize,
     hc_count: usize,
@@ -111,8 +121,7 @@ pub fn hc_mega_norm_nowrite(
     let width = hidden * hc_count;
     let threads = hidden / 4;
     let mut spec = KernelSpec::new("hc_mega_norm_nowrite", gpu_body!("hc_mega_norm_nowrite.metal"))
-        .header(header())
-        .with_fp_contract_off();
+        .header(header());
     spec.inputs = vec!["hin".into(), "scl".into(), "eps".into()];
     spec.templates = vec![("HH", TemplateArg::Int(hidden as i32))];
     spec.output_shapes = vec![OutputSpec {
@@ -137,6 +146,13 @@ pub fn hc_mega_norm_nowrite(
 ///
 /// Dispatch: `grid = [ceil((lowrank + hc_count) / tm) * 256, 1, 1]`,
 /// `threadgroup = [256, 1, 1]`.
+///
+/// Exactness: [`ExactnessClass::Unspecified`]. The site probe compared the
+/// site's `inj` output with the stock path's, 50/50 and 210/210. That output
+/// is this body's, reached through the norm launch before it. The 20/20 probe
+/// of the `(260, 8192)` GEMV and the 4096/4096 probe of the BF16 epilogues
+/// measured the transcribed pieces; the record does not say they ran this
+/// body.
 pub fn hc_mega_down_inj(
     in_k: usize,
     lowrank: usize,
@@ -146,7 +162,6 @@ pub fn hc_mega_down_inj(
     let out_n = lowrank + hc_count;
     let mut spec = KernelSpec::new("hc_mega_down_inj", gpu_body!("hc_mega_down_inj.metal"))
         .header(header())
-        .with_exactness(ExactnessClass::BitExactMlx)
         .with_fp_contract_off();
     spec.inputs = vec!["normed".into(), "w_in".into()];
     spec.templates = vec![
@@ -179,6 +194,11 @@ pub fn hc_mega_down_inj(
 ///
 /// Dispatch: `grid = [ceil(lowrank / tm) * 256, 1, 1]`,
 /// `threadgroup = [256, 1, 1]`.
+///
+/// Exactness: [`ExactnessClass::Unspecified`]. No comparison in the run names
+/// this body. The 20/20 probe of the `(256, 8192)` GEMV does not say whether
+/// it ran this body or a bare transcription, and the site probe compared
+/// `inj`, which only [`hc_mega_down_inj`] writes.
 pub fn hc_mega_down_noinj(
     in_k: usize,
     lowrank: usize,
@@ -186,7 +206,6 @@ pub fn hc_mega_down_noinj(
 ) -> (KernelSpec, [usize; 3], [usize; 3]) {
     let mut spec = KernelSpec::new("hc_mega_down_noinj", gpu_body!("hc_mega_down_noinj.metal"))
         .header(header())
-        .with_exactness(ExactnessClass::BitExactMlx)
         .with_fp_contract_off();
     spec.inputs = vec!["normed".into(), "w_in".into()];
     spec.templates = vec![
@@ -219,6 +238,12 @@ pub fn hc_mega_down_noinj(
 /// `threadgroup = [bm * 32, 1, 1]`. `bm * tm` must divide `hidden`. The engine
 /// ships `bm = 8, tm = 2` as the default and `bm = 4, tm = 4` as its
 /// alternative; both compute the same reduction with the same 32-lane order.
+///
+/// Exactness: [`ExactnessClass::Unspecified`]. The site probe compared the
+/// site's `mixed` output with the stock path's, 50/50 and 210/210. That
+/// output is this body's, reached through the norm and down launches before
+/// it. The 20/20 probe of the `(8192, 256)` GEMV and the 2048/2048 probe of
+/// the stream mean measured the transcribed pieces.
 pub fn hc_mega_up_mix(
     hidden: usize,
     lowrank: usize,
@@ -227,7 +252,6 @@ pub fn hc_mega_up_mix(
 ) -> (KernelSpec, [usize; 3], [usize; 3]) {
     let mut spec = KernelSpec::new("hc_mega_up_mix", gpu_body!("hc_mega_up_mix.metal"))
         .header(header())
-        .with_exactness(ExactnessClass::BitExactMlx)
         .with_fp_contract_off();
     spec.inputs = vec!["mix_act".into(), "w_up".into(), "normed".into()];
     spec.templates = vec![
