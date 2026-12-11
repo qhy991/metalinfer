@@ -8,6 +8,14 @@
 //! Every spec sets `qualified_architectures = ["applegpu_g17d"]`, the
 //! architecture EngineTailor's qwen4 gate verified this family on. There is no
 //! paired metalinfer receipt for it.
+//!
+//! [`ExactnessClass::BitExactMlx`] on the two BF16 MXFP8 bodies rests on
+//! EngineTailor's `qwen4-native-mxfp8-gather-swiglu` and
+//! `qwen4-native-moe-down-combine` runs. Each compared the body's output with
+//! the stock MLX op sequence it replaces, using `mx.array_equal` on `uint16`
+//! patterns over 50 random and 280 hard-magnitude trials, all exact. Both
+//! bodies are identical at the commits those runs measured and at the
+//! revision `NOTICE` names. `moe_router_softmax_topk` has no such comparison.
 
 use crate::{DType, ExactnessClass, KernelSpec, OutputSpec, TemplateArg};
 
@@ -32,6 +40,12 @@ const MXFP8_HEADER: &str = concat!(include_hdr!("mlx_preamble.h"), include_hdr!(
 /// Returns `(spec, grid, threadgroup)` with grid
 /// `[32, (NI / (NSG * RPS)) * NSG, TOP_K]` and threadgroup `[32, NSG, 1]`.
 /// The engine's default variant is `NSG = 2`, `RPS = 1`.
+///
+/// Exactness: the 330/330 comparison was against `mx.gather_qmm` in `mxfp8`
+/// mode followed by the library `swiglu`, for all three of the engine's
+/// `(NSG, RPS)` variants. The shared header gained the two
+/// `moe_exact_combine_*` functions after that run; this body does not call
+/// them.
 pub fn mxfp8_gather_gate_up_swiglu(
     k: usize,
     ni: usize,
@@ -82,6 +96,10 @@ pub fn mxfp8_gather_gate_up_swiglu(
 ///
 /// Returns `(spec, grid, threadgroup)` with grid
 /// `[32, (N / RPS) * (TOPK + 1), 1]` and threadgroup `[32, TOPK + 1, 1]`.
+///
+/// Exactness: the 330/330 comparison was against the op sequence
+/// `mx.gather_qmm`, the shared SwiGLU, the shared `down_proj` GEMV and
+/// `fused_moe_combine`, with the full `E = 256` weights.
 #[allow(clippy::too_many_arguments)]
 pub fn mxfp8_down_shared_combine(
     k: usize,
@@ -214,13 +232,17 @@ pub fn mxfp8_down_shared_w8_combine(
 /// Templates: `T` (BF16), `NE`, `K`. `NE % 128 == 0`, `NE <= 4096`, `0 < K <= NE`.
 ///
 /// Returns `(spec, grid, threadgroup)` with `[32, 1, 1]` for both.
+///
+/// Exactness: [`ExactnessClass::Unspecified`]. ApxInf's `moe_decode.rs` opens
+/// with "Bit-exact single-token MoE decode kernels", and no comparison with
+/// MLX is recorded for this body. The `moe_router_softmax_topk` gate checks
+/// the indices exactly and the scores to four BF16 ULP against a host model.
 pub fn moe_router_softmax_topk(ne: usize, k: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
     let mut spec = KernelSpec::new(
         "moe_router_softmax_topk",
         gpu_body!("moe_router_softmax_topk.metal"),
     )
-    .header(include_hdr!("mlx_preamble.h").to_string() + include_hdr!("qwen4_moe_router_topk.h"))
-    .with_exactness(ExactnessClass::BitExactMlx);
+    .header(include_hdr!("mlx_preamble.h").to_string() + include_hdr!("qwen4_moe_router_topk.h"));
     spec.inputs = vec!["logits".into()];
     spec.templates = vec![
         ("T", TemplateArg::DType(DType::BF16)),

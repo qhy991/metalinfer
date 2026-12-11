@@ -93,7 +93,7 @@ fn qsa_specs_declare_their_contracts() {
             ("queries", vec![1, h, ROWS, d], DType::BF16),
             ("keys", vec![1, kh, ROWS, d], DType::BF16),
         ],
-        ExactnessClass::BitExactMlx,
+        ExactnessClass::Unspecified,
         true,
         true,
     );
@@ -116,7 +116,7 @@ fn qsa_specs_declare_their_contracts() {
         ],
         &[("POS_NDIM", TemplateArg::Int(3))],
         &[("order_keys", vec![BLOCKS], DType::U32)],
-        ExactnessClass::BitExactMlx,
+        ExactnessClass::Unspecified,
         true,
         true,
     );
@@ -159,7 +159,7 @@ fn qsa_specs_declare_their_contracts() {
             ("sums", vec![h * qsa::DENSE_BLOCKS], DType::F32),
             ("maxs", vec![h * qsa::DENSE_BLOCKS], DType::F32),
         ],
-        ExactnessClass::BitExactMlx,
+        ExactnessClass::Unspecified,
         false,
         false,
     );
@@ -181,7 +181,7 @@ fn qsa_specs_declare_their_contracts() {
             ("sums", vec![h, BLOCKS], DType::F32),
             ("maxs", vec![h, BLOCKS], DType::F32),
         ],
-        ExactnessClass::BitExactMlx,
+        ExactnessClass::Unspecified,
         false,
         false,
     );
@@ -198,7 +198,7 @@ fn qsa_specs_declare_their_contracts() {
             ("BLOCKS", TemplateArg::Int(BLOCKS as i32)),
         ],
         &[("out", vec![1, 1, h * d], DType::BF16)],
-        ExactnessClass::BitExactMlx,
+        ExactnessClass::Unspecified,
         true,
         true,
     );

@@ -31,8 +31,8 @@ fn alloc(launcher: &Launcher, shape: &[usize], dtype: DType) -> Tensor {
     Tensor::allocate(launcher.device().device(), shape, dtype).expect("allocate tensor")
 }
 
-/// The five BF16 kernels and the three quantized ones each declare one
-/// exactness class. Both classes require `#pragma clang fp contract(off)`.
+/// Every kernel in this family declares one exactness class and pins
+/// `#pragma clang fp contract(off)`.
 fn assert_common(spec: &metalinfer::KernelSpec, expected: ExactnessClass) {
     assert_eq!(spec.exactness, expected, "{} exactness", spec.name);
     assert!(spec.fp_contract_off, "{} must pin fp contract off", spec.name);
@@ -94,7 +94,7 @@ fn norm_kernels_compile_and_declare_their_contract() {
 
     {
         let (spec, grid, threadgroup) = hc::hc_mega_norm_nowrite(q::HIDDEN, q::HC_COUNT);
-        assert_common(&spec, ExactnessClass::BitExactMlx);
+        assert_common(&spec, ExactnessClass::Unspecified);
         assert_eq!(spec.inputs, ["hin", "scl", "eps"]);
         assert_eq!(template_ints(&spec), [("HH", q::HIDDEN as i32)]);
         assert_eq!(spec.output_shapes.len(), 1);

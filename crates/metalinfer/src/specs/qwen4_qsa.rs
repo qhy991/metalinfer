@@ -10,6 +10,15 @@
 //! values live in [`crate::shapes::qwen4`]; the constants here are the rotary,
 //! partition and dispatch numbers that describe how a kernel runs rather than
 //! what the workload looks like.
+//!
+//! [`ExactnessClass::BitExactMlx`] is declared only where EngineTailor compared
+//! that kernel's own output with stock MLX bit for bit, on a body identical to
+//! the one in `kernels/gpu`. The comparison is `mx.array_equal`, on `uint16`
+//! patterns for a BF16 output, recorded in EngineTailor's
+//! `qwen4-native-tip-reprofile-graph` run at candidate `37b80cc5`; `qsa_fast.py`
+//! and `attn_fused.py` are unchanged since. The other builders are
+//! [`ExactnessClass::Unspecified`], and each doc comment says what was measured
+//! in its place.
 
 use crate::shapes::qwen4;
 use crate::{DType, ExactnessClass, KernelSpec, OutputSpec, TemplateArg};
@@ -57,9 +66,11 @@ const QUALIFIED: &[&str] = &["applegpu_g17d"];
 /// other than 1 takes the YaRN path, which rotates in `T` under
 /// `#pragma clang fp contract(off)`.
 ///
-/// Exactness: `attn_fused.py`'s module docstring says the kernels replace the
-/// MLX ops "with the same float operations in the same order" and the norms
-/// follow MLX's `rms_single_row` "lane for lane".
+/// Exactness: `Unspecified`. `attn_fused.py`'s module docstring says the
+/// kernels replace the MLX ops "with the same float operations in the same
+/// order" and the norms follow MLX's `rms_single_row` "lane for lane". The
+/// `qsa_prep_qk` gates match a host model of the body bit for bit. Neither is
+/// a comparison with MLX.
 pub fn qsa_prep_qk(
     dtype: DType,
     rows: usize,
@@ -102,7 +113,6 @@ pub fn qsa_prep_qk(
         },
     ];
     spec.qualified_architectures = QUALIFIED;
-    spec.exactness = ExactnessClass::BitExactMlx;
     spec.fp_contract_off = true;
     (spec, [64 * (heads + kv_heads), rows, 1], [64, 1, 1])
 }
@@ -125,9 +135,13 @@ pub fn qsa_prep_qk(
 /// `position_selector` are indexed by `thread_index_in_simdgroup`, so 32
 /// entries is the whole table; the engine rejects any other width.
 ///
-/// Exactness: `qsa_fast.py`'s `decode_index_score_and_mask` records "Isolated
-/// 10L exactness 30/30 array_equal" and the body calls its norm "Exact MLX
-/// rms_single_row<float, 4>".
+/// Exactness: `Unspecified`. `qsa_fast.py`'s `decode_index_score_and_mask`
+/// records "Isolated 10L exactness 30/30 array_equal", and the run's RESULT
+/// says what that compared: the mask, against the MLX path's mask. The mask
+/// depends on the ranking of these order keys, not on their bit patterns, and
+/// no comparison of the keys themselves exists. The `qsa_decode_index_score`
+/// gate agrees with its host model on the ranking and on the bits of a
+/// minority of keys.
 pub fn qsa_decode_index_score(
     blocks: usize,
     pos_ndim: usize,
@@ -156,7 +170,6 @@ pub fn qsa_decode_index_score(
         dtype: DType::U32,
     }];
     spec.qualified_architectures = QUALIFIED;
-    spec.exactness = ExactnessClass::BitExactMlx;
     spec.fp_contract_off = true;
     (spec, [blocks.div_ceil(4) * 128, 1, 1], [128, 1, 1])
 }
@@ -180,7 +193,10 @@ pub fn qsa_decode_index_score(
 /// plain `device bool*` and the spec sets neither `atomic_outputs` nor
 /// `init_value`: every mask byte is written.
 ///
-/// Exactness: `qsa_fast.py` says the kernel "selects exactly the same set
+/// Exactness: `BitExactMlx`. The 30/30 `array_equal` of
+/// `decode_index_score_and_mask` is this kernel's own output, the mask, equal
+/// to the MLX path's mask over random and hard-magnitude (1e-2, 1.0, 1e2)
+/// trials. `qsa_fast.py` adds that it "selects exactly the same set
 /// (argpartition's [-k:] is the last k of MLX's stable ascending merge sort)".
 pub fn qsa_decode_select_mask(
     blocks: usize,
@@ -229,9 +245,11 @@ pub fn qsa_decode_select_mask(
 /// `values_strides`. `queries` is indexed without strides, so it must be
 /// row-contiguous in `[1, heads, rows, head_dim]`.
 ///
-/// Exactness: `qsa_fast.py`'s `dense_decode_sdpa_gate` calls this pass
-/// "Bit-exact 2-pass dense SDPA" with "120/120 hard-magnitude uint16
-/// array_equal".
+/// Exactness: `Unspecified`. `qsa_fast.py` calls `dense_decode_sdpa_gate`
+/// "Bit-exact 2-pass dense SDPA", but the 120/120 count in its docstring
+/// belongs to the Pass-2 gate kernel, and this Pass 1 has no comparison of its
+/// own. `attn_fused.py` says only that its kernels use "the same float
+/// operations in the same order".
 pub fn qsa_dense_sdpa_pass1(
     dtype: DType,
     rows: usize,
@@ -279,7 +297,6 @@ pub fn qsa_dense_sdpa_pass1(
     ];
     spec.row_contiguous = false;
     spec.qualified_architectures = QUALIFIED;
-    spec.exactness = ExactnessClass::BitExactMlx;
     (spec, [32 * kv_heads, gqa, blocks * rows], [32, gqa, 1])
 }
 
@@ -301,10 +318,13 @@ pub fn qsa_dense_sdpa_pass1(
 /// `keys_strides`, `values_strides`, `mask_strides` and `queries_strides`, so
 /// the cache views need only be contiguous along `head_dim`.
 ///
-/// Exactness: `qsa_fast.py` describes this kernel as MLX's two passes
-/// "transcribed, except that a partition first ballots its mask bytes 32 at a
-/// time ... same partitions, same visiting order, same float operations, same
-/// bits".
+/// Exactness: `Unspecified`. `qsa_fast.py` describes this kernel as MLX's two
+/// passes "transcribed, except that a partition first ballots its mask bytes
+/// 32 at a time ... same partitions, same visiting order, same float
+/// operations, same bits". The 120/120 `uint16` `array_equal` in
+/// `masked_decode_sdpa_gate` compares the output of this kernel composed with
+/// [`qsa_sdpa_pass2_gate`], not the partials, sums and maxs this kernel
+/// writes.
 pub fn qsa_masked_sdpa_pass1(
     dtype: DType,
     head_dim: usize,
@@ -351,7 +371,6 @@ pub fn qsa_masked_sdpa_pass1(
     ];
     spec.row_contiguous = false;
     spec.qualified_architectures = QUALIFIED;
-    spec.exactness = ExactnessClass::BitExactMlx;
     (spec, [32 * kv_heads, gqa, blocks], [32, gqa, 1])
 }
 
@@ -371,8 +390,11 @@ pub fn qsa_masked_sdpa_pass1(
 /// come from `mlx_preamble.h`. The body also needs `Limits<U>::finite_min`,
 /// which that header does not supply, so this spec adds `limits.h`.
 ///
-/// Exactness: `qsa_fast.py`'s `masked_decode_sdpa_gate` records "Hard-magnitude
-/// exactness 120/120 uint16 array_equal (1e-3..1e3)".
+/// Exactness: `Unspecified`. `qsa_fast.py`'s `masked_decode_sdpa_gate` records
+/// "Hard-magnitude exactness 120/120 uint16 array_equal (1e-3..1e3)". That
+/// comparison is of the composed Pass 1, Pass 2 and gate. It shows the pair
+/// is bit-exact as a pipeline, not that this kernel's output is bit-exact for
+/// any partials it is handed.
 pub fn qsa_sdpa_pass2_gate(
     dtype: DType,
     head_dim: usize,
@@ -400,7 +422,6 @@ pub fn qsa_sdpa_pass2_gate(
         dtype,
     }];
     spec.qualified_architectures = QUALIFIED;
-    spec.exactness = ExactnessClass::BitExactMlx;
     spec.fp_contract_off = true;
     (spec, [heads * 1024, 1, 1], [1024, 1, 1])
 }

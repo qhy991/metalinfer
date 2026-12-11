@@ -144,10 +144,14 @@ pub fn gdn_decode_step(hk: usize, hv: usize) -> (KernelSpec, [usize; 3], [usize;
 /// The host contract is `Dk == 128`, `Dv % 16 == 0`, `Hk > 0`, `Hk` dividing
 /// `Hv`, and `L > 0`.
 ///
-/// ApxInf's `gated_delta.rs` claims only that the reductions "use the selected
-/// layout's FP32 order", a different order from its other two layouts, so the
-/// spec declares [`ExactnessClass::ReorderedFp32`]. The MSL carries no
-/// `#pragma clang fp contract(off)`, so `fp_contract_off` stays false.
+/// The spec declares [`ExactnessClass::ReorderedFp32`]: the body reduces over
+/// `Dk` in FP32, eight lanes at a time, where the reference sums in index
+/// order. What was measured is the two `qwen4_gated_delta_pipelined_16*`
+/// gates, against a host reference of the recurrence in f64. At Qwen4's head
+/// geometry `next_state` is within 3.7e-8 at a peak of 0.227 and `y` within
+/// 9.7e-4 at a peak of 0.469, which is one BF16 ULP. No comparison with MLX's
+/// own kernel exists. The MSL carries no `#pragma clang fp contract(off)`, so
+/// `fp_contract_off` stays false.
 pub fn gated_delta_pipelined_16(
     dk: usize,
     dv: usize,

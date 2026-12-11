@@ -214,7 +214,7 @@ fn moe_router_softmax_topk_declares_its_contract_and_compiles() {
                 ("indices", &[1, 1, k], DType::U32),
                 ("scores", &[1, 1, k], DType::BF16),
             ],
-            ExactnessClass::BitExactMlx,
+            ExactnessClass::Unspecified,
             false,
         );
         assert_eq!(grid, [32, 1, 1]);

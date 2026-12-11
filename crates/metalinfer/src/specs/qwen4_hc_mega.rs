@@ -18,6 +18,16 @@
 //! Every spec sets `qualified_architectures = ["applegpu_g17d"]`, the
 //! architecture EngineTailor's qwen4 gate verified this family on. There is no
 //! paired metalinfer receipt for it.
+//!
+//! [`ExactnessClass::BitExactMlx`] on the BF16 bodies rests on EngineTailor's
+//! `qwen4-native-hc-megakernel` run at candidate `362ac320`. That run compared
+//! each body with stock MLX using `mx.array_equal` on `uint16` patterns: the
+//! norm reduction on 50 random and 280 hard-magnitude trials, each GEMV on 20
+//! mixed-scale trials, the BF16 epilogues on 4096 and 2048 values, and the
+//! composed site on 50 and 210 trials, all exact. The three templates and
+//! their header are identical at that commit and at the revision `NOTICE`
+//! names. [`hc_mega_norm_nowrite`] is the one BF16 body the run's record does
+//! not name.
 
 use crate::{DType, ExactnessClass, KernelSpec, OutputSpec, TemplateArg};
 
@@ -88,6 +98,12 @@ pub fn hc_mega_norm_write(
 /// `bf16(hin * rsqrt(mean(hin^2) + eps) * scl)` per stream row.
 ///
 /// Dispatch matches [`hc_mega_norm_write`].
+///
+/// Exactness: [`ExactnessClass::Unspecified`]. The body is
+/// [`hc_mega_norm_write`]'s template with the residual write removed, so it
+/// reduces the same way. The run's record does not say which of the two
+/// generated norm bodies its probe ran, so this body has no recorded
+/// comparison with MLX.
 pub fn hc_mega_norm_nowrite(
     hidden: usize,
     hc_count: usize,
@@ -96,7 +112,6 @@ pub fn hc_mega_norm_nowrite(
     let threads = hidden / 4;
     let mut spec = KernelSpec::new("hc_mega_norm_nowrite", gpu_body!("hc_mega_norm_nowrite.metal"))
         .header(header())
-        .with_exactness(ExactnessClass::BitExactMlx)
         .with_fp_contract_off();
     spec.inputs = vec!["hin".into(), "scl".into(), "eps".into()];
     spec.templates = vec![("HH", TemplateArg::Int(hidden as i32))];
