@@ -33,8 +33,10 @@ The Qwen4-35B-A3B-FP8 kernels (kernels/gpu/hc_mega_*.metal, mxfp8_*.metal,
 qsa_*.metal, and kernels/include/qwen4_*.h) are extracted by
 tools/extract_qwen4_engine.py from EngineTailor's qwen4 engine at revision
 ec3a1d01e330f15fb0f8fffddf95ce8338d2c6df
-(enginetailor/models/qwen4/vendor/mlx_vlm/models/qwen4_exp). Those files carry
-`# SPDX-License-Identifier: Apache-2.0`: they are oMLX 0.8.2's
+(enginetailor/models/qwen4/vendor/mlx_vlm/models/qwen4_exp). The four engine
+modules the extractor reads (`fast_decode.py`, `moe_fused.py`, `qsa_fast.py`,
+`attn_fused.py`) carry `# SPDX-License-Identifier: Apache-2.0`; the extracted
+files do not repeat the line. They are oMLX 0.8.2's
 `mlx_vlm/models/qwen4_exp` with EngineTailor's kernels. Copyright (c) 2026
 Haiyan Qin, MIT License, with the oMLX portions Apache-2.0. See
 https://github.com/qhy991/EngineTailor for the upstream.
