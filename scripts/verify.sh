@@ -12,11 +12,9 @@ python3 -I tools/test_power.py
 echo "=== 3. Rust workspace tests (warnings denied) ==="
 RUSTFLAGS="-D warnings" cargo test --workspace --quiet
 
-echo "=== 4. Rust GPU correctness gates (15 gates) ==="
+echo "=== 4. Rust GPU correctness gates ==="
 cargo build --release -p metalinfer-bench --quiet
-for g in packed_residual_rmsnorm causal_depthwise_conv moe_slot_plan_m4          multirow_gemv_bf16 multirow_gemv_qkv3 sample_gumbel_gpu          sample_topkp_collect xattn_verify accept_len          h3_gate_adaln_bf16 h3_qkv_rope_bf16          h3_gate_adaln_quantize_int8 h3_quantize_bf16_int8_rows          paged_kv_write paged_attention_decode; do
-  target/release/metalinfer-bench gate "$g"
-done
+target/release/metalinfer-bench gate all
 
 echo "=== 5. Python MLX + PyTorch MPS parity tests ==="
 uv run python -m unittest discover -s python/tests -v

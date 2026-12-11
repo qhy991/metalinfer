@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! metalinfer-bench gate <kernel>            # run a kernel's correctness gate
+//! metalinfer-bench gate all                 # run every registered gate
 //! metalinfer-bench bench <kernel>           # paired ABBA timing, writes a receipt
 //! metalinfer-bench power-loop <k> <seconds> # steady load for a power sampler
 //! metalinfer-bench list                     # list kernels with specs and evidence
@@ -82,6 +83,44 @@ fn qwen4_gate(name: &str) -> Option<Result<(), String>> {
         .map(|(_, run)| run())
 }
 
+/// The gates outside the Qwen4 registry, in catalog order, each with the
+/// function its name runs.
+const BASE_GATES: [GateRow; 15] = [
+    ("packed_residual_rmsnorm", gate_packed_residual_rmsnorm),
+    ("causal_depthwise_conv", gate_causal_depthwise_conv),
+    ("moe_slot_plan_m4", gate_moe_slot_plan_m4),
+    ("multirow_gemv_bf16", gate_multirow_gemv_bf16),
+    ("multirow_gemv_qkv3", gate_multirow_gemv_qkv3),
+    ("sample_gumbel_gpu", gate_sample_gumbel_gpu),
+    ("sample_topkp_collect", gate_sample_topkp_collect),
+    ("xattn_verify", gate_xattn_verify),
+    ("accept_len", gate_accept_len),
+    ("h3_gate_adaln_bf16", gate_h3_gate_adaln_bf16),
+    ("h3_qkv_rope_bf16", gate_h3_qkv_rope_bf16),
+    (
+        "h3_gate_adaln_quantize_int8",
+        gate_h3_gate_adaln_quantize_int8,
+    ),
+    (
+        "h3_quantize_bf16_int8_rows",
+        gate_h3_quantize_bf16_int8_rows,
+    ),
+    ("paged_kv_write", gate_paged_kv_write),
+    ("paged_attention_decode", gate_paged_attention_decode),
+];
+
+/// Every registered gate: [`BASE_GATES`], then the Qwen4 registry.
+fn gate_all() -> Result<(), String> {
+    for name in BASE_GATES
+        .iter()
+        .map(|(gate, _)| *gate)
+        .chain(qwen4_gates().map(|(gate, _)| *gate))
+    {
+        gate(name)?;
+    }
+    Ok(())
+}
+
 /// `.metal` files under `kernels/gpu`, counted rather than written down, so
 /// the catalog cannot drift from the tree.
 fn gpu_shader_count() -> usize {
@@ -117,13 +156,9 @@ fn list() -> Result<(), String> {
     println!("  paged attention (evidence/pytorch-mps.md):  paged_kv_write (in-place), paged_attention_decode");
   println!("  ANE boundary (evidence/ane.md):             ane_tile_handoff, ane_tile_merge");
     println!();
-    println!("Registered Rust correctness gates (`metalinfer-bench gate <name>`):");
-    println!("  packed_residual_rmsnorm, causal_depthwise_conv, moe_slot_plan_m4,");
-    println!("  multirow_gemv_bf16, multirow_gemv_qkv3, sample_gumbel_gpu,");
-    println!("  sample_topkp_collect, xattn_verify, accept_len,");
-    println!("  h3_gate_adaln_bf16, h3_qkv_rope_bf16,");
-    println!("  h3_gate_adaln_quantize_int8, h3_quantize_bf16_int8_rows,");
-    println!("  paged_kv_write, paged_attention_decode");
+    println!("Registered Rust correctness gates (`metalinfer-bench gate <name>`, or `gate all`):");
+    let base: Vec<&str> = BASE_GATES.iter().map(|(gate, _)| *gate).collect();
+    println!("  {}", base.join(", "));
     let qwen4: Vec<&str> = qwen4_gates().map(|(gate, _)| *gate).collect();
     println!("  qwen4: {}", qwen4.join(", "));
     println!();
@@ -137,27 +172,16 @@ fn list() -> Result<(), String> {
 }
 /// Correctness gate. Runs one kernel against a host reference.
 fn gate(name: &str) -> Result<(), String> {
+    if name == "all" {
+        return gate_all();
+    }
     if let Some(result) = qwen4_gate(name) {
         return result;
     }
-    match name {
-        "packed_residual_rmsnorm" => gate_packed_residual_rmsnorm(),
-        "causal_depthwise_conv" => gate_causal_depthwise_conv(),
-        "moe_slot_plan_m4" => gate_moe_slot_plan_m4(),
-        "multirow_gemv_bf16" => gate_multirow_gemv_bf16(),
-        "multirow_gemv_qkv3" => gate_multirow_gemv_qkv3(),
-        "sample_gumbel_gpu" => gate_sample_gumbel_gpu(),
-        "sample_topkp_collect" => gate_sample_topkp_collect(),
-        "xattn_verify" => gate_xattn_verify(),
-        "accept_len" => gate_accept_len(),
-        "h3_gate_adaln_bf16" => gate_h3_gate_adaln_bf16(),
-        "h3_qkv_rope_bf16" => gate_h3_qkv_rope_bf16(),
-        "h3_gate_adaln_quantize_int8" => gate_h3_gate_adaln_quantize_int8(),
-        "h3_quantize_bf16_int8_rows" => gate_h3_quantize_bf16_int8_rows(),
-        "paged_kv_write" => gate_paged_kv_write(),
-        "paged_attention_decode" => gate_paged_attention_decode(),
-        other => Err(format!(
-            "no gate for `{other}`. See evidence/*.md for each kernel's contract."
+    match BASE_GATES.iter().find(|(gate, _)| *gate == name) {
+        Some((_, run)) => run(),
+        None => Err(format!(
+            "no gate for `{name}`. See evidence/*.md for each kernel's contract."
         )),
     }
 }
