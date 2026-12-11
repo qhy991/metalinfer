@@ -431,6 +431,7 @@ fn gate_decode_index_score() -> Result<(), String> {
 
         let mut err = Error::new("qsa_decode_index_score", SCORE_BLOCKS);
         let mut order_mismatch = 0usize;
+        let mut host_scores = vec![0f32; SCORE_BLOCKS];
         for b in 0..SCORE_BLOCKS {
             let mut total = 0f32;
             for rotated in &q_rot {
@@ -446,6 +447,7 @@ fn gate_decode_index_score() -> Result<(), String> {
                 total += simd_sum32(lanes).max(0.0);
             }
             let expected = total / divisor;
+            host_scores[b] = expected;
             let observed = f32::from_bits(got[b]);
             err.observe_f32(b, observed, expected);
             if got[b] != expected.to_bits() {
@@ -456,17 +458,12 @@ fn gate_decode_index_score() -> Result<(), String> {
         // GPU's fast cos/sin: the score can move, so the check is on the value.
         err.check_f32(1e-4, "order keys")?;
 
-        // The keys must rank the blocks the way the host scores do. The scores
-        // grow with the block index, so the two rankings can only differ where
-        // the two scores are within one FP32 ULP of each other.
+        // The keys must rank the blocks the way the host scores do, because the
+        // select mask reads only the order.
         let mut by_kernel: Vec<usize> = (0..SCORE_BLOCKS).collect();
         by_kernel.sort_by(|&a, &b| got[b].cmp(&got[a]).then(a.cmp(&b)));
         let mut by_host: Vec<usize> = (0..SCORE_BLOCKS).collect();
-        by_host.sort_by(|&a, &b| {
-            f32::from_bits(got[b])
-                .partial_cmp(&f32::from_bits(got[a]))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        by_host.sort_by(|&a, &b| host_scores[b].total_cmp(&host_scores[a]));
         let rank_mismatch = by_kernel
             .iter()
             .zip(&by_host)
