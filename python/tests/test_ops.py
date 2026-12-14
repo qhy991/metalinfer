@@ -282,6 +282,29 @@ class TestMetalInferOps(unittest.TestCase):
         diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
         self.assertLessEqual(diff, 2e-2)
 
+    def test_moe_swiglu_device_scales(self) -> None:
+        values = mx.random.normal((8, 2304)).astype(mx.bfloat16)
+        indices = mx.arange(8, dtype=mx.uint32)
+        scales = mx.arange(1, 9, dtype=mx.float32)
+
+        @mx.compile
+        def run(factor):
+            return mi.moe_swiglu_scaled(
+                values, gate_cap=mx.array(4.0), up_cap=mx.array([25.0]),
+                expert_indices=indices, global_scales=scales, post_scale=factor,
+            )
+
+        for factor in (0.25, 0.5):
+            expected = mi.moe_swiglu_scaled(
+                values, gate_cap=4.0, up_cap=25.0, expert_indices=indices,
+                global_scales=scales, post_scale=factor,
+            )
+            self.assertTrue(mx.array_equal(run(mx.array(factor)), expected).item())
+        with self.assertRaisesRegex(ValueError, "together"):
+            mi.moe_swiglu_scaled(values, expert_indices=indices)
+        with self.assertRaisesRegex(ValueError, "per row"):
+            mi.moe_swiglu_scaled(values, expert_indices=indices[:-1], global_scales=scales)
+
     def test_l2_clip_fused_parity(self) -> None:
         mx.random.seed(106)
         b, l, h, d = 1, 64, 16, 128
@@ -296,6 +319,34 @@ class TestMetalInferOps(unittest.TestCase):
         ref = xf * m * tau.reshape(1, l, 1, 1)
         mx.eval(got, ref)
         self.assertLessEqual(float(mx.max(mx.abs(got - ref)).item()), 1e-5)
+
+    def test_l2_clip_fused_views_and_device_threshold(self) -> None:
+        clip = mx.compile(mi.l2_clip_fused)
+        for width in (16, 128):
+            for dtype in (mx.bfloat16, mx.float16):
+                with self.subTest(width=width, dtype=dtype):
+                    values = mx.ones((2, 3, 4, width + 8), dtype=dtype)[..., :width]
+                    scale = (mx.arange(width * 4, dtype=mx.float32) / 64).reshape(width, 4).T
+                    tau = mx.arange(1, 7, dtype=mx.float32)[::2]
+                    for limit in (1.0, 512.0):
+                        threshold = mx.array(limit)
+                        got = clip(values, scale, threshold, tau)
+                        scaled = values.astype(mx.float32) * scale
+                        norm = mx.sqrt(mx.sum(scaled * scaled, axis=-1, keepdims=True))
+                        clipped = (scaled * mx.minimum(threshold / (norm + 1e-6), 1.0)).astype(dtype)
+                        expected = (clipped.astype(mx.float32) * tau.reshape(1, 3, 1, 1)).astype(dtype)
+                        self.assertTrue(mx.array_equal(got, expected).item())
+                    scalar = mi.l2_clip_fused(values, mx.array(0.5), mx.array(512.0))
+                    self.assertTrue(mx.array_equal(scalar, values * 0.5).item())
+
+    def test_l2_clip_fused_rejects_invalid_layouts(self) -> None:
+        values = mx.ones((1, 3, 4, 16))
+        with self.assertRaisesRegex(ValueError, "scale"):
+            mi.l2_clip_fused(values, mx.ones((4, 15)), 1.0)
+        with self.assertRaisesRegex(ValueError, "tau"):
+            mi.l2_clip_fused(values, mx.ones((1,)), 1.0, mx.ones((2,)))
+        with self.assertRaisesRegex(ValueError, "divisible"):
+            mi.l2_clip_fused(values[..., :15], mx.ones((1,)), 1.0)
 
     def test_attn_res_parity(self) -> None:
         mx.random.seed(107)
@@ -312,6 +363,26 @@ class TestMetalInferOps(unittest.TestCase):
         ref = mx.sum(w[:, :, :, None] * stacked[:, :, None, :], axis=1)
         mx.eval(got, ref)
         self.assertLessEqual(float(mx.max(mx.abs(got - ref)).item()), 1e-5)
+
+    def test_attn_res_streams(self) -> None:
+        mx.random.seed(108)
+        for count in (2, 3, 4, 5):
+            for width in (257, 2304):
+                with self.subTest(count=count, width=width):
+                    streams = tuple(mx.random.normal((3, width)) for _ in range(count))
+                    query = mx.random.normal((3, width))
+                    scale = width ** -0.5
+                    actual = mi.attn_res_streams(streams, query, scale)
+                    stacked = mx.stack(streams, axis=1)
+                    scores = mx.sum(stacked[:, :, None, :] * query[None, None, :, :], axis=-1) * scale
+                    weights = mx.softmax(scores, axis=1, precise=True)
+                    expected = mx.sum(weights[..., None] * stacked[:, :, None, :], axis=1)
+                    self.assertEqual(actual.shape, (3, 3, width))
+                    self.assertLess(mx.max(mx.abs(actual - expected)).item(), 1e-5)
+        with self.assertRaisesRegex(ValueError, "two to five"):
+            mi.attn_res_streams(streams[:1], query, scale)
+        with self.assertRaisesRegex(ValueError, "matching"):
+            mi.attn_res(streams[0], streams[1][:1], streams[2], query, scale)
 
     def test_h3_gate_adaln_bf16_parity(self) -> None:
         mx.random.seed(201)

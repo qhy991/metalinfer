@@ -889,14 +889,20 @@ def prefill_residual_rms(
     return res.reshape(orig_shape), nrm.reshape(orig_shape)
 
 
+def _scalar_f32(value: float | mx.array) -> mx.array:
+    if isinstance(value, mx.array):
+        return value.reshape(1).astype(mx.float32)
+    return mx.array([value], dtype=mx.float32)
+
+
 def moe_swiglu_scaled(
     y: mx.array,
     *,
-    gate_cap: float = 7.0,
-    up_cap: float = 7.0,
+    gate_cap: float | mx.array = 7.0,
+    up_cap: float | mx.array = 7.0,
     expert_indices: Optional[mx.array] = None,
     global_scales: Optional[mx.array] = None,
-    post_scale: float = 1.0,
+    post_scale: float | mx.array = 1.0,
 ) -> mx.array:
     """Fused softcapped MoE SwiGLU with optional per-expert NVFP4 post-scaling.
 
@@ -904,22 +910,26 @@ def moe_swiglu_scaled(
     ``y`` has interleaved gate/up pairs of shape ``[P, 2 * I]``.
     Returns ``[P, I]`` of the same dtype as ``y``.
     """
-    if y.ndim != 2 or y.shape[1] % 2 != 0:
+    if y.ndim != 2 or min(y.shape) == 0 or y.shape[1] % 2 != 0:
         raise ValueError(f"moe_swiglu_scaled expects shape [P, 2*I], got {y.shape}")
     pairs, two_i = y.shape
     i_dim = two_i // 2
-    has_s = expert_indices is not None and global_scales is not None
+    if (expert_indices is None) != (global_scales is None):
+        raise ValueError("expert_indices and global_scales must be supplied together")
+    has_s = expert_indices is not None
+    if has_s and (expert_indices.size != pairs or not global_scales.size):
+        raise ValueError("expected one expert index per row and nonempty global_scales")
     idx = expert_indices.astype(mx.uint32) if has_s else mx.zeros((1,), dtype=mx.uint32)
     gs = global_scales.astype(mx.float32) if has_s else mx.ones((1,), dtype=mx.float32)
-    c_arr = mx.array([post_scale], dtype=mx.float32)
-    gcap_arr = mx.array([gate_cap], dtype=mx.float32)
-    ucap_arr = mx.array([up_cap], dtype=mx.float32)
+    c_arr = _scalar_f32(post_scale)
+    gcap_arr = _scalar_f32(gate_cap)
+    ucap_arr = _scalar_f32(up_cap)
     kernel = compile_kernel(
         "metalinfer_moe_swiglu_scaled",
         ("y", "idx", "gs", "c", "gcap", "ucap"),
         ("act",),
         read_gpu_source("moe_swiglu_scaled.metal"),
-        header="#pragma STDC FP_CONTRACT OFF\n",
+        header="#pragma clang fp contract(off)\n",
     )
     return kernel(
         inputs=[y, idx, gs, c_arr, gcap_arr, ucap_arr],
@@ -934,24 +944,31 @@ def moe_swiglu_scaled(
 def l2_clip_fused(
     x: mx.array,
     scale: mx.array,
-    threshold: float,
+    threshold: float | mx.array,
     tau: Optional[mx.array] = None,
 ) -> mx.array:
     """Fused scale + L2-norm clip + optional per-token ``tau`` attention epilogue.
 
     Uses ``kernels/gpu/l2_clip_fused.metal``.
-    ``x`` has shape ``[B, L, H, D]``. ``scale`` has shape ``[H, D]`` (full) or ``[1]`` (scalar).
-    ``tau`` has optional shape ``[L]`` (float32).
+    ``x`` has shape ``[B, L, H, D]`` with D a multiple of four. ``scale`` is
+    scalar or ``[H, D]``. ``threshold`` is a number or a single MLX value.
+    ``tau``, when present, contains one value per sequence position.
     """
     if x.ndim != 4:
         raise ValueError(f"l2_clip_fused expects 4D [B, L, H, D], got {x.shape}")
-    b, l, heads, d = x.shape
-    nrows = b * l * heads
-    d_is_simd = d == 128
-    scale_full = scale.size == heads * d
+    batch, length, heads, width = x.shape
+    if min(x.shape) == 0 or width % 4:
+        raise ValueError("l2_clip_fused requires nonempty dimensions and D divisible by 4")
+    scale_full = scale.size != 1
+    if scale_full and scale.shape != (heads, width):
+        raise ValueError(f"expected a scalar or [{heads}, {width}] scale, got {scale.shape}")
+    if tau is not None and tau.size != length:
+        raise ValueError(f"expected {length} tau values, got {tau.size}")
+    nrows = batch * length * heads
+    d_is_simd = width == 128
     has_tau = tau is not None
-    tau_arr = tau.astype(mx.float32) if has_tau else mx.ones((1,), dtype=mx.float32)
-    thr_arr = mx.array([threshold], dtype=mx.float32)
+    thr_arr = _scalar_f32(threshold)
+    tau_arr = mx.contiguous(tau.reshape(-1).astype(mx.float32)) if has_tau else thr_arr
     kernel = compile_kernel(
         "metalinfer_l2_clip_fused",
         ("x", "scale", "threshold", "tau"),
@@ -966,20 +983,20 @@ def l2_clip_fused(
         grid = (nrows, 1, 1)
         tg = (min(256, nrows), 1, 1)
     return kernel(
-        inputs=[x, scale, thr_arr, tau_arr],
+        inputs=[x, mx.contiguous(scale.reshape(-1)), thr_arr, tau_arr],
         template=[
             ("T", x.dtype),
-            ("D", d),
+            ("D", width),
             ("D_IS_SIMD", d_is_simd),
             ("HEADS", heads),
             ("NROWS", nrows),
-            ("LROWS", l),
+            ("LROWS", length),
             ("HAS_TAU", has_tau),
             ("SCALE_FULL", scale_full),
         ],
         grid=grid,
         threadgroup=tg,
-        output_shapes=[(b, l, heads, d)],
+        output_shapes=[x.shape],
         output_dtypes=[x.dtype],
     )[0]
 
@@ -997,32 +1014,43 @@ def attn_res(
     ``b0``, ``b1``, ``p`` have shape ``[R, H]`` (float32); ``query`` has shape ``[Q, H]`` (float32).
     Returns ``[R, Q, H]`` (float32).
     """
-    if b0.ndim != 2 or query.ndim != 2 or b0.shape[1] != query.shape[1]:
-        raise ValueError(f"attn_res shape mismatch: b0={b0.shape}, query={query.shape}")
-    rows, h = b0.shape
+    return attn_res_streams((b0, b1, p), query, scale)
+
+
+def attn_res_streams(streams: tuple[mx.array, ...], query: mx.array, scale: float) -> mx.array:
+    """Mix two to five [rows, hidden] streams, partial sum last, without stacking."""
+    if not 2 <= len(streams) <= 5:
+        raise ValueError("attn_res expects two to five residual streams")
+    shape = streams[0].shape
+    if len(shape) != 2 or min(shape) == 0 or any(source.shape != shape for source in streams):
+        raise ValueError("attn_res requires matching nonempty [rows, hidden] streams")
+    rows, hidden = shape
+    if query.ndim != 2 or not query.shape[0] or query.shape[1] != hidden:
+        raise ValueError(f"attn_res expects nonempty queries with width {hidden}")
+    blocks = len(streams) - 1
     q_cnt = query.shape[0]
     tg = 256
     s_arr = mx.array([scale], dtype=mx.float32)
     kernel = compile_kernel(
-        "metalinfer_attn_res",
-        ("b0", "b1", "p", "query", "scale"),
+        f"metalinfer_attn_res_{blocks}",
+        (*[f"b{index}" for index in range(blocks)], "p", "query", "scale"),
         ("out",),
         read_gpu_source("attn_res.metal"),
+        header=f"#define MI_ATTN_BLOCKS {blocks}\n",
     )
     return kernel(
         inputs=[
-            b0.astype(mx.float32),
-            b1.astype(mx.float32),
-            p.astype(mx.float32),
+            *[source.astype(mx.float32) for source in streams],
             query.astype(mx.float32),
             s_arr,
         ],
-        template=[("Q", q_cnt), ("H", h), ("TG", tg)],
+        template=[("Q", q_cnt), ("H", hidden), ("TG", tg)],
         grid=(rows * tg, 1, 1),
         threadgroup=(tg, 1, 1),
-        output_shapes=[(rows, q_cnt, h)],
+        output_shapes=[(rows, q_cnt, hidden)],
         output_dtypes=[mx.float32],
     )[0]
+
 
 def h3_gate_adaln_bf16(
     residual: mx.array,

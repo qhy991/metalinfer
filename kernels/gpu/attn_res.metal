@@ -1,4 +1,18 @@
-    constexpr uint NS = 3;
+#ifndef MI_ATTN_BLOCKS
+#define MI_ATTN_BLOCKS 2
+#endif
+#if MI_ATTN_BLOCKS == 1
+#define MI_ATTN_VALUES(index) {b0[index], p[index]}
+#elif MI_ATTN_BLOCKS == 2
+#define MI_ATTN_VALUES(index) {b0[index], b1[index], p[index]}
+#elif MI_ATTN_BLOCKS == 3
+#define MI_ATTN_VALUES(index) {b0[index], b1[index], b2[index], p[index]}
+#elif MI_ATTN_BLOCKS == 4
+#define MI_ATTN_VALUES(index) {b0[index], b1[index], b2[index], b3[index], p[index]}
+#else
+#error Unsupported attention residual block count
+#endif
+    constexpr uint NS = MI_ATTN_BLOCKS + 1;
     uint row = threadgroup_position_in_grid.x;
     uint tid = thread_position_in_threadgroup.x;
     uint lane = thread_index_in_simdgroup;
@@ -7,14 +21,12 @@
     float acc[NS * Q];
     for (uint i = 0; i < NS * Q; ++i) acc[i] = 0.0f;
     for (uint h = tid; h < H; h += TG) {
-        float s0 = b0[base + h];
-        float s1 = b1[base + h];
-        float s2 = p[base + h];
+        const float values[NS] = MI_ATTN_VALUES(base + h);
         for (uint qi = 0; qi < Q; ++qi) {
             float qv = query[qi * H + h];
-        acc[0 * Q + qi] += s0 * qv;
-        acc[1 * Q + qi] += s1 * qv;
-        acc[2 * Q + qi] += s2 * qv;
+            for (uint src = 0; src < NS; ++src) {
+                acc[src * Q + qi] += values[src] * qv;
+            }
         }
     }
     threadgroup float red[NS * Q][TG / 32];
@@ -40,10 +52,20 @@
         for (uint n = 0; n < NS; ++n) w[n * Q + qi] /= z;
     }
     for (uint h = tid; h < H; h += TG) {
-        float s0 = b0[base + h];
-        float s1 = b1[base + h];
-        float s2 = p[base + h];
+        const float values[NS] = MI_ATTN_VALUES(base + h);
         for (uint qi = 0; qi < Q; ++qi) {
-            out[((size_t)row * Q + qi) * H + h] = w[0 * Q + qi] * s0 + w[1 * Q + qi] * s1 + w[2 * Q + qi] * s2;
+            out[((size_t)row * Q + qi) * H + h] =
+                w[qi] * values[0] + w[Q + qi] * values[1]
+#if MI_ATTN_BLOCKS >= 2
+                + w[2 * Q + qi] * values[2]
+#endif
+#if MI_ATTN_BLOCKS >= 3
+                + w[3 * Q + qi] * values[3]
+#endif
+#if MI_ATTN_BLOCKS >= 4
+                + w[4 * Q + qi] * values[4]
+#endif
+                ;
         }
     }
+#undef MI_ATTN_VALUES

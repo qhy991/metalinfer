@@ -1549,9 +1549,10 @@ pub fn prefill_gate_out(to: DType, nh: usize, length: usize, hd: usize) -> Kerne
 
 /// Fused attention-residual depth mixing (`kernels/gpu/attn_res.metal`).
 /// `blocks` + `partial_n` are `[B, L, H]`; `query` is `[Q, H]`; output is
-/// `[B, L, Q, H]` F32. Dispatch `grid = [B * L, 1, 1]`, `threadgroup = [tg, 1, 1]`.
+/// `[B, L, Q, H]` F32. Dispatch `grid = [B * L * tg, 1, 1]`, `threadgroup = [tg, 1, 1]`.
 pub fn attn_res(blocks: usize, queries: usize, h: usize, batch_length: usize, tg: usize, regs: bool) -> KernelSpec {
     let mut spec = KernelSpec::new("attn_res", gpu_body!("attn_res.metal"));
+    spec.header = format!("#define MI_ATTN_BLOCKS {blocks}\n");
     // apxinf names the mixed source `p` (the accumulated partial); the blocks
     // themselves are `b0..b{blocks-1}`.
     spec.inputs = (0..blocks).map(|i| format!("b{i}")).chain([

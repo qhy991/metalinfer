@@ -17,6 +17,7 @@ try:
     from .ops import (
         accept_len,
         attn_res,
+        attn_res_streams,
         causal_depthwise_conv,
         gated_residual_layer_norm_modulate_4096,
         gdn_fused_prep,
@@ -46,6 +47,7 @@ try:
         "accept_len",
         "architecture",
         "attn_res",
+        "attn_res_streams",
         "causal_depthwise_conv",
         "device_info",
         "device_name",

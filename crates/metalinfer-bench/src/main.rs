@@ -79,7 +79,8 @@ fn list() -> Result<(), String> {
     println!("Registered Rust correctness gates (`metalinfer-bench gate <name>`):");
     println!("  packed_residual_rmsnorm, causal_depthwise_conv, moe_slot_plan_m4,");
     println!("  multirow_gemv_bf16, multirow_gemv_qkv3, sample_gumbel_gpu,");
-    println!("  sample_topkp_collect, xattn_verify, accept_len,");
+    println!("  sample_topkp_collect, xattn_verify, accept_len, l2_clip_fused,");
+    println!("  moe_swiglu_scaled, attn_res,");
     println!("  h3_gate_adaln_bf16, h3_qkv_rope_bf16,");
     println!("  h3_gate_adaln_quantize_int8, h3_quantize_bf16_int8_rows,");
     println!("  paged_kv_write, paged_attention_decode");
@@ -104,6 +105,9 @@ fn gate(name: &str) -> Result<(), String> {
         "sample_topkp_collect" => gate_sample_topkp_collect(),
         "xattn_verify" => gate_xattn_verify(),
         "accept_len" => gate_accept_len(),
+        "l2_clip_fused" => gate_l2_clip_fused(),
+        "moe_swiglu_scaled" => gate_moe_swiglu_scaled(),
+        "attn_res" => gate_attn_res(),
         "h3_gate_adaln_bf16" => gate_h3_gate_adaln_bf16(),
         "h3_qkv_rope_bf16" => gate_h3_qkv_rope_bf16(),
         "h3_gate_adaln_quantize_int8" => gate_h3_gate_adaln_quantize_int8(),
@@ -504,6 +508,178 @@ fn upload_bf16(device: &metal::Device, bits: &[u16], shape: &[usize]) -> Tensor 
         metal::MTLResourceOptions::StorageModeShared,
     );
     Tensor::new(buffer, shape, DType::BF16)
+}
+
+fn gate_moe_swiglu_scaled() -> Result<(), String> {
+    let launcher = Launcher::system_default().map_err(|err| err.to_string())?;
+    let device = launcher.device().device();
+    let indices = [2_u32, 0, 2, 1, 0, 1, 1, 2];
+    let scales = [0.5_f32, 2.0, 3.0];
+    let width = 1152;
+    let pairs = indices.len();
+    let values: Vec<f32> = (0..pairs * width * 2)
+        .map(|index| ((index * 17 % 131) as f32 - 65.0) / 16.0)
+        .collect();
+    let inputs = [
+        upload_f32(device, &values, &[pairs, width * 2]),
+        upload_u32(device, &indices, &[pairs]),
+        upload_f32(device, &scales, &[scales.len()]),
+        upload_f32(device, &[0.5], &[1]),
+        upload_f32(device, &[4.0], &[1]),
+        upload_f32(device, &[25.0], &[1]),
+    ];
+    let mut max_error = 0.0_f64;
+    for scaled in [false, true] {
+        let (spec, grid, group) = specs::moe_swiglu_scaled(DType::F32, pairs, width, scaled);
+        let output = Tensor::allocate(device, &[pairs, width], DType::F32)
+            .map_err(|err| err.to_string())?;
+        let mut stream = launcher.device().stream();
+        launcher
+            .launch(&mut stream, &spec, &inputs, std::slice::from_ref(&output), grid, group)
+            .map_err(|err| err.to_string())?;
+        stream.run();
+        let actual = read_f32(&output.buffer, pairs * width);
+        for (index, &got) in actual.iter().enumerate() {
+            let expert = indices[index / width] as usize;
+            let factor = if scaled { f64::from(scales[expert]) * 0.5 } else { 1.0 };
+            let gate = f64::from(values[2 * index]) * factor;
+            let up = f64::from(values[2 * index + 1]) * factor;
+            let expected = (gate / 4.0).tanh() * 4.0 / (1.0 + (-gate).exp())
+                * (up / 25.0).tanh() * 25.0;
+            let error = (f64::from(got) - expected).abs();
+            if !got.is_finite() || error > 1e-5 {
+                return Err(format!("moe_swiglu_scaled scaled={scaled} index={index}: {got} != {expected}"));
+            }
+            max_error = max_error.max(error);
+        }
+    }
+    println!("PASS moe_swiglu_scaled: scaled and unscaled, max absolute error {max_error:.3e}");
+    Ok(())
+}
+
+fn gate_attn_res() -> Result<(), String> {
+    let launcher = Launcher::system_default().map_err(|err| err.to_string())?;
+    let device = launcher.device().device();
+    let (rows, width, group) = (3_usize, 2304_usize, 256_usize);
+    let scale = 1.0 / (width as f32).sqrt();
+    let mut max_error = 0.0_f64;
+    for (blocks, queries) in [(1, 4), (2, 3), (3, 1), (4, 3)] {
+        let sources: Vec<Vec<f32>> = (0..=blocks)
+            .map(|source| (0..rows * width)
+                .map(|index| (((source + 3) * index + 11 * source) % 79) as f32 / 64.0 - 0.6)
+                .collect())
+            .collect();
+        let query: Vec<f32> = (0..queries * width)
+            .map(|index| ((index * 29 % 101) as f32 - 50.0) / 64.0)
+            .collect();
+        let mut inputs: Vec<_> = sources.iter()
+            .map(|source| upload_f32(device, source, &[rows, width]))
+            .collect();
+        inputs.push(upload_f32(device, &query, &[queries, width]));
+        inputs.push(upload_f32(device, &[scale], &[1]));
+        let spec = specs::attn_res(blocks, queries, width, rows, group, false);
+        let output = Tensor::allocate(device, &[1, rows, queries, width], DType::F32)
+            .map_err(|err| err.to_string())?;
+        let mut stream = launcher.device().stream();
+        launcher
+            .launch(
+                &mut stream, &spec, &inputs, std::slice::from_ref(&output),
+                [rows * group, 1, 1], [group, 1, 1],
+            )
+            .map_err(|err| err.to_string())?;
+        stream.run();
+        let actual = read_f32(&output.buffer, rows * queries * width);
+        for row in 0..rows {
+            for (query_id, vector) in query.chunks_exact(width).enumerate() {
+                let weights: Vec<f64> = sources.iter().map(|source| {
+                    let dot = source[row * width..].iter().zip(vector)
+                        .map(|(&input, &coefficient)| f64::from(input) * f64::from(coefficient))
+                        .sum::<f64>();
+                    (dot * f64::from(scale)).exp()
+                }).collect();
+                let total: f64 = weights.iter().sum();
+                for column in 0..width {
+                    let expected = sources.iter().zip(&weights)
+                        .map(|(source, weight)| f64::from(source[row * width + column]) * weight)
+                        .sum::<f64>() / total;
+                    let got = actual[(row * queries + query_id) * width + column];
+                    let error = (f64::from(got) - expected).abs();
+                    if !got.is_finite() || !expected.is_finite() || error > 1e-5 {
+                        return Err(format!("attn_res blocks={blocks} row={row} query={query_id} column={column}: {got} != {expected}"));
+                    }
+                    max_error = max_error.max(error);
+                }
+            }
+        }
+    }
+    println!("PASS attn_res: 2 to 5 streams, max absolute error {max_error:.3e}");
+    Ok(())
+}
+
+fn gate_l2_clip_fused() -> Result<(), String> {
+    let launcher = Launcher::system_default().map_err(|err| err.to_string())?;
+    let device = launcher.device().device();
+    let tau = [0.75_f32, 1.0, 1.25];
+    let batch = 2;
+    let length = tau.len();
+    let threshold = 2.0_f32;
+    let mut max_error = 0.0_f32;
+    for (width, heads, full) in [(16, 24, true), (128, 24, true), (128, 8, false)] {
+        let rows = batch * length * heads;
+        let pitch = width + 8;
+        let values: Vec<f32> = (0..rows * pitch)
+            .map(|index| {
+                let amplitude = if index / pitch % 2 == 0 { 0.01 } else { 1.0 };
+                ((index * 17 % 29) as f32 - 14.0) * amplitude
+            })
+            .collect();
+        let scales: Vec<f32> = (0..if full { heads * width } else { 1 })
+            .map(|index| 0.5 + (index % 19) as f32 / 16.0)
+            .collect();
+        let shape = [batch, length, heads, width];
+        let mut input = upload_f32(device, &values, &[batch, length, heads, pitch]);
+        input.shape[3] = width;
+        let inputs = [
+            input,
+            upload_f32(device, &scales, &[scales.len()]),
+            upload_f32(device, &[threshold], &[1]),
+            upload_f32(device, &tau, &[length]),
+        ];
+        let spec = specs::l2_clip_fused(width, heads, length, batch, width == 128, full);
+        let output = Tensor::allocate(device, &shape, DType::F32).map_err(|err| err.to_string())?;
+        let threads = rows * if width == 128 { 32 } else { 1 };
+        let mut stream = launcher.device().stream();
+        launcher
+            .launch(
+                &mut stream, &spec, &inputs, std::slice::from_ref(&output),
+                [threads, 1, 1], [threads.min(256), 1, 1],
+            )
+            .map_err(|err| err.to_string())?;
+        stream.run();
+        let actual = read_f32(&output.buffer, rows * width);
+        for row in 0..rows {
+            let scaled = |column: usize| {
+                let scale = if full { (row % heads) * width + column } else { 0 };
+                f64::from(values[row * pitch + column]) * f64::from(scales[scale])
+            };
+            let norm = (0..width).map(|column| scaled(column).powi(2)).sum::<f64>().sqrt();
+            let factor = (f64::from(threshold) / (norm + 1e-6)).min(1.0)
+                * f64::from(tau[(row / heads) % length]);
+            for column in 0..width {
+                let expected = (scaled(column) * factor) as f32;
+                let got = actual[row * width + column];
+                let error = (got - expected).abs();
+                if !got.is_finite() || error > 1e-5 {
+                    return Err(format!(
+                        "l2_clip_fused D={width} full={full} row={row} column={column}: {got} != {expected}"
+                    ));
+                }
+                max_error = max_error.max(error);
+            }
+        }
+    }
+    println!("PASS l2_clip_fused: 3 strided F32 cases, max absolute error {max_error:.3e}");
+    Ok(())
 }
 
 fn gate_moe_slot_plan_m4() -> Result<(), String> {
