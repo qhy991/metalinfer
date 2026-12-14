@@ -155,6 +155,11 @@ vendored oMLX 0.8.2 lane, source enginetailor/models/inkling2/vendor/kernels.py.
 oMLX 0.8.2 derives from Apple MLX. Apache-2.0. See
 https://github.com/qhy991/EngineTailor for the upstream.
 
+The corresponding MLX launchers in python/metalinfer/ops.py, loopmix.py and
+short_conv.py adapt the Inkling-2 implementation in qhy991/EngineTailor at
+374d04845ce0cfd4445d8a0588a2ff5f733d7382 (Apache-2.0). The underlying MLX
+kernel derivations retain the notices in this file.
+
 The inkling2 Tier-1 decode, verification, and speculative sampling kernels
 (moe_slot_plan_m4, moe_slot_m4_qmv, moe_slot_m4_qmv_swiglu, multirow_gemv_bf16,
 multirow_gemv_qkv3, q8_screen_lm_head, q8_screen_select, xattn_pass1_rows,

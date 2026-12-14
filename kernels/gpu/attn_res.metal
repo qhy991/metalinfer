@@ -20,6 +20,25 @@
     size_t base = (size_t)row * H;
     float acc[NS * Q];
     for (uint i = 0; i < NS * Q; ++i) acc[i] = 0.0f;
+#if defined(MI_ATTN_CACHE)
+    static_assert(H % TG == 0, "cached attention residual requires full tiles");
+    constexpr uint tiles = H / TG;
+    float cached[tiles][NS];
+    float queries[tiles][Q];
+    for (uint tile = 0; tile < tiles; ++tile) {
+        uint offset = tid + tile * TG;
+        const float loaded[NS] = MI_ATTN_VALUES(base + offset);
+        for (uint src = 0; src < NS; ++src) cached[tile][src] = loaded[src];
+        for (uint qi = 0; qi < Q; ++qi) queries[tile][qi] = query[qi * H + offset];
+    }
+    for (uint tile = 0; tile < tiles; ++tile) {
+        for (uint qi = 0; qi < Q; ++qi) {
+            for (uint src = 0; src < NS; ++src) {
+                acc[src * Q + qi] += cached[tile][src] * queries[tile][qi];
+            }
+        }
+    }
+#else
     for (uint h = tid; h < H; h += TG) {
         const float values[NS] = MI_ATTN_VALUES(base + h);
         for (uint qi = 0; qi < Q; ++qi) {
@@ -29,6 +48,7 @@
             }
         }
     }
+#endif
     threadgroup float red[NS * Q][TG / 32];
     for (uint i = 0; i < NS * Q; ++i) {
         float v = simd_sum(acc[i]);
@@ -52,7 +72,11 @@
         for (uint n = 0; n < NS; ++n) w[n * Q + qi] /= z;
     }
     for (uint h = tid; h < H; h += TG) {
+#if defined(MI_ATTN_CACHE)
+        const thread float* values = cached[h / TG];
+#else
         const float values[NS] = MI_ATTN_VALUES(base + h);
+#endif
         for (uint qi = 0; qi < Q; ++qi) {
             out[((size_t)row * Q + qi) * H + h] =
                 w[qi] * values[0] + w[Q + qi] * values[1]

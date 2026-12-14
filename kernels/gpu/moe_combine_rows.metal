@@ -14,9 +14,9 @@
             const float s2 = static_cast<float>(gs[inds[pair]]) * static_cast<float>(c[0]);
             w = w * s2;
         }
-        const device T* zr = z + (size_t)pair * HD + j;
+        const size_t offset = (size_t)pair * HD + j;
         for (int e = 0; e < VEC; ++e) {
-            const float prod = static_cast<float>(zr[e]) * w;
+            const float prod = static_cast<float>(z[offset + e]) * w;
             acc[e] = acc[e] + prod;
         }
     }

@@ -553,7 +553,31 @@ fn gate_moe_swiglu_scaled() -> Result<(), String> {
             max_error = max_error.max(error);
         }
     }
-    println!("PASS moe_swiglu_scaled: scaled and unscaled, max absolute error {max_error:.3e}");
+    let tiled = [
+        upload_bf16(device, &bf16_bytes(&values.repeat(8)), &[pairs * 8, width * 2]),
+        upload_u32(device, &indices.repeat(8), &[pairs * 8]),
+        upload_f32(device, &scales, &[scales.len()]),
+        upload_f32(device, &[0.5], &[1]),
+        upload_f32(device, &[4.0], &[1]),
+        upload_f32(device, &[25.0], &[1]),
+    ];
+    for scaled in [false, true] {
+        let run = |rows| -> Result<Vec<u16>, String> {
+            let (spec, grid, group) = specs::moe_swiglu_scaled(DType::BF16, rows, width, scaled);
+            let output = Tensor::allocate(device, &[rows, width], DType::BF16)
+                .map_err(|err| err.to_string())?;
+            let mut stream = launcher.device().stream();
+            launcher
+                .launch(&mut stream, &spec, &tiled, std::slice::from_ref(&output), grid, group)
+                .map_err(|err| err.to_string())?;
+            stream.run();
+            Ok(read_u16(&output.buffer, rows * width))
+        };
+        if run(pairs * 8)? != run(pairs)?.repeat(8) {
+            return Err(format!("moe_swiglu_scaled BF16 prefill differs from scalar, scaled={scaled}"));
+        }
+    }
+    println!("PASS moe_swiglu_scaled: BF16 prefill matches scalar, F32 max absolute error {max_error:.3e}");
     Ok(())
 }
 
@@ -577,7 +601,7 @@ fn gate_attn_res() -> Result<(), String> {
             .collect();
         inputs.push(upload_f32(device, &query, &[queries, width]));
         inputs.push(upload_f32(device, &[scale], &[1]));
-        let spec = specs::attn_res(blocks, queries, width, rows, group, false);
+        let spec = specs::attn_res(blocks, queries, width, rows, group, true);
         let output = Tensor::allocate(device, &[1, rows, queries, width], DType::F32)
             .map_err(|err| err.to_string())?;
         let mut stream = launcher.device().stream();

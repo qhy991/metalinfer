@@ -178,6 +178,14 @@ See [kernels/gpu/README.md](kernels/gpu/README.md) for the complete 85-kernel ta
 
 ## Quick Start
 
+The MLX package exposes four Inkling-2 operators independently of the model:
+`flash_banded_attention` handles grouped BF16 prefill with relative bias and
+sink logits, `wide_gemv` projects up to 16 BF16 rows, `route_topk` uses bias for
+selection but not weighting, and `rms_norm_fused` preserves the requested
+compute and output precision. `metalinfer.loopmix` and `metalinfer.short_conv`
+provide the associated stateful-layer operations. The caller owns cache updates
+and chooses how many verified tokens to retain.
+
 Install only the backend(s) you need — zero C++ build step:
 
 ```bash

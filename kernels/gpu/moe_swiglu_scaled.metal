@@ -1,32 +1,43 @@
-    const uint j = thread_position_in_grid.x;
+#ifndef MI_SWIGLU_PAIRS
+#define MI_SWIGLU_PAIRS 1
+#endif
+    const uint first = thread_position_in_grid.x * MI_SWIGLU_PAIRS;
     const uint p = thread_position_in_grid.y;
-    if (j >= I) {
+    if (first >= I) {
         return;
     }
     const float gc = static_cast<float>(gcap[0]);
     const float uc = static_cast<float>(ucap[0]);
-    const device T* yr = y + size_t(p) * (2 * I);
-    float g;
-    float u;
+    const size_t base = size_t(p) * I + first;
+    const device T* input = y + 2 * base;
+    T multiplier = T(1);
     if (HAS_S) {
-        const float s13 = static_cast<float>(gs[idx[p]]) * static_cast<float>(c[0]);
-        const T sb = static_cast<T>(s13);
-        const T yg = yr[2 * j] * sb;
-        const T yu = yr[2 * j + 1] * sb;
-        g = static_cast<float>(yg);
-        u = static_cast<float>(yu);
-    } else {
-        g = static_cast<float>(yr[2 * j]);
-        u = static_cast<float>(yr[2 * j + 1]);
+        multiplier = static_cast<T>(static_cast<float>(gs[idx[p]]) * static_cast<float>(c[0]));
     }
-    const float a0 = g / gc;
-    const float a1 = metal::precise::tanh(a0);
-    const float a2 = a1 * gc;
-    const float sy = 1 / (1 + metal::precise::exp(metal::abs(g)));
-    const float sg = (g < 0) ? sy : 1 - sy;
-    const float a3 = a2 * sg;
-    const float b0 = u / uc;
-    const float b1 = metal::precise::tanh(b0);
-    const float b2 = b1 * uc;
-    const float o = a3 * b2;
-    act[size_t(p) * I + j] = static_cast<T>(o);
+#if MI_SWIGLU_PAIRS == 4
+    static_assert(I % 4 == 0 && sizeof(T) == 2, "four pairs require full 16-bit tiles");
+    ushort4 output;
+#endif
+    for (uint pair = 0; pair < MI_SWIGLU_PAIRS; ++pair) {
+        T gate = input[2 * pair];
+        T up = input[2 * pair + 1];
+        if (HAS_S) {
+            gate = gate * multiplier;
+            up = up * multiplier;
+        }
+        const float gate_f = static_cast<float>(gate);
+        const float up_f = static_cast<float>(up);
+        const float capped_gate = metal::precise::tanh(gate_f / gc) * gc;
+        const float sigmoid = 1.0f / (1.0f + metal::precise::exp(metal::abs(gate_f)));
+        const float activated = capped_gate * (gate_f < 0 ? sigmoid : 1.0f - sigmoid);
+        const float capped_up = metal::precise::tanh(up_f / uc) * uc;
+        const T result = static_cast<T>(activated * capped_up);
+#if MI_SWIGLU_PAIRS == 4
+        output[pair] = as_type<ushort>(result);
+#else
+        act[base] = result;
+#endif
+    }
+#if MI_SWIGLU_PAIRS == 4
+    *reinterpret_cast<device ushort4*>(act + base) = output;
+#endif

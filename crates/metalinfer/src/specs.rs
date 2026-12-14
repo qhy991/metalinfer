@@ -1133,17 +1133,19 @@ pub fn prefill_moe_swiglu_v4(
     (spec, [gx, pairs, 1], [tg_x, 1, 1])
 }
 
-/// Scaled MoE SwiGLU (`kernels/gpu/moe_swiglu_scaled.metal`): one thread per
-/// output element, softcapped SwiGLU with optional NVFP4 post-scale.
-/// Dispatch with `grid = [I, pairs, 1]`, `threadgroup = [min(I, 256), 1, 1]`.
+/// Softcapped SwiGLU with optional NVFP4 post-scale and four-wide 16-bit prefill.
 pub fn moe_swiglu_scaled(
     dtype: DType,
     pairs: usize,
     i_dim: usize,
     has_s: bool,
 ) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let vectorized = pairs >= 64 && i_dim % 4 == 0 && matches!(dtype, DType::BF16 | DType::F16);
+    let lanes = if vectorized { 4 } else { 1 };
+    let threads = i_dim / lanes;
+    let group = if vectorized && threads % 144 == 0 { 144 } else { threads.min(256) };
     let mut spec = KernelSpec::new("moe_swiglu_scaled", gpu_body!("moe_swiglu_scaled.metal"))
-        .header(NO_FMA);
+        .header(format!("{NO_FMA}\n#define MI_SWIGLU_PAIRS {lanes}\n"));
     spec.inputs = vec!["y".into(), "idx".into(), "gs".into(), "c".into(), "gcap".into(), "ucap".into()];
     spec.templates = vec![
         ("T", TemplateArg::DType(dtype)),
@@ -1155,7 +1157,7 @@ pub fn moe_swiglu_scaled(
         shape: vec![pairs, i_dim],
         dtype,
     }];
-    (spec, [i_dim, pairs, 1], [i_dim.min(256), 1, 1])
+    (spec, [threads, pairs, 1], [group, 1, 1])
 }
 
 /// F32 router GEMV over an exact BF16 weight copy
@@ -1553,6 +1555,9 @@ pub fn prefill_gate_out(to: DType, nh: usize, length: usize, hd: usize) -> Kerne
 pub fn attn_res(blocks: usize, queries: usize, h: usize, batch_length: usize, tg: usize, regs: bool) -> KernelSpec {
     let mut spec = KernelSpec::new("attn_res", gpu_body!("attn_res.metal"));
     spec.header = format!("#define MI_ATTN_BLOCKS {blocks}\n");
+    if regs && batch_length <= 8 && h == 2304 && tg == 256 && queries <= 4 {
+        spec.header.push_str("#define MI_ATTN_CACHE 1\n");
+    }
     // apxinf names the mixed source `p` (the accumulated partial); the blocks
     // themselves are `b0..b{blocks-1}`.
     spec.inputs = (0..blocks).map(|i| format!("b{i}")).chain([

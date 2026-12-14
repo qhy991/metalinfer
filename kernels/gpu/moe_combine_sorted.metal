@@ -13,9 +13,9 @@
         if (HAS_S2) {
             w = w * s2[pair];
         }
-        const device T* zr = z + (size_t)inv[pair] * HD + j;
+        const size_t offset = (size_t)inv[pair] * HD + j;
         for (int e = 0; e < VEC; ++e) {
-            const float prod = static_cast<float>(zr[e]) * w;
+            const float prod = static_cast<float>(z[offset + e]) * w;
             acc[e] = acc[e] + prod;
         }
     }

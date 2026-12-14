@@ -7,9 +7,93 @@ import unittest
 
 import mlx.core as mx
 import metalinfer as mi
+from metalinfer import loopmix, short_conv
 
 
 class TestMetalInferOps(unittest.TestCase):
+    def test_banded_prefill_sinks_and_padding(self) -> None:
+        mx.random.seed(91)
+        length, context, width = 33, 49, 128
+        queries = mx.random.normal((2, length, 4, width)).astype(mx.bfloat16).transpose(0, 2, 1, 3)
+        keys = mx.random.normal((2, 2, context, width)).astype(mx.bfloat16)
+        values = mx.random.normal(keys.shape).astype(mx.bfloat16)
+        relation = mx.random.normal((2, length, 4, 16)).astype(mx.bfloat16)
+        sinks = mx.random.normal((2, length, 4))
+        padding = mx.array([0, 4])
+        output = mi.flash_banded_attention(queries, keys, values, relation, sinks, scale=width ** -0.5,
+                                           window=16, left_padding=padding)
+        distance = mx.arange(context - length, context)[:, None] - mx.arange(context)
+        valid = (distance >= 0) & (distance < 16) & (mx.arange(context) >= padding[:, None, None])
+        scores = (queries.astype(mx.float32) @ mx.repeat(keys, 2, axis=1).astype(mx.float32).swapaxes(-1, -2)) * width ** -0.5
+        bias = mx.take_along_axis(relation, mx.clip(distance, 0, 15)[None, :, None, :], axis=-1)
+        scores = mx.where(valid[:, None], scores + bias.transpose(0, 2, 1, 3), -mx.inf)
+        scores = mx.concatenate([scores, sinks.transpose(0, 2, 1)[..., None]], axis=-1)
+        reference = mx.softmax(scores, axis=-1)[..., :-1] @ mx.repeat(values, 2, axis=1).astype(mx.float32)
+        self.assertEqual(output.shape, queries.shape)
+        self.assertLess(mx.max(mx.abs(output.astype(mx.float32) - reference)).item(), 0.02)
+
+    def test_route_topk_bias_excluded_from_weights(self) -> None:
+        for experts in (31, 64):
+            scores = mx.arange(experts, dtype=mx.float32)[None] / experts
+            bias = (mx.arange(experts) == 0).astype(mx.float32)
+            indices, weights = mi.route_topk(scores, bias, 2, 1.5)
+            self.assertEqual(sorted(indices[0].tolist()), [0, experts - 1])
+            selected = mx.take_along_axis(mx.sigmoid(scores), indices, axis=-1)
+            self.assertTrue(mx.allclose(weights, selected / selected.sum() * 1.5).item())
+        with self.assertRaises(ValueError):
+            mi.route_topk(scores, bias, experts + 1, 1.0)
+
+    def test_wide_gemv_and_rms_casts(self) -> None:
+        mx.random.seed(92)
+        weights = mx.random.normal((67, 2304)).astype(mx.bfloat16)
+        inputs = mx.random.normal((3, 2304)).astype(mx.bfloat16)
+        actual = mi.wide_gemv(weights, inputs)
+        reference = inputs.astype(mx.float32) @ weights.astype(mx.float32).T
+        self.assertTrue(mx.allclose(actual.astype(mx.float32), reference, atol=0.002, rtol=0.005).item())
+        for width in (127, 2304, 4100):
+            values = mx.random.normal((3, width)).astype(mx.bfloat16)
+            scale = mx.random.normal((width,))
+            result = mi.rms_norm_fused(values, scale, 1e-6, mx.bfloat16, mx.float32)
+            expected = mx.fast.rms_norm(values.astype(mx.float32), scale, 1e-6).astype(mx.bfloat16)
+            self.assertTrue(mx.array_equal(result, expected).item())
+
+    def test_short_conv_state_handoff(self) -> None:
+        mx.random.seed(787)
+        inputs = mx.random.normal((1, 26, 264)).astype(mx.bfloat16)[..., :256]
+        history = mx.random.normal((1, 3, 256))
+        for dynamic in (False, True):
+            weights = mx.random.normal((4, 256) if dynamic else (256, 4)).astype(mx.bfloat16)
+            taps = mx.random.normal((1, 26, 12))[..., :8] if dynamic else None
+
+            def options(start, stop):
+                return {} if taps is None else {'dynamic': taps[:, start:stop], 'heads': 2}
+
+            expected, final = short_conv.prefill(inputs, weights, history, 0.5, **options(0, 26))
+            prefix, state = short_conv.prefill(inputs[:, :17], weights, history, 0.5, **options(0, 17))
+            self.assertTrue(mx.array_equal(prefix, expected[:, :17]).item())
+            self.assertTrue(mx.array_equal(state, inputs[:, 14:17].astype(mx.float32)).item())
+            for start, length, accepted in ((17, 8, 2), (19, 6, 0), (19, 1, 1), (20, 6, 6)):
+                stop = start + length
+                rows = tuple(state[:, index:index + 1] for index in range(3))
+                output, window = short_conv.decode(inputs[:, start:stop], weights, rows, 0.5, **options(start, stop))
+                self.assertTrue(mx.array_equal(output, expected[:, start:stop]).item())
+                self.assertTrue(mx.array_equal(window, inputs[:, start - 3:stop].astype(mx.float32)).item())
+                state = window[:, accepted:accepted + 3]
+            self.assertTrue(mx.array_equal(state, final).item())
+
+    def test_loopmix_packed_and_paired(self) -> None:
+        mx.random.seed(914)
+        inputs = mx.random.normal((6, 3, 384))
+        weights = mx.random.normal((6, 384, 64)).astype(mx.bfloat16)
+        packed = loopmix.pack_weight(weights)
+        projected = loopmix.project(inputs, weights).reshape(3, 2, 3, 64)
+        expected = projected.sum(axis=1).astype(mx.bfloat16).astype(mx.float32)
+        for layout in (None, packed):
+            actual = loopmix.project(inputs, weights, paired=True, packed=layout)
+            self.assertTrue(mx.array_equal(actual, expected).item())
+        with self.assertRaises(ValueError):
+            loopmix.project(inputs, weights, paired=True, packed=packed[:, :1])
+
     def test_device_info(self) -> None:
         info = mi.device_info()
         self.assertIsInstance(info, dict)
@@ -282,6 +366,84 @@ class TestMetalInferOps(unittest.TestCase):
         diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
         self.assertLessEqual(diff, 2e-2)
 
+    def test_router16_and_prefill_outputs(self) -> None:
+        mx.random.seed(54)
+        weights = mx.random.normal((128, 2304)).astype(mx.bfloat16)
+        inputs = mx.random.normal((3, 2304)).astype(mx.bfloat16)
+        actual = mi.multirow_gemv_router16(weights, inputs)
+        expected = mi.multirow_gemv(weights.astype(mx.float32), inputs, widen=True, auto_fallback=False)
+        self.assertTrue(mx.array_equal(actual, expected).item())
+        attention = mx.random.normal((2, 7, 3, 16)).transpose(0, 2, 1, 3)
+        gate = mx.random.normal((2, 7, 96)).astype(mx.bfloat16)[..., ::2]
+        output = mi.prefill_gate_out(attention, gate)
+        reference = attention.transpose(0, 2, 1, 3).reshape(gate.shape) * mx.sigmoid(gate.astype(mx.float32))
+        self.assertTrue(mx.array_equal(output, reference.astype(gate.dtype)).item())
+        residual = mx.random.normal(gate.shape)
+        result = mi.prefill_residual_out(residual, output, mx.bfloat16)
+        self.assertTrue(mx.array_equal(result, (residual + output.astype(mx.float32)).astype(mx.bfloat16)).item())
+
+    def test_moe_combine_layouts(self) -> None:
+        weights = mx.array([[0.25, 0.75], [0.5, 0.5]])
+        experts = mx.array([[1, 0], [0, 1]])
+        scales = mx.array([0.5, 2.0])
+        factor = mx.array([0.25])
+        permutation = mx.argsort(experts.reshape(-1))
+        inverse = mx.argsort(permutation)
+        for width in (4, 2304):
+            values = mx.arange(4 * width).reshape(2, 2, width).astype(mx.bfloat16)
+            ordered = values.reshape(4, width)[permutation]
+            for scaled in (False, True):
+                gathered = scales[experts] * factor if scaled else None
+                routing = weights * gathered if scaled else weights
+                expected = mx.sum(values.astype(mx.float32) * routing[..., None], axis=1).astype(values.dtype)
+                sorted_out = mi.moe_combine_sorted(ordered, inverse, weights, gathered)
+                rows_out = mi.moe_combine_rows(values, weights, experts, scales if scaled else None,
+                                               factor if scaled else None)
+                self.assertTrue(mx.array_equal(sorted_out, expected).item())
+                self.assertTrue(mx.array_equal(rows_out, expected).item())
+        with self.assertRaises(ValueError):
+            mi.moe_combine_rows(values, weights, experts, scales)
+
+    def test_multirow_gemv_widen(self) -> None:
+        mx.random.seed(410)
+        weights = mx.random.normal((128, 2304))
+        for dtype in (mx.bfloat16, mx.float16):
+            rows = mx.random.normal((3, 2312))[:, :2304].astype(dtype)
+            expected = mi.multirow_gemv(weights, rows.astype(mx.float32), auto_fallback=False)
+            result = mi.multirow_gemv(weights, rows, widen=True, auto_fallback=False)
+            self.assertEqual(result.dtype, mx.float32)
+            self.assertTrue(mx.array_equal(result, expected).item())
+        with self.assertRaisesRegex(ValueError, "R<=16"):
+            mi.multirow_gemv(weights, mx.zeros((17, 2304)), widen=True, auto_fallback=False)
+
+    def test_moe_swiglu_offset_prefill(self) -> None:
+        mx.random.seed(339)
+        for dtype in (mx.bfloat16, mx.float16):
+            for width in (1152, 1153):
+                for rows in (63, 64, 65):
+                    with self.subTest(dtype=dtype, width=width, rows=rows):
+                        values = mx.random.normal((rows * 2 * width + 1,)).astype(dtype)
+                        view = values[1:].reshape(rows, 1, 2 * width)
+                        indices = mx.arange(rows, dtype=mx.uint32) % 32
+                        scales = mx.random.uniform(512, 4096, (32,))
+                        for scaled in (False, True):
+                            def activate(start, stop):
+                                return mi.moe_swiglu_scaled(
+                                    view[start:stop].reshape(-1, 2 * width),
+                                    expert_indices=indices[start:stop] if scaled else None,
+                                    global_scales=scales if scaled else None,
+                                    post_scale=1 / 2688, gate_cap=4.0, up_cap=25.0,
+                                )
+
+                            expected = mx.concatenate([activate(0, 32), activate(32, rows)])
+                            actual = mi.moe_swiglu_scaled(
+                                view, expert_indices=indices if scaled else None,
+                                global_scales=scales if scaled else None,
+                                post_scale=1 / 2688, gate_cap=4.0, up_cap=25.0,
+                            )
+                            self.assertEqual(actual.shape, (rows, 1, width))
+                            self.assertTrue(mx.array_equal(actual[:, 0], expected).item())
+
     def test_moe_swiglu_device_scales(self) -> None:
         values = mx.random.normal((8, 2304)).astype(mx.bfloat16)
         indices = mx.arange(8, dtype=mx.uint32)
@@ -383,6 +545,18 @@ class TestMetalInferOps(unittest.TestCase):
             mi.attn_res_streams(streams[:1], query, scale)
         with self.assertRaisesRegex(ValueError, "matching"):
             mi.attn_res(streams[0], streams[1][:1], streams[2], query, scale)
+
+    def test_attn_res_batched_decode_and_prefill(self) -> None:
+        mx.random.seed(110)
+        width = 2304
+        query = mx.random.normal((4, width))
+        for rows in (8, 10):
+            streams = tuple(mx.random.normal((2, rows // 2, width + 8))[..., :width] for _ in range(5))
+            flat = tuple(source.reshape(rows, width) for source in streams)
+            expected = mi.attn_res_streams(flat, query, width ** -0.5)
+            actual = mi.attn_res_mix(streams[:-1], streams[-1], query, width ** -0.5)
+            self.assertEqual(actual.shape, (2, rows // 2, 4, width))
+            self.assertTrue(mx.array_equal(actual.reshape(expected.shape), expected).item())
 
     def test_h3_gate_adaln_bf16_parity(self) -> None:
         mx.random.seed(201)
