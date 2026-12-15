@@ -3,10 +3,25 @@
 //! MSL compilation to MTLComputePipelineState, zero GPU dispatches.
 
 use metalinfer::specs;
-use metalinfer::{DType, Launcher, Tensor};
+use metalinfer::{wrapper, DType, KernelSpec, Launcher, Tensor};
 
 fn alloc(launcher: &Launcher, shape: &[usize], dtype: DType) -> Tensor {
     Tensor::allocate(launcher.device().device(), shape, dtype).expect("allocate tensor")
+}
+
+fn check_mpp(launcher: &Launcher, spec: &KernelSpec, inputs: &[Tensor], outputs: &[Tensor]) {
+    let device = launcher.device().device();
+    if device.supports_family(metal::MTLGPUFamily::Metal4) {
+        launcher.compile(spec, inputs, outputs).expect("compile MPP pipeline");
+        return;
+    }
+
+    let built = wrapper::build(spec, inputs, outputs).expect("build MPP source");
+    let library = device
+        .new_library_with_source(&built.source, &metal::CompileOptions::new())
+        .expect("compile MPP library");
+    library.get_function(&built.entry, None).expect("resolve MPP entry");
+    println!("{}: {} lacks Metal 4; verified MSL and entry only", spec.name, device.name());
 }
 
 #[test]
@@ -176,7 +191,7 @@ fn all_general_lane_kernels_compile_to_metal_pipelines() {
             alloc(&launcher, &[64, 64], DType::F16),
         ];
         let outputs = [alloc(&launcher, &[1, 64, 64], DType::BF16)];
-        launcher.compile(&spec, &inputs, &outputs).expect("compile mpp_f16_gemm_bf16");
+        check_mpp(&launcher, &spec, &inputs, &outputs);
     }
 
     // mpp_f16_gemm_bf16_copy_low (T=64, K=64, NW=64 -> N=128)
@@ -188,6 +203,6 @@ fn all_general_lane_kernels_compile_to_metal_pipelines() {
             alloc(&launcher, &[1, 64, 64], DType::F16),
         ];
         let outputs = [alloc(&launcher, &[1, 64, 128], DType::BF16)];
-        launcher.compile(&spec, &inputs, &outputs).expect("compile mpp_f16_gemm_bf16_copy_low");
+        check_mpp(&launcher, &spec, &inputs, &outputs);
     }
 }

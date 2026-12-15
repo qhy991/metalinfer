@@ -48,7 +48,7 @@ jobs:
       - name: Rust compile-check and tests (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --workspace
+        run: cargo test --workspace -- --show-output
       - name: Build release bench binary & list catalog
         run: |
           cargo build --release -p metalinfer-bench
