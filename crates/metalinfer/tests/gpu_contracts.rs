@@ -8,6 +8,8 @@
 //! built from the same constants; a few packing strides and derived tile counts
 //! stay literal because they are kernel-internal, not workload geometry.
 
+mod common;
+
 use metalinfer::shapes::inkling2 as ik;
 use metalinfer::specs;
 use metalinfer::wrapper::{self, Binding};
@@ -594,8 +596,8 @@ fn loop_glue_and_attn_kernels_compile() {
                 alloc(&launcher, &[ik::NAX_LENGTH], DType::F32),
             ];
             let outputs = [alloc(&launcher, &[1, ik::NAX_LENGTH, hq, ik::HEAD_DIM], DType::BF16)];
-            launcher.compile(&spec, &inputs, &outputs)
-                .unwrap_or_else(|e| panic!("compile nax_full_attention hq={hq} hk={hk} gqa={gqa}: {e:?}"));
+            println!("nax_full_attention hq={hq} hk={hk} gqa={gqa}");
+            common::check_mpp(&launcher, &spec, &inputs, &outputs);
         }
     }
 

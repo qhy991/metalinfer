@@ -2,26 +2,14 @@
 //! apxinf native/ (bare bodies). Mirrors the inkling2 compile test: real
 //! MSL compilation to MTLComputePipelineState, zero GPU dispatches.
 
+mod common;
+
+use common::check_mpp;
 use metalinfer::specs;
-use metalinfer::{wrapper, DType, KernelSpec, Launcher, Tensor};
+use metalinfer::{DType, Launcher, Tensor};
 
 fn alloc(launcher: &Launcher, shape: &[usize], dtype: DType) -> Tensor {
     Tensor::allocate(launcher.device().device(), shape, dtype).expect("allocate tensor")
-}
-
-fn check_mpp(launcher: &Launcher, spec: &KernelSpec, inputs: &[Tensor], outputs: &[Tensor]) {
-    let device = launcher.device().device();
-    if device.supports_family(metal::MTLGPUFamily::Metal4) {
-        launcher.compile(spec, inputs, outputs).expect("compile MPP pipeline");
-        return;
-    }
-
-    let built = wrapper::build(spec, inputs, outputs).expect("build MPP source");
-    let library = device
-        .new_library_with_source(&built.source, &metal::CompileOptions::new())
-        .expect("compile MPP library");
-    library.get_function(&built.entry, None).expect("resolve MPP entry");
-    println!("{}: {} lacks Metal 4; verified MSL and entry only", spec.name, device.name());
 }
 
 #[test]
