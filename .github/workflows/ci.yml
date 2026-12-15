@@ -21,9 +21,14 @@ jobs:
       - name: Build Python wheel and verify bundled kernels
         run: |
           pip install --quiet hatchling build
-          python3 -m build --wheel --outdir /tmp/wheel-check
-          python3 -c '
+          python3 -m build --outdir /tmp/wheel-check
+          python3 -m pip install --no-deps /tmp/wheel-check/*.whl
+          python3 -I -c '
           import zipfile, glob
+          from pathlib import Path
+          from metalinfer import read_ane_source
+          for name in ("ane_tile_handoff.metal", "ane_tile_merge.metal"):
+              assert read_ane_source(name) == Path("kernels/ane", name).read_text(encoding="utf-8"), name
           whl = glob.glob("/tmp/wheel-check/*.whl")[0]
           with zipfile.ZipFile(whl) as zf:
               names = zf.namelist()

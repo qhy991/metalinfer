@@ -25,6 +25,11 @@ def read_gpu_source(filename: str) -> str:
 
 
 @lru_cache(maxsize=None)
+def read_ane_source(filename: str) -> str:
+    return (kernels_root() / "ane" / filename).read_text(encoding="utf-8")
+
+
+@lru_cache(maxsize=None)
 def read_include(filename: str) -> str:
     return (kernels_root() / "include" / filename).read_text(encoding="utf-8")
 

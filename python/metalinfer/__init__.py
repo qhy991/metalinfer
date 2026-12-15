@@ -1,13 +1,14 @@
 """MetalInfer — High-performance Metal inference kernels for Apple Silicon (MLX & PyTorch MPS)."""
 from __future__ import annotations
 
-from ._paths import list_gpu_kernels, read_gpu_source, read_include
+from ._paths import list_gpu_kernels, read_ane_source, read_gpu_source, read_include
 
 __version__ = "0.1.0"
 
 __all__ = [
     "__version__",
     "list_gpu_kernels",
+    "read_ane_source",
     "read_gpu_source",
     "read_include",
 ]

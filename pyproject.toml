@@ -45,6 +45,7 @@ packages = ["python/metalinfer"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "kernels/gpu" = "metalinfer/_kernels/gpu"
+"kernels/ane" = "metalinfer/_kernels/ane"
 "kernels/include" = "metalinfer/_kernels/include"
 "NOTICE" = "metalinfer/NOTICE"
 
@@ -53,6 +54,7 @@ include = [
     "python/metalinfer",
     "python/tests",
     "kernels/gpu",
+    "kernels/ane",
     "kernels/include",
     "README.md",
     "LICENSE",
