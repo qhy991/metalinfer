@@ -239,7 +239,8 @@ pub(super) fn combine_shared() -> Result<(), String> {
 pub(super) fn indexer() -> Result<(), String> {
     let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
     let dev = launcher.device().device();
-    for (m, n, mpp) in [(17, 11, false), (128, 64, true), (128, 128, true)] {
+    let metal4 = dev.supports_family(metal::MTLGPUFamily::Metal4);
+    for (m, n, mpp) in [(17, 11, false), (128, 64, metal4), (128, 128, metal4)] {
         let mut q = vec![0.; 4 * m * 128];
         let mut k = vec![0.; n * 128];
         for h in 0..4 {
@@ -277,7 +278,7 @@ pub(super) fn indexer() -> Result<(), String> {
             }
         }
     }
-    println!("GATE PASS qsa_indexer_scores, SIMD and MPP, causal tails and query offsets");
+    println!("GATE PASS qsa_indexer_scores, causal tails and query offsets, tested MPP={metal4}");
     Ok(())
 }
 

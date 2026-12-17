@@ -1270,7 +1270,6 @@ fn hybrid_pipelines() {
     compile(specs::hyper_add_norm(2).0, &[BF16, F32, F32, BF16, BF16]);
     compile(specs::hyper_down_act(8192, 260, 4).0, &[BF16; 3]);
     compile(specs::hyper_up_mix(256, 4, 2048).0, &[BF16; 3]);
-    compile(specs::hyper_up_mix_mpp(64).0, &[BF16; 3]);
     compile(specs::moe_router_softmax_topk(256, 8).0, &[BF16]);
     compile(specs::moe_router_softmax_topk(160, 16).0, &[F32]);
     compile(specs::moe_router_sigmoid_topk(8, 160, 16).0, &[F32, F32, F32]);
@@ -1284,5 +1283,12 @@ fn hybrid_pipelines() {
     compile(specs::qsa_decode_scores(1025).0, &[BF16, BF16, F32, U32, F32, F32]);
     compile(specs::qsa_block_mask(7, 1031, 512, 3).0, &[F32]);
     compile(specs::qsa_indexer_scores(5, 13, 128).0, &[BF16, BF16, U32]);
-    compile(specs::qsa_indexer_scores_mpp(256, 64, 128).0, &[BF16, BF16, U32]);
+    for (spec, dtypes) in [
+        (specs::hyper_up_mix_mpp(64).0, [BF16; 3]),
+        (specs::qsa_indexer_scores_mpp(256, 64, 128).0, [BF16, BF16, U32]),
+    ] {
+        let inputs = dtypes.map(|t| alloc(&launcher, &[1], t));
+        let outputs: Vec<_> = spec.output_shapes.iter().map(|o| alloc(&launcher, &o.shape, o.dtype)).collect();
+        common::check_mpp(&launcher, &spec, &inputs, &outputs);
+    }
 }
