@@ -41,7 +41,7 @@ pub struct MlxKernelDescriptor {
 /// The MSL `template<typename InT, int C, bool Flag>` header is built from
 /// this list in declaration order. Kernels carried from apxinf pass their
 /// templates through unchanged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TemplateArg {
     DType(DType),
     Int(i32),

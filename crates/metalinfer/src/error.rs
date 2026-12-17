@@ -3,6 +3,9 @@ pub enum Error {
     #[error("no Metal device is available")]
     NoDevice,
 
+    #[error("cannot pack BF16 projection: {0}")]
+    InvalidProjection(&'static str),
+
     #[error("kernel `{name}` failed to compile: {message}")]
     Compile { name: String, message: String },
 

@@ -133,6 +133,358 @@ pub fn gumbel_noise_f32(seed: u64, pos: u32, token: u32) -> f32 {
     -(-u.ln()).ln()
 }
 
+/// Four BF16 GDN projections of one input. The last two are small enough
+/// for MLX's eight-way K split. QKV and Z rows keep the standard SIMD tree.
+pub fn gdn_input_gemv(
+    width: usize, hk: usize, hv: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(hk > 0 && hv >= 4 && hv % hk == 0);
+    assert!(width % 128 == 0 && width >= 16 * hv && width < 16 * hv * 128);
+    let channels = (2 * hk + hv) * 128;
+    let tm = 4;
+    let mut spec = KernelSpec::new("gdn_input_gemv", gpu_body!("gdn_input_gemv.metal"));
+    spec.header = include_hdr!("multirow_gemv.h").into();
+    spec.inputs = ["x", "w_qkv", "w_z", "w_a", "w_b"].map(String::from).to_vec();
+    spec.templates = vec![
+        ("IN", TemplateArg::Int(width as i32)),
+        ("HK", TemplateArg::Int(hk as i32)),
+        ("HV", TemplateArg::Int(hv as i32)),
+        ("TM", TemplateArg::Int(tm as i32)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec { name: "qkv".into(), shape: vec![1, 1, channels], dtype: DType::BF16 },
+        OutputSpec { name: "z".into(), shape: vec![1, 1, hv, 128], dtype: DType::BF16 },
+        OutputSpec { name: "a_out".into(), shape: vec![1, 1, hv], dtype: DType::BF16 },
+        OutputSpec { name: "b_out".into(), shape: vec![1, 1, hv], dtype: DType::BF16 },
+    ];
+    let groups = (channels + hv * 128) / (8 * tm) + 2 * hv.div_ceil(4);
+    (spec, [256 * groups, 1, 1], [256, 1, 1])
+}
+
+/// Conventions for MLX-compatible Gated DeltaNet operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GdnVariant {
+    /// BF16 normalization and softplus, SiLU output gate.
+    Qwen35,
+    /// FP32 normalization and softplus, sigmoid output gate.
+    Qwen4,
+}
+
+impl GdnVariant {
+    fn qk_dtype(self) -> DType {
+        match self {
+            Self::Qwen35 => DType::BF16,
+            Self::Qwen4 => DType::F32,
+        }
+    }
+}
+
+/// One MLX-style BF16 Gated DeltaNet decode step, single batch and token.
+/// Inputs are QKV, Z, A, B, convolution history, four taps per channel,
+/// FP32 recurrent state, A_log, dt_bias, normalization weights and [eps].
+/// Dispatch [512, 1, value_heads] in groups of [512, 1, 1].
+pub fn gdn_decode_step(key_heads: usize, value_heads: usize, norm_type: DType) -> KernelSpec {
+    gdn_decode_step_with_variant(key_heads, value_heads, norm_type, GdnVariant::Qwen35)
+}
+
+/// Same arguments and dispatch as `gdn_decode_step`, with explicit per-model conventions.
+pub fn gdn_decode_step_with_variant(
+    key_heads: usize, value_heads: usize, norm_type: DType, variant: GdnVariant,
+) -> KernelSpec {
+    assert!(key_heads > 0 && value_heads > 0 && value_heads % key_heads == 0);
+    assert!(matches!(norm_type, DType::BF16 | DType::F32));
+    let channels = 128 * (2 * key_heads + value_heads);
+    let mut spec = KernelSpec::new("gdn_decode_step", gpu_body!("gdn_decode_step.metal"));
+    spec.header = [include_hdr!("bf16_math.h"), include_hdr!("gdn_mlx.h")].join("\n");
+    spec.inputs = ["qkv", "z", "a_in", "b_in", "conv_state", "conv_w", "state_in",
+                   "A_log", "dt_bias", "norm_w", "params_f"].map(String::from).to_vec();
+    spec.templates = vec![
+        ("T", TemplateArg::DType(DType::BF16)),
+        ("W", TemplateArg::DType(norm_type)),
+        ("QK", TemplateArg::DType(variant.qk_dtype())),
+        ("SIGMOID", TemplateArg::Bool(variant == GdnVariant::Qwen4)),
+        ("C", TemplateArg::Int(channels as i32)),
+        ("DK", TemplateArg::Int(128)),
+        ("DV", TemplateArg::Int(128)),
+        ("HK", TemplateArg::Int(key_heads as i32)),
+        ("HV", TemplateArg::Int(value_heads as i32)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec { name: "out".into(), shape: vec![1, 1, value_heads, 128], dtype: DType::BF16 },
+        OutputSpec { name: "conv_out".into(), shape: vec![1, 3, channels], dtype: DType::BF16 },
+        OutputSpec { name: "state_out".into(), shape: vec![1, value_heads, 128, 128], dtype: DType::F32 },
+    ];
+    spec
+}
+
+/// Decode with A and B projections fused into the convolution stage.
+/// Replace the two projected tensors with weight matrices and append
+/// the BF16 input row. For affine Q4 append A scales, A biases, B scales
+/// and B biases, each BF16 [value_heads, k / 64].
+pub fn gdn_decode_with_gates(
+    k: usize, norm_type: DType, variant: GdnVariant,
+) -> KernelSpec {
+    let (hv, define) = match (k, variant) {
+        (1024, GdnVariant::Qwen35) => (16, "#define MI_GDN_BF16_GATES 1"),
+        (2048, GdnVariant::Qwen4) => (32, "#define MI_GDN_BF16_GATES 1"),
+        (4096, GdnVariant::Qwen35) => (32, "#define MI_GDN_Q4_GATES 1"),
+        _ => panic!("unsupported GDN gate projections"),
+    };
+    let mut spec = gdn_decode_step_with_variant(16, hv, norm_type, variant);
+    spec.name = "gdn_decode_with_gates".into();
+    spec.header.push_str(&format!("\n{define}\n"));
+    spec.inputs.push("gate_x".into());
+    if k == 4096 {
+        spec.header.push_str(include_hdr!("affine_q4.h"));
+        spec.inputs.extend(["a_scale", "a_bias", "b_scale", "b_bias"].map(String::from));
+    }
+    spec.templates.push(("IN", TemplateArg::Int(k as i32)));
+    spec
+}
+
+/// RMSNorm and SiLU gate after the GDN recurrence. Inputs are BF16 x
+/// and z [batch, length, heads, 128], weight [128] and FP32 epsilon [1].
+pub fn gdn_output(
+    batch: usize, length: usize, heads: usize, norm_type: DType,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    gdn_output_with_variant(batch, length, heads, norm_type, GdnVariant::Qwen35)
+}
+
+/// Select the final activation for the given GDN variant.
+pub fn gdn_output_with_variant(
+    batch: usize, length: usize, heads: usize, norm_type: DType, variant: GdnVariant,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(batch > 0 && length > 0 && heads > 0);
+    assert!(matches!(norm_type, DType::BF16 | DType::F32));
+    let mut spec = KernelSpec::new("gdn_output", gpu_body!("gdn_output.metal"));
+    spec.header = include_hdr!("gdn_mlx.h").into();
+    spec.inputs = ["x", "z", "norm_w", "params_f"].map(String::from).to_vec();
+    spec.templates = vec![("W", TemplateArg::DType(norm_type)),
+                          ("SIGMOID", TemplateArg::Bool(variant == GdnVariant::Qwen4))];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(), shape: vec![batch, length, heads, 128], dtype: DType::BF16,
+    }];
+    (spec, [batch * length * heads * 32, 1, 1], [256, 1, 1])
+}
+
+/// MLX-style GDN prefill inputs and history update, four convolution taps.
+/// QKV, A, B, history, conv weights, A_log (BF16 or F32) and dt_bias.
+pub fn gdn_prefill_inputs(
+    batch: usize, length: usize, hk: usize, hv: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    gdn_prefill_inputs_with_variant(batch, length, hk, hv, GdnVariant::Qwen35)
+}
+
+/// Select the precision of the Q/K outputs and softplus computation.
+pub fn gdn_prefill_inputs_with_variant(
+    batch: usize, length: usize, hk: usize, hv: usize, variant: GdnVariant,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(batch > 0 && length > 0 && hk > 0 && hv > 0 && hv % hk == 0);
+    let channels = 128 * (2 * hk + hv);
+    let mut spec = KernelSpec::new("gdn_prefill_inputs", gpu_body!("gdn_prefill_inputs.metal"));
+    spec.header = [include_hdr!("bf16_math.h"), include_hdr!("gdn_mlx.h")].join("\n");
+    spec.inputs = ["qkv", "a_in", "b_in", "history", "conv_w", "A_log", "dt_bias"]
+        .map(String::from).to_vec();
+    spec.templates = vec![
+        ("QK", TemplateArg::DType(variant.qk_dtype())),
+        ("HK", TemplateArg::Int(hk as i32)),
+        ("HV", TemplateArg::Int(hv as i32)),
+        ("C", TemplateArg::Int(channels as i32)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec { name: "q".into(), shape: vec![batch, length, hk, 128], dtype: variant.qk_dtype() },
+        OutputSpec { name: "k".into(), shape: vec![batch, length, hk, 128], dtype: variant.qk_dtype() },
+        OutputSpec { name: "v".into(), shape: vec![batch, length, hv, 128], dtype: DType::BF16 },
+        OutputSpec { name: "g".into(), shape: vec![batch, length, hv], dtype: DType::F32 },
+        OutputSpec { name: "beta".into(), shape: vec![batch, length, hv], dtype: DType::BF16 },
+        OutputSpec { name: "next_history".into(), shape: vec![batch, 3, channels], dtype: DType::BF16 },
+    ];
+    (spec, [32, length, batch * (2 * hk + hv)], [32, 4, 1])
+}
+
+/// BF16 unmasked recurrence over pre-normalized queries and keys.
+/// q/k [B, L, Hk, 128], v [B, L, Hv, 128], g (FP32) and beta [B, L, Hv],
+/// recurrent state [B, Hv, 128, 128] (FP32). Sequence length is read from q.
+pub fn gated_delta_prefill(
+    batch: usize, length: usize, hk: usize, hv: usize, lanes: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(batch > 0 && length > 0 && hk > 0 && hv > 0 && hv % hk == 0);
+    assert!(matches!(lanes, 4 | 8 | 16 | 32));
+    let mut spec = KernelSpec::new("gated_delta_prefill", gpu_body!("gated_delta_prefill.metal"));
+    spec.header = include_hdr!("gdn_mlx.h").to_string();
+    spec.inputs = ["q", "k", "v", "g", "beta", "state"].map(String::from).to_vec();
+    spec.templates = vec![
+        ("HK", TemplateArg::Int(hk as i32)),
+        ("HV", TemplateArg::Int(hv as i32)),
+        ("LANES", TemplateArg::Int(lanes as i32)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec { name: "y".into(), shape: vec![batch, length, hv, 128], dtype: DType::BF16 },
+        OutputSpec { name: "next_state".into(), shape: vec![batch, hv, 128, 128], dtype: DType::F32 },
+    ];
+    (spec, [32, 4 * lanes, batch * hv], [32, 2, 1])
+}
+
+/// Two BF16 projections [out_dim, k] and a shared [rows, k] input.
+/// Outputs the SwiGLU activation with BF16 rounding after each projection.
+pub fn swiglu_gemv(rows: usize, k: usize, out_dim: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(rows > 0 && k > 0 && k % 128 == 0 && out_dim > 0);
+    let mut spec = KernelSpec::new("swiglu_gemv", gpu_body!("swiglu_gemv.metal"));
+    spec.header = include_hdr!("bf16_math.h").to_string();
+    spec.inputs = ["gate", "up", "x"].map(String::from).to_vec();
+    let tm = if (out_dim, k) == (512, 2048) && crate::device::system_architecture() == "applegpu_g17d" {
+        1
+    } else {
+        2
+    };
+    spec.templates = vec![
+        ("IN", TemplateArg::Int(k as i32)),
+        ("OUT", TemplateArg::Int(out_dim as i32)),
+        ("TM", TemplateArg::Int(tm as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "y".into(), shape: vec![rows, out_dim], dtype: DType::BF16,
+    }];
+    (spec, [32, out_dim.div_ceil(tm), rows], [32, 4, 1])
+}
+
+/// Encode groups of 128 BF16 values. Descriptors equal to 256 must
+/// be remapped to their offset in the raw group buffer before GEMV.
+pub fn lossless_bf16_pack(groups: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(groups > 0 && groups <= i32::MAX as usize / 128);
+    let mut spec = KernelSpec::new("lossless_bf16_pack", gpu_body!("lossless_bf16_pack.metal"));
+    spec.header = include_hdr!("lossless_bf16.h").into();
+    spec.inputs = vec!["weight".into()];
+    spec.output_shapes = [("payload", 32), ("exponent", 16), ("descriptors", 1)]
+        .map(|(key, size)| OutputSpec {
+            name: key.into(), shape: vec![groups * size], dtype: DType::U32,
+        }).to_vec();
+    (spec, [32 * groups, 1, 1], [256, 1, 1])
+}
+
+/// Pack two [N,K] gate and up weights in alternating row order, without
+/// first allocating the combined matrix.
+pub fn lossless_bf16_pack_pair(k: usize, n: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(k > 0 && k % 128 == 0 && n > 0 && n <= i32::MAX as usize / 2 / k);
+    let (mut spec, grid, group) = lossless_bf16_pack(n * 2 * (k / 128));
+    spec.name = "lossless_bf16_pack_pair".into();
+    spec.source = gpu_body!("lossless_bf16_pack_pair.metal").into();
+    spec.inputs.push("up".into());
+    spec.templates = vec![("G", TemplateArg::Int((k / 128) as i32))];
+    (spec, grid, group)
+}
+
+/// Finalize descriptors and gather uncompressed groups from [weight, up,
+/// bases, ranks]. Pass weight again for up in the single-matrix case.
+/// Ranks are the inclusive prefix sum of (bases == 256), ending at raw.
+pub fn lossless_bf16_compact(
+    k: usize, n: usize, swiglu: bool, raw: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let planes = if swiglu { 2 } else { 1 };
+    assert!(k > 0 && k % 128 == 0 && n > 0 && n <= i32::MAX as usize / planes / k);
+    let groups = n * planes * (k / 128);
+    assert!((1..=groups).contains(&raw));
+    let mut spec = KernelSpec::new(
+        "lossless_bf16_compact", gpu_body!("lossless_bf16_compact.metal"),
+    );
+    spec.header = include_hdr!("lossless_bf16.h").into();
+    spec.inputs = ["weight", "up", "bases", "ranks"].map(String::from).to_vec();
+    spec.templates = vec![
+        ("G", TemplateArg::Int((k / 128) as i32)),
+        ("SWIGLU", TemplateArg::Int(swiglu as i32)),
+    ];
+    spec.output_shapes = vec![
+        OutputSpec { name: "descriptors".into(), shape: vec![groups], dtype: DType::U32 },
+        OutputSpec { name: "overflow".into(), shape: vec![raw, 128], dtype: DType::BF16 },
+    ];
+    (spec, [groups, 1, 1], [256, 1, 1])
+}
+
+/// Lossless BF16 vector projection using separate sign/mantissa bytes,
+/// exponent nibbles, group descriptors and uncompressed fallback groups.
+pub fn lossless_bf16_gemv(
+    rows: usize,
+    k: usize,
+    n: usize,
+    swiglu: bool,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let (mut spec, _, _) = swiglu_gemv(rows, k, n);
+    assert!(n.checked_mul(k).and_then(|m| m.checked_mul(if swiglu { 2 } else { 1 }))
+        .is_some_and(|m| m <= i32::MAX as usize));
+    let split = swiglu && (n, k) == (512, 2048)
+        && crate::device::system_architecture() == "applegpu_g17d";
+    let tm = if swiglu && k >= 2048 && !split { 2 } else if !swiglu && n >= 65536 { 8 } else { 1 };
+    spec.name = "lossless_bf16_gemv".into();
+    spec.source = gpu_body!("lossless_bf16_gemv.metal").into();
+    spec.inputs = ["payload", "exponent", "descriptors", "overflow", "x"]
+        .map(String::from).to_vec();
+    spec.templates = [("IN", k), ("OUT", n), ("TM", tm), ("SWIGLU", swiglu as usize),
+                      ("FUSED_SILU", 0), ("SPLIT_PAIR", split as usize)]
+        .map(|(key, value)| (key.into(), TemplateArg::Int(value as i32)))
+        .to_vec();
+    let group = if split { [64, 1, 1] } else { [32, 4, 1] };
+    (spec, [group[0], n.div_ceil(tm), rows], group)
+}
+
+/// Pack one frozen projection or a pair in one pass. Keep the sources for
+/// use with `lossless_bf16_shared_gemv`. Descriptor 255 selects a raw group.
+pub fn lossless_bf16_shared_pack(
+    k: usize, n: usize, swiglu: bool,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(k > 0 && k % 128 == 0 && n > 0 && n <= i32::MAX as usize / k);
+    let (mut spec, grid, group) = if swiglu {
+        lossless_bf16_pack_pair(k, n)
+    } else {
+        lossless_bf16_pack(n * (k / 128))
+    };
+    spec.name.push_str("_shared");
+    spec.output_shapes[2].dtype = DType::U8;
+    (spec, grid, group)
+}
+
+/// Project from the three shared planes and the original frozen weights.
+/// Bind [payload, exponent, descriptors, weight, up, x]. Repeat weight for
+/// up in the single-projection case.
+pub fn lossless_bf16_shared_gemv(
+    rows: usize, k: usize, n: usize, swiglu: bool,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let (mut spec, grid, group) = lossless_bf16_gemv(rows, k, n, swiglu);
+    spec.name.push_str("_shared");
+    spec.header.push_str("\n#define MI_BF16_SOURCE_FALLBACK 1\n");
+    spec.inputs = ["payload", "exponent", "descriptors", "weight", "up", "x"]
+        .map(String::from).to_vec();
+    (spec, grid, group)
+}
+
+/// Metal 4 BF16 SwiGLU prefill. Inputs [gate, up, x] with gate and up
+/// [out_dim, k] and x [rows, k]. All dimensions are multiples of 64.
+pub fn mpp_swiglu_gemm(rows: usize, k: usize, out_dim: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!([rows, k, out_dim].iter().all(|&n| n > 0 && n % 64 == 0));
+    let stripe = match (out_dim, k, rows) {
+        (12288, 4096, 128 | 256 | 512 | 1024 | 2048)
+        | (25600, 5120, 512 | 1024 | 2048)
+            if crate::device::system_architecture() == "applegpu_g17d" => rows / 64,
+        _ => 1,
+    };
+    let mut spec = KernelSpec::new("mpp_swiglu_gemm", gpu_body!("mpp_swiglu_gemm.metal"));
+    spec.header = [include_hdr!("metal_tensor_mpp.h"), include_hdr!("bf16_math.h")].join("\n");
+    spec.inputs = ["gate", "up", "x"].map(String::from).to_vec();
+    spec.templates = vec![
+        ("M", TemplateArg::Int(rows as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("N", TemplateArg::Int(out_dim as i32)),
+        ("BM", TemplateArg::Int(64)),
+        ("BN", TemplateArg::Int(64)),
+        ("BK", TemplateArg::Int(64)),
+        ("SG", TemplateArg::Int(4)),
+        ("STRIPE", TemplateArg::Int(stripe as i32)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "y".into(), shape: vec![rows, out_dim], dtype: DType::BF16,
+    }];
+    (spec, [128 * (out_dim / 64) * stripe, rows / (64 * stripe), 1], [128, 1, 1])
+}
+
 /// Geometry helper `(bm, bn, sm, sn, tm, tn)` matching `exact_gemv.rs`.
 pub fn gemv_params(n_out: usize, k: usize) -> (usize, usize, usize, usize, usize, usize) {
     let (mut tm, tn, mut sm, mut sn, mut bn) = (4usize, 4usize, 1usize, 32usize, 1usize);
@@ -151,115 +503,14 @@ pub fn gemv_params(n_out: usize, k: usize) -> (usize, usize, usize, usize, usize
     (bm, bn, sm, sn, tm, tn)
 }
 
-/// M=4 shared-weight MoE slot planner (`kernels/gpu/moe_slot_plan_m4.metal`).
-/// Groups routing pairs sharing an expert into up to 4-pair slots.
-/// Dispatch with `grid = [experts, 1, 1]`, `threadgroup = [experts, 1, 1]`.
-pub fn moe_slot_plan_m4(experts: usize, n_pairs: usize, np_max: usize, slot_cap: usize) -> KernelSpec {
-    let mut spec = KernelSpec::new("moe_slot_plan_m4", gpu_body!("moe_slot_plan_m4.metal"));
-    spec.inputs = vec!["idx".into()];
-    spec.templates = vec![
-        ("E", TemplateArg::Int(experts as i32)),
-        ("NP", TemplateArg::Int(n_pairs as i32)),
-        ("NPMAX", TemplateArg::Int(np_max as i32)),
-        ("SCAP", TemplateArg::Int(slot_cap as i32)),
-    ];
-    spec.output_shapes = vec![OutputSpec {
-        name: "plan".into(),
-        shape: vec![slot_cap, 5],
-        dtype: DType::U32,
-    }];
-    spec
-}
+mod nucleus;
+pub use nucleus::{sample_nucleus, sample_radix_byte, sample_radix_pass};
 
-/// Vectorized M=4 shared-weight MoE QMV (`kernels/gpu/moe_slot_m4_qmv.metal`).
-/// Dispatch with `grid = [32, 4 * (out_dim / 8) * slot_cap, 1]`, `threadgroup = [32, 4, 1]`.
-#[allow(clippy::too_many_arguments)]
-pub fn moe_slot_m4_qmv(
-    dtype: DType,
-    bits: i32,
-    group_size: i32,
-    in_dim: usize,
-    out_dim: usize,
-    rows: usize,
-    top_k: usize,
-    x_per_token: usize,
-    slot_cap: usize,
-) -> KernelSpec {
-    let block = 32 * (32 / (bits as usize)) * 2;
-    let fast = out_dim % 8 == 0 && in_dim % block == 0;
-    let mut spec = KernelSpec::new("moe_slot_m4_qmv", gpu_body!("moe_slot_m4_qmv.metal"));
-    spec.header = include_hdr!("moe_slot_m4_lut.h").to_string();
-    spec.inputs = vec!["w".into(), "scales".into(), "x".into(), "plan".into()];
-    spec.templates = vec![
-        ("T", TemplateArg::DType(dtype)),
-        ("BITS", TemplateArg::Int(bits)),
-        ("GS", TemplateArg::Int(group_size)),
-        ("IN", TemplateArg::Int(in_dim as i32)),
-        ("OUT", TemplateArg::Int(out_dim as i32)),
-        ("TOPK", TemplateArg::Int(top_k as i32)),
-        ("XPER", TemplateArg::Int(x_per_token as i32)),
-        ("SCAP", TemplateArg::Int(slot_cap as i32)),
-        ("FAST", TemplateArg::Bool(fast)),
-    ];
-    spec.output_shapes = vec![OutputSpec {
-        name: "y".into(),
-        shape: vec![rows * top_k, out_dim],
-        dtype,
-    }];
-    spec
-}
-
-/// Fused M=4 shared-weight MoE gate+up QMV with exact capped SwiGLU epilogue
-/// (`kernels/gpu/moe_slot_m4_qmv_swiglu.metal`).
-/// Dispatch with `grid = [32, 4 * (out_dim / 8) * slot_cap, 1]`, `threadgroup = [32, 4, 1]`.
-#[allow(clippy::too_many_arguments)]
-pub fn moe_slot_m4_qmv_swiglu(
-    dtype: DType,
-    bits: i32,
-    group_size: i32,
-    in_dim: usize,
-    out_dim: usize,
-    rows: usize,
-    top_k: usize,
-    slot_cap: usize,
-    has_scale: bool,
-) -> KernelSpec {
-    let block = 32 * (32 / (bits as usize)) * 2;
-    let fast = out_dim % 8 == 0 && in_dim % block == 0;
-    let mut spec = KernelSpec::new(
-        "moe_slot_m4_qmv_swiglu",
-        gpu_body!("moe_slot_m4_qmv_swiglu.metal"),
-    );
-    spec.header = include_hdr!("moe_slot_m4_lut.h").to_string();
-    spec.inputs = vec![
-        "w".into(),
-        "scales".into(),
-        "x".into(),
-        "plan".into(),
-        "gs".into(),
-        "c".into(),
-        "gcap".into(),
-        "ucap".into(),
-    ];
-    spec.templates = vec![
-        ("T", TemplateArg::DType(dtype)),
-        ("BITS", TemplateArg::Int(bits)),
-        ("GS", TemplateArg::Int(group_size)),
-        ("IN", TemplateArg::Int(in_dim as i32)),
-        ("OUT", TemplateArg::Int(out_dim as i32)),
-        ("TOPK", TemplateArg::Int(top_k as i32)),
-        ("XPER", TemplateArg::Int(1)),
-        ("SCAP", TemplateArg::Int(slot_cap as i32)),
-        ("FAST", TemplateArg::Bool(fast)),
-        ("HAS_S", TemplateArg::Bool(has_scale)),
-    ];
-    spec.output_shapes = vec![OutputSpec {
-        name: "act".into(),
-        shape: vec![rows * top_k, out_dim / 2],
-        dtype,
-    }];
-    spec
-}
+mod experts;
+pub use experts::{
+    bf16_moe, block_fp8_moe, moe_affine_q4, moe_slot_m4_qmv, moe_slot_m4_qmv_swiglu,
+    moe_slot_plan_m4, with_moe_fused_dot, with_vectorized_fp8, MoeRouting, MoeStage,
+};
 
 /// Decode-bit-exact multi-row GEMV (`kernels/gpu/multirow_gemv_bf16.metal`).
 /// Returns `(spec, grid, threadgroup)`.
@@ -274,6 +525,7 @@ pub fn multirow_gemv_bf16(
     let threads = 32 * bn * bm;
     let n_tgp = out_dim.div_ceil(per_tgp);
     let mut spec = KernelSpec::new("multirow_gemv_bf16", gpu_body!("multirow_gemv_bf16.metal"));
+    spec.header = include_hdr!("multirow_gemv.h").to_string();
     spec.inputs = vec!["mat".into(), "vec".into()];
     spec.templates = vec![
         ("T", TemplateArg::DType(dtype)),
@@ -297,6 +549,7 @@ pub fn multirow_gemv_bf16(
 
 /// 3-way routed sliding-attention `in_proj` GEMV (`kernels/gpu/multirow_gemv_qkv3.metal`).
 /// Routes rows `[0..c0)`, `[c0..c1)`, `[c1..c2)` to the 3 input slices of `vec` `[3, R, IN]`.
+/// Any trailing rows from c2 to out_dim use the first slice.
 /// Returns `(spec, grid, threadgroup)`.
 pub fn multirow_gemv_qkv3(
     dtype: DType,
@@ -308,10 +561,13 @@ pub fn multirow_gemv_qkv3(
     c2: usize,
 ) -> (KernelSpec, [usize; 3], [usize; 3]) {
     let (bm, bn, sm, sn, tm, tn) = gemv_params(out_dim, in_dim);
+    // A tile uses exactly one input slice. Never straddle a routing boundary.
+    let tm = if (c0 | c1 | c2) % tm == 0 { tm } else { 1 };
     let per_tgp = bm * sm * tm;
     let threads = 32 * bn * bm;
     let n_tgp = out_dim.div_ceil(per_tgp);
     let mut spec = KernelSpec::new("multirow_gemv_qkv3", gpu_body!("multirow_gemv_qkv3.metal"));
+    spec.header = include_hdr!("multirow_gemv.h").to_string();
     spec.inputs = vec!["mat".into(), "vec".into()];
     spec.templates = vec![
         ("T", TemplateArg::DType(dtype)),
@@ -381,6 +637,32 @@ pub fn q8_screen_lm_head(
         },
     ];
     (spec, [ntg * 32 * bm, 1, 1], [32 * bm, 1, 1])
+}
+
+/// One BF16 vector, width 1024 or 2048. Per row, pack eight affine codes
+/// per packet. Store the low words first, then the remaining bytes.
+/// Scales, biases and conservative L2 residuals are BF16 per 64 weights.
+/// The two F32 group statistics are sum(x) and norm(x).
+pub fn compact_screen_lm_head(
+    hidden: usize,
+    vocab: usize,
+    bits: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(matches!(hidden, 1024 | 2048) && (1..=262144).contains(&vocab));
+    assert!((4..=5).contains(&bits));
+    let (tm, bm) = (2, 8);
+    let mut spec = KernelSpec::new("compact_screen_lm_head", gpu_body!("compact_screen_lm_head.metal"));
+    spec.inputs = ["codes", "scales", "biases", "errors", "x", "sums", "norms"]
+        .map(String::from)
+        .to_vec();
+    spec.templates = [("H", hidden), ("V", vocab), ("TM", tm), ("BITS", bits)]
+        .map(|(name, n)| (name.into(), TemplateArg::Int(n as i32)))
+        .to_vec();
+    spec.output_shapes = ["estimate", "upper"]
+        .map(|name| OutputSpec { name: name.into(), shape: vec![vocab], dtype: DType::F32 })
+        .to_vec();
+    let threads = 32 * bm;
+    (spec, [vocab.div_ceil(tm * bm) * threads, 1, 1], [threads, 1, 1])
 }
 
 /// Atomic sparse candidate selector for certified LM-head screening
@@ -536,7 +818,9 @@ pub fn argmax_p2(rows: usize, n_chunks: usize, tg: usize) -> KernelSpec {
 /// (`kernels/gpu/sample_topkp_stats.metal`).
 /// Dispatch with `grid = [tg, rows, 1]`, `threadgroup = [tg, 1, 1]` (`tg == 256`).
 pub fn sample_topkp_stats(rows: usize, vocab: usize, tg: usize) -> KernelSpec {
+    assert_eq!(tg, 256);
     let mut spec = KernelSpec::new("sample_topkp_stats", gpu_body!("sample_topkp_stats.metal"));
+    spec.header = include_hdr!("topk_mass.h").to_string();
     spec.inputs = vec!["x".into(), "params_f".into()];
     spec.templates = vec![
         ("N", TemplateArg::Int(vocab as i32)),
@@ -546,6 +830,89 @@ pub fn sample_topkp_stats(rows: usize, vocab: usize, tg: usize) -> KernelSpec {
         name: "stats".into(),
         shape: vec![rows * 2],
         dtype: DType::F32,
+    }];
+    spec
+}
+
+/// Compact each 2048-logit block to k negative scores and IDs in token order.
+/// Dispatch [ceil(vocab / 2048) * 256, rows, 1] in groups of [256, 1, 1].
+/// Tail padding has +infinite score and out-of-range IDs. Only gather from
+/// the first k positions of a stable ascending score permutation per row.
+pub fn sample_topk_blocks(rows: usize, vocab: usize, k: usize) -> KernelSpec {
+    assert!((1..=2048.min(vocab)).contains(&k));
+    let mut spec = KernelSpec::new("sample_topk_blocks", gpu_body!("sample_topk_blocks.metal"));
+    spec.header = include_hdr!("topk_radix.h").to_string();
+    spec.inputs = vec!["x".into()];
+    spec.templates = vec![
+        ("N", TemplateArg::Int(vocab as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+    ];
+    let shape = vec![rows, vocab.div_ceil(2048) * k];
+    spec.output_shapes = vec![
+        OutputSpec { name: "scores".into(), shape: shape.clone(), dtype: DType::F32 },
+        OutputSpec { name: "ids".into(), shape, dtype: DType::U32 },
+    ];
+    spec
+}
+
+/// GPU nucleus selection over stable descending indices [rows, width], width >= k.
+/// Inputs are sanitized logits, u32 indices, row stats, [1/T, p] and
+/// [seed_lo, seed_hi, position]. Dispatch [32, rows, 1] in groups of [32, 1, 1].
+pub fn sample_topkp_select(rows: usize, vocab: usize, k: usize) -> KernelSpec {
+    topkp_selector(rows, vocab, k.min(vocab), false)
+}
+
+/// Fused sampling over the paired negative scores and IDs from sample_topk_blocks.
+/// Follow those buffers with row stats, [1/T, p] and [seed_lo, seed_hi, position].
+/// Dispatch [256, rows, 1] in groups of [256, 1, 1].
+pub fn sample_topkp_merge(rows: usize, vocab: usize, k: usize) -> KernelSpec {
+    assert!((1..=64.min(vocab)).contains(&k));
+    let width = vocab.div_ceil(2048) * k;
+    // mi_topk_slots keeps one 32-bit candidate mask per thread.
+    assert!(width <= 256 * 32);
+    topkp_selector(rows, width, k, true)
+}
+
+/// Two-stage compact sampling with parallel softmax statistics, at most
+/// 262144 logits and 8192 candidates per row. Both stages use 256 threads.
+/// Feed [logits, params_f] to the block stage, then its three outputs
+/// followed by [params_f, meta_u, logits] to the merge stage.
+pub fn sample_topkp_parallel(rows: usize, vocab: usize, k: usize) -> (KernelSpec, KernelSpec) {
+    assert!((2049..=262144).contains(&vocab) && (2..=64).contains(&k));
+    let mut blocks = sample_topk_blocks(rows, vocab, k);
+    let mut merge = sample_topkp_merge(rows, vocab, k);
+    blocks.name = "sample_topk_blocks_mass".into();
+    merge.name = "sample_topkp_merge_mass".into();
+    for stage in [&mut blocks, &mut merge] {
+        stage.header.push('\n');
+        stage.header.push_str(include_hdr!("topk_mass.h"));
+    }
+    blocks.inputs.push("params_f".into());
+    blocks.output_shapes.push(OutputSpec {
+        name: "partials".into(),
+        shape: vec![rows, vocab.div_ceil(2048) * 8, 2],
+        dtype: DType::F32,
+    });
+    merge.inputs.push("logits".into());
+    merge.templates.push(("V", TemplateArg::Int(vocab as i32)));
+    (blocks, merge)
+}
+
+fn topkp_selector(rows: usize, width: usize, k: usize, merge: bool) -> KernelSpec {
+    let name = if merge { "sample_topkp_merge" } else { "sample_topkp_select" };
+    let mut spec = KernelSpec::new(name, gpu_body!("sample_topkp_select.metal"));
+    spec.header = format!("{}\n{}", include_hdr!("gumbel_splitmix64.h"), include_hdr!("topk_radix.h"));
+    spec.inputs = vec!["x".into(), "order".into(), "stats".into(), "params_f".into(), "meta_u".into()];
+    spec.templates = vec![
+        ("N", TemplateArg::Int(width as i32)),
+        ("K", TemplateArg::Int(k as i32)),
+        ("MERGE", TemplateArg::Bool(merge)),
+        ("RETURN_ORDER", TemplateArg::Bool(false)),
+    ];
+    spec.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![rows],
+        dtype: DType::I32,
     }];
     spec
 }
@@ -765,6 +1132,7 @@ pub fn gather_gemv(
     let threads = 32 * bn * bm;
     let n_tgp = cap.div_ceil(per_tgp);
     let mut spec = KernelSpec::new("gather_gemv", gpu_body!("gather_gemv.metal"));
+    spec.header = include_hdr!("multirow_gemv.h").to_string();
     spec.inputs = vec!["mat".into(), "vec".into(), "cand".into(), "count".into()];
     spec.templates = vec![
         ("T", TemplateArg::DType(dtype)),
@@ -1161,8 +1529,7 @@ pub fn moe_swiglu_scaled(
 }
 
 /// F32 router GEMV over an exact BF16 weight copy
-/// (`kernels/gpu/multirow_gemv_router16.metal`). Body is the multirow kernel
-/// with `matp` forced to `bfloat`; `TM = 1`. Returns `(spec, grid, threadgroup)`.
+/// (`kernels/gpu/multirow_gemv_router16.metal`). Uses TM = 1. Returns `(spec, grid, threadgroup)`.
 pub fn multirow_gemv_router16(
     rows: usize,
     in_dim: usize,
@@ -1174,6 +1541,7 @@ pub fn multirow_gemv_router16(
     let threads = 32 * bn * bm;
     let n_tgp = out_dim.div_ceil(per_tgp);
     let mut spec = KernelSpec::new("multirow_gemv_router16", gpu_body!("multirow_gemv_router16.metal"));
+    spec.header = include_hdr!("multirow_gemv.h").to_string();
     spec.inputs = vec!["mat".into(), "vec".into()];
     spec.templates = vec![
         ("T", TemplateArg::DType(DType::F32)),
@@ -2005,19 +2373,10 @@ pub fn mpp_f16_gemm_bf16_copy_low(
     (spec, [nw / 64 * 128, padded / 64, 1], [128, 1, 1])
 }
 
-/// Fused MiniMax-H3 BF16 residual gate + exact 256-way SIMD-shuffle RMSNorm + AdaLN modulation.
-pub fn h3_gate_adaln_bf16_exact_simd(
-    rows: usize,
-    width: usize,
-    slots: usize,
-    gate_slot: usize,
-    shift_slot: usize,
-    scale_slot: usize,
-) -> (KernelSpec, [usize; 3], [usize; 3]) {
-    let mut spec = KernelSpec::new(
-        "h3_gate_adaln_bf16_exact_simd",
-        gpu_body!("h3_gate_adaln_bf16_exact_simd.metal"),
-    );
+fn h3_gate_inputs(spec: &mut KernelSpec, rows: usize, width: usize, slots: usize, indices: [usize; 3]) {
+    assert!(rows > 0 && (1..=5376).contains(&width));
+    assert!(indices.iter().all(|&i| i < slots));
+    let [gate_slot, shift_slot, scale_slot] = indices;
     spec.inputs = vec![
         "residual".into(),
         "branch".into(),
@@ -2035,6 +2394,23 @@ pub fn h3_gate_adaln_bf16_exact_simd(
         ("SHIFT_SLOT", TemplateArg::Int(shift_slot as i32)),
         ("SCALE_SLOT", TemplateArg::Int(scale_slot as i32)),
     ];
+}
+
+/// Fused MiniMax-H3 BF16 residual gate + exact 256-way SIMD-shuffle RMSNorm + AdaLN modulation.
+pub fn h3_gate_adaln_bf16_exact_simd(
+    rows: usize,
+    width: usize,
+    slots: usize,
+    gate_slot: usize,
+    shift_slot: usize,
+    scale_slot: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    let mut spec = KernelSpec::new(
+        "h3_gate_adaln_bf16_exact_simd",
+        gpu_body!("h3_gate_adaln_bf16_exact_simd.metal"),
+    );
+    spec.header = include_hdr!("h3_adaln.h").into();
+    h3_gate_inputs(&mut spec, rows, width, slots, [gate_slot, shift_slot, scale_slot]);
     spec.output_shapes = vec![
         OutputSpec {
             name: "gated_residual".into(),
@@ -2057,11 +2433,37 @@ pub fn h3_qkv_rope_bf16_coop(
     rope_half: usize,
     grouped: bool,
 ) -> (KernelSpec, [usize; 3], [usize; 3]) {
-    let head_dim = 128usize;
-    let mut spec = KernelSpec::new(
+    let spec = KernelSpec::new(
         "h3_qkv_rope_bf16_coop",
         gpu_body!("h3_qkv_rope_bf16_coop.metal"),
     );
+    h3_qkv_spec(spec, seq, heads, rope_half, grouped)
+}
+
+/// H3 QKV projection postprocessing with MLX BF16 weighted RMSNorm boundaries.
+pub fn h3_qkv_rope_bf16_simd(
+    seq: usize,
+    heads: usize,
+    rope_half: usize,
+    grouped: bool,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert_eq!(rope_half % 4, 0, "SIMD RoPE half width must be a multiple of 4");
+    let spec = KernelSpec::new(
+        "h3_qkv_rope_bf16_simd",
+        gpu_body!("h3_qkv_rope_bf16_simd.metal"),
+    );
+    h3_qkv_spec(spec, seq, heads, rope_half, grouped)
+}
+
+fn h3_qkv_spec(
+    mut spec: KernelSpec,
+    seq: usize,
+    heads: usize,
+    rope_half: usize,
+    grouped: bool,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(seq > 0 && heads > 0 && (1..=64).contains(&rope_half));
+    let head_dim = 128usize;
     spec.inputs = vec![
         "qkv".into(),
         "q_weight".into(),
@@ -2149,23 +2551,8 @@ pub fn h3_gate_adaln_quantize_int8(
         "h3_gate_adaln_quantize_int8",
         gpu_body!("h3_gate_adaln_quantize_int8.metal"),
     );
-    spec.inputs = vec![
-        "residual".into(),
-        "branch".into(),
-        "gate_modulation".into(),
-        "row_map".into(),
-        "weight".into(),
-        "norm_modulation".into(),
-        "eps".into(),
-    ];
-    spec.templates = vec![
-        ("ROWS", TemplateArg::Int(rows as i32)),
-        ("WIDTH", TemplateArg::Int(width as i32)),
-        ("SLOTS", TemplateArg::Int(slots as i32)),
-        ("GATE_SLOT", TemplateArg::Int(gate_slot as i32)),
-        ("SHIFT_SLOT", TemplateArg::Int(shift_slot as i32)),
-        ("SCALE_SLOT", TemplateArg::Int(scale_slot as i32)),
-    ];
+    spec.header = [include_hdr!("h3_adaln.h"), include_hdr!("h3_quantize.h")].join("\n");
+    h3_gate_inputs(&mut spec, rows, width, slots, [gate_slot, shift_slot, scale_slot]);
     spec.output_shapes = vec![
         OutputSpec {
             name: "gated_residual".into(),
@@ -2188,10 +2575,12 @@ pub fn h3_gate_adaln_quantize_int8(
 
 /// Dynamic per-row symmetric BF16 -> INT8 quantizer with SIMD max-abs reduction.
 pub fn h3_quantize_bf16_int8_rows(rows: usize, width: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(rows > 0 && width > 0);
     let mut spec = KernelSpec::new(
         "h3_quantize_bf16_int8_rows",
         gpu_body!("h3_quantize_bf16_int8_rows.metal"),
     );
+    spec.header = include_hdr!("h3_quantize.h").into();
     spec.inputs = vec!["input".into()];
     spec.templates = vec![
         ("ROWS", TemplateArg::Int(rows as i32)),
@@ -2255,6 +2644,10 @@ pub fn paged_attention_decode(
     block_size: usize,
     max_blocks_per_seq: usize,
 ) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(batch > 0 && hkv > 0 && hq > 0 && hq % hkv == 0);
+    assert!(head_dim > 0 && head_dim % 32 == 0 && head_dim <= 512);
+    assert!(block_size > 0 && max_blocks_per_seq > 0);
+    assert!(matches!(dtype, DType::BF16 | DType::F16 | DType::F32));
     let mut spec = KernelSpec::new(
         "paged_attention_decode",
         gpu_body!("paged_attention_decode.metal"),
@@ -2269,6 +2662,8 @@ pub fn paged_attention_decode(
     ];
     spec.templates = vec![
         ("T", TemplateArg::DType(dtype)),
+        ("PARTS", TemplateArg::Int(1)),
+        ("Q_TILE", TemplateArg::Int(1)),
         ("HQ", TemplateArg::Int(hq as i32)),
         ("HKV", TemplateArg::Int(hkv as i32)),
         ("HEAD_DIM", TemplateArg::Int(head_dim as i32)),
@@ -2283,120 +2678,103 @@ pub fn paged_attention_decode(
     (spec, [256 * hq, batch, 1], [256, 1, 1])
 }
 
-/// Grouped N-stream Hyper-Connection RMSNorm matching MLX v0.32.4 reduction order.
-pub fn hyper_norm(groups: usize, width: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
-    let mut spec = KernelSpec::new("hyper_norm", gpu_body!("hyper_norm.metal"))
-        .with_exactness(crate::ExactnessClass::BitExactMlx)
-        .with_fp_contract_off();
-    spec.inputs = vec!["x".into(), "w".into(), "eps".into()];
-    spec.templates = vec![
-        ("GROUPS", TemplateArg::Int(groups as i32)),
-        ("WIDTH", TemplateArg::Int(width as i32)),
-    ];
-    spec.output_shapes = vec![OutputSpec {
-        name: "out".into(),
-        shape: vec![1, 1, groups * width],
-        dtype: DType::BF16,
-    }];
-    spec.qualified_architectures = &["applegpu_g17d"];
-    (spec, [512 * groups, 1, 1], [512, 1, 1])
-}
-
-/// Fused concatenated `[down; inject]` Hyper-Connection GEMV + contract-off BF16 epilogue.
-pub fn hyper_down_act(
-    in_dim: usize,
-    out_rows: usize,
-    groups: usize,
-) -> (KernelSpec, [usize; 3], [usize; 3]) {
-    let mut spec = KernelSpec::new("hyper_down_act", gpu_body!("hyper_down_act.metal"))
-        .with_exactness(crate::ExactnessClass::BitExactMlx)
-        .with_fp_contract_off();
-    spec.inputs = vec!["normed".into(), "w".into()];
-    spec.templates = vec![
-        ("IN_DIM", TemplateArg::Int(in_dim as i32)),
-        ("OUT_ROWS", TemplateArg::Int(out_rows as i32)),
-        ("GROUPS", TemplateArg::Int(groups as i32)),
-    ];
-    spec.output_shapes = vec![OutputSpec {
-        name: "out".into(),
-        shape: vec![1, 1, out_rows],
-        dtype: DType::BF16,
-    }];
-    spec.qualified_architectures = &["applegpu_g17d"];
-    (spec, [32 * out_rows, 1, 1], [256, 1, 1])
-}
-
-/// Fused Hyper-Connection up-projection + sequential N-stream BF16 mean mix.
-pub fn hyper_up_mix(
-    mid_dim: usize,
-    groups: usize,
-    width: usize,
-) -> (KernelSpec, [usize; 3], [usize; 3]) {
-    let mut spec = KernelSpec::new("hyper_up_mix", gpu_body!("hyper_up_mix.metal"))
-        .with_exactness(crate::ExactnessClass::BitExactMlx)
-        .with_fp_contract_off();
-    spec.inputs = vec!["act".into(), "w_up".into(), "normed".into()];
-    spec.templates = vec![
-        ("MID_DIM", TemplateArg::Int(mid_dim as i32)),
-        ("GROUPS", TemplateArg::Int(groups as i32)),
-        ("WIDTH", TemplateArg::Int(width as i32)),
-    ];
-    spec.output_shapes = vec![OutputSpec {
-        name: "mixed".into(),
-        shape: vec![1, 1, width],
-        dtype: DType::BF16,
-    }];
-    spec.qualified_architectures = &["applegpu_g17d"];
-    (spec, [width, 1, 1], [width.min(256), 1, 1])
-}
-
-/// Single-token MoE router FP32 softmax + descending top-k expert selection.
-pub fn moe_router_softmax_topk(
-    num_experts: usize,
-    top_k: usize,
-) -> (KernelSpec, [usize; 3], [usize; 3]) {
-    let mut spec = KernelSpec::new(
-        "moe_router_softmax_topk",
-        gpu_body!("moe_router_softmax_topk.metal"),
-    )
-    .with_exactness(crate::ExactnessClass::BitExactMlx)
-    .with_fp_contract_off();
-    spec.inputs = vec!["logits".into()];
-    spec.templates = vec![
-        ("NUM_EXPERTS", TemplateArg::Int(num_experts as i32)),
-        ("TOP_K", TemplateArg::Int(top_k as i32)),
-    ];
-    spec.output_shapes = vec![
-        OutputSpec {
-            name: "indices".into(),
-            shape: vec![1, top_k],
-            dtype: DType::U32,
-        },
-        OutputSpec {
-            name: "weights".into(),
-            shape: vec![1, top_k],
-            dtype: DType::BF16,
-        },
-    ];
-    spec.qualified_architectures = &["applegpu_g17d"];
-    (spec, [256, 1, 1], [256, 1, 1])
-}
-
-/// Prefill sparse-attention indexer scorer matching exact BF16->FP32 MMA reduction order.
-pub fn qsa_indexer_scores(
-    q_rows: usize,
-    k_rows: usize,
+/// Two launches for split-KV paged attention. Allocate the first output
+/// from its declared shape as FP32 scratch and bind it as the sole input
+/// of the second launch on the same stream.
+pub fn paged_attention_decode_split(
+    dtype: DType,
+    batch: usize,
+    hq: usize,
+    hkv: usize,
     head_dim: usize,
-) -> (KernelSpec, [usize; 3], [usize; 3]) {
-    let mut spec = KernelSpec::new("qsa_indexer_scores", gpu_body!("qsa_indexer_scores.metal"))
-        .with_exactness(crate::ExactnessClass::BitExactMlx);
-    spec.inputs = vec!["q".into(), "k".into(), "weights".into()];
-    spec.templates = vec![("HEAD_DIM", TemplateArg::Int(head_dim as i32))];
-    spec.output_shapes = vec![OutputSpec {
-        name: "scores".into(),
-        shape: vec![1, q_rows, k_rows],
+    block_size: usize,
+    max_blocks_per_seq: usize,
+    splits: usize,
+) -> [(KernelSpec, [usize; 3], [usize; 3]); 2] {
+    assert!((2..=256).contains(&splits));
+    let (mut partial, mut grid, tg) =
+        paged_attention_decode(dtype, batch, hq, hkv, head_dim, block_size, max_blocks_per_seq);
+    let mut reduce = KernelSpec::new(
+        "paged_attention_reduce",
+        gpu_body!("paged_attention_reduce.metal"),
+    );
+    reduce.inputs = vec!["partials".into()];
+    reduce.output_shapes = partial.output_shapes;
+    reduce.templates = vec![
+        ("T", TemplateArg::DType(dtype)),
+        ("HQ", TemplateArg::Int(hq as i32)),
+        ("HEAD_DIM", TemplateArg::Int(head_dim as i32)),
+        ("PARTS", TemplateArg::Int(splits as i32)),
+    ];
+    let tile = [4, 2, 1]
+        .into_iter()
+        .find(|&tile| hq % (hkv * tile) == 0 && head_dim * tile <= 512)
+        .unwrap();
+    for (key, arg) in &mut partial.templates {
+        match *key {
+            "PARTS" => *arg = TemplateArg::Int(splits as i32),
+            "Q_TILE" => *arg = TemplateArg::Int(tile as i32),
+            _ => {}
+        }
+    }
+    grid[0] /= tile;
+    partial.output_shapes = vec![OutputSpec {
+        name: "out".into(),
+        shape: vec![batch, hq, splits * (head_dim + 2)],
         dtype: DType::F32,
     }];
-    spec.qualified_architectures = &["applegpu_g17d"];
-    (spec, [k_rows, q_rows, 1], [256, 1, 1])
+    grid[2] = splits;
+    [
+        (partial, grid, tg),
+        (reduce, [32 * hq, batch, 1], [32, 1, 1]),
+    ]
+}
+
+mod hybrid;
+pub use hybrid::{
+    hyper_add_norm, hyper_down_act, hyper_norm, hyper_norm_rows, hyper_up_mix, hyper_up_mix_mpp,
+    moe_combine_shared, moe_router_sigmoid_topk, moe_router_softmax_topk, qsa_block_mask,
+    qsa_attention_pass1, qsa_attention_pass2, qsa_decode_scores, qsa_indexer_scores, qsa_indexer_scores_mpp, qsa_prep_qk,
+};
+
+fn qk_outputs(batch: usize, length: usize, hq: usize, hkv: usize, dim: usize) -> Vec<OutputSpec> {
+    [("out_q", hq), ("out_k", hkv)].map(|(name, heads)| OutputSpec {
+        name: name.into(), shape: vec![batch, heads, length, dim], dtype: DType::BF16,
+    }).to_vec()
+}
+
+/// Half-split partial RoPE on BF16 query and key heads after RMSNorm.
+/// The inputs are Q, K [batch, length, heads, dim], two [dim] weights,
+/// an FP32 [length, rotary] table of cosine/sine halves and an FP32 epsilon.
+pub fn split_qk_norm_rope(
+    batch: usize, length: usize, hq: usize, hkv: usize, dim: usize, rotary: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(batch > 0 && length > 0 && hq > 0 && hkv > 0 && hq % hkv == 0);
+    assert!(matches!(dim, 128 | 256) && matches!(rotary, 64 | 128));
+    let mut spec = KernelSpec::new("split_qk_norm_rope", gpu_body!("split_qk_norm_rope.metal")).strided();
+    spec.header = include_hdr!("bf16_rope.h").into();
+    spec.inputs = ["q", "k", "wq", "wk", "coeff", "eps"].map(String::from).to_vec();
+    spec.templates = vec![
+        ("HQ", TemplateArg::Int(hq as i32)), ("HKV", TemplateArg::Int(hkv as i32)),
+        ("LENGTH", TemplateArg::Int(length as i32)), ("DIM", TemplateArg::Int(dim as i32)),
+        ("ROT", TemplateArg::Int(rotary as i32)),
+    ];
+    spec.output_shapes = qk_outputs(batch, length, hq, hkv, dim);
+    (spec, [32 * batch * length * (hq + hkv), 1, 1], [128, 1, 1])
+}
+
+/// Metal 4 BF16 Q/K projection, per-head RMSNorm and half-split RoPE.
+/// A single sequence of rows uses 128-wide heads and a full FP32 rotary table.
+pub fn mpp_project_qk_norm_rope(
+    rows: usize, k: usize, hq: usize, hkv: usize,
+) -> (KernelSpec, [usize; 3], [usize; 3]) {
+    assert!(rows > 0 && rows % 64 == 0 && k > 0 && k % 64 == 0);
+    assert!(hq > 0 && hkv > 0 && hq % hkv == 0);
+    let mut spec = KernelSpec::new("mpp_project_qk_norm_rope", gpu_body!("mpp_project_qk_norm_rope.metal"));
+    spec.output_shapes = qk_outputs(1, rows, hq, hkv, 128);
+    spec.header = [include_hdr!("metal_tensor_mpp.h"), include_hdr!("bf16_rope.h")].join("\n");
+    spec.inputs = ["x", "proj_q", "proj_k", "wq", "wk", "coeff", "eps"].map(String::from).to_vec();
+    spec.templates = [("M", rows), ("K", k), ("HQ", hq), ("HKV", hkv)]
+        .map(|(key, value)| (key.into(), TemplateArg::Int(value as i32))).to_vec();
+    (spec, [128 * (rows / 64), hq + hkv, 1], [128, 1, 1])
 }

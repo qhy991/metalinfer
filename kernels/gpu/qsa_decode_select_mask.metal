@@ -1,112 +1,56 @@
-    constexpr uint TG = 1024;
-    const uint n = uint(order_keys_shape[0]);
+// One threadgroup per row. Every lane owns consecutive blocks, so the
+// shared radix selector breaks ties in increasing absolute token order.
+    const uint row = threadgroup_position_in_grid.y;
     const uint tid = thread_position_in_threadgroup.x;
+    const uint n = uint(scores_shape[1]);
+    const uint first = tid * ITEMS;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
-    threadgroup atomic_uint hist[4][256];
-    threadgroup uint flat_hist[256];
-    threadgroup uint decided[2];
-    threadgroup uint sg_counts[PER][TG / 32];
-
-    uint keys[PER];
-    for (uint j = 0; j < PER; ++j) {
-        const uint e = j * TG + tid;
-        keys[j] = e < n ? order_keys[e] : 0u;
-    }
-
-    uint prefix = 0;
-    uint remaining = K;
-    const uint bank = sg & 3u;
-    for (uint pass = 0; pass < 4; ++pass) {
-        const uint shift = 24 - 8 * pass;
-        atomic_store_explicit(&hist[tid >> 8][tid & 255u], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = 0; j < PER; ++j) {
-            const uint e = j * TG + tid;
-            const bool active = e < n && (pass == 0 || (keys[j] >> (shift + 8)) == prefix);
-            const uint digit = active ? ((keys[j] >> shift) & 255u) : 256u;
-            const uint d0 = simd_broadcast_first(digit);
-            if (simd_all(digit == d0)) {
-                if (lane == 0 && d0 < 256u) {
-                    atomic_fetch_add_explicit(&hist[bank][d0], 32u, memory_order_relaxed);
-                }
-            } else if (active) {
-                atomic_fetch_add_explicit(&hist[bank][digit], 1u, memory_order_relaxed);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 256) {
-            flat_hist[tid] = atomic_load_explicit(&hist[0][tid], memory_order_relaxed)
-                           + atomic_load_explicit(&hist[1][tid], memory_order_relaxed)
-                           + atomic_load_explicit(&hist[2][tid], memory_order_relaxed)
-                           + atomic_load_explicit(&hist[3][tid], memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            uint counts[8];
-            uint owned = 0;
-            for (uint j = 0; j < 8; ++j) {
-                counts[j] = flat_hist[8 * lane + j];
-                owned += counts[j];
-            }
-            const uint above = simd_sum(owned) - simd_prefix_inclusive_sum(owned);
-            if (above < remaining && remaining <= above + owned) {
-                uint acc = above;
-                for (int j = 7; j >= 0; --j) {
-                    if (acc + counts[j] >= remaining) {
-                        decided[0] = (prefix << 8) | (8 * lane + uint(j));
-                        decided[1] = remaining - acc;
-                        break;
-                    }
-                    acc += counts[j];
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        prefix = decided[0];
-        remaining = decided[1];
-    }
-
-    const uint threshold = prefix;
-    const uint skip = flat_hist[threshold & 255u] - remaining;
-
-    uint hits = 0;
-    if (skip == 0) {
-        for (uint j = 0; j < PER; ++j) {
-            hits |= uint(j * TG + tid < n && keys[j] >= threshold) << j;
+    const size_t base = size_t(row) * (size_t(n) * 4 + TAIL);
+    threadgroup MIRadixScratch<GROUPS> scratch;
+    if constexpr (ITEMS > 32) {
+        // A small threadgroup can cover the full row without a 32-bit lane mask.
+        const uint begin = min(first, n);
+        const uint length = min(uint(ITEMS), n - begin);
+        // MLX can bind small arrays in the constant address space.
+        const MIBlockKeys<decltype(scores + begin)> keys{scores + size_t(row) * n + begin};
+        const auto rank = mi_topk_rank(keys, length, K, sg, lane, scratch);
+        uint equal = 0;
+        for (uint j = 0; j < length; ++j) {
+            const uint key = keys[j];
+            const bool tie = key == rank.cutoff;
+            const bool keep = key != 0 && (key > rank.cutoff || (tie && equal < rank.ties_left));
+            equal += uint(tie);
+            for (uint r = 0; r < 4; ++r) mask[base + 4 * (begin + j) + r] = keep;
         }
     } else {
-        uint ties = 0;
-        for (uint j = 0; j < PER; ++j) {
-            const uint tie = uint(j * TG + tid < n && keys[j] == threshold);
-            ties |= tie << j;
-            const uint simd_ties = simd_sum(tie);
-            if (lane == 0) {
-                sg_counts[j][sg] = simd_ties;
+        float values[ITEMS];
+        uint count = 0;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < ITEMS; ++j) {
+            const uint i = first + j;
+            const float s = i < n ? scores[size_t(row) * n + i] : -INFINITY;
+            const bool valid = metal::isfinite(s) && s > -FLT_MAX;
+            values[j] = valid ? s : -INFINITY;
+            count += valid;
+        }
+        // Early causal rows often fit the budget. Count once, then bypass
+        // all selection passes when every complete block can be retained.
+        threadgroup uint valid_counts[GROUPS];
+        count = simd_sum(count);
+        if constexpr (GROUPS > 1) {
+            if (lane == 0) valid_counts[sg] = count;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            count = simd_sum(lane < GROUPS ? valid_counts[lane] : 0u);
+        }
+        const uint bits = K >= count ? ~0u : mi_topk_slots<ITEMS>(values, K, sg, lane, scratch).y;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < ITEMS; ++j) {
+            const uint i = first + j;
+            if (i < n) {
+                const bool keep = ((bits >> j) & 1u) && metal::isfinite(values[j]);
+                for (uint r = 0; r < 4; ++r) mask[base + 4 * i + r] = keep;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint carry = 0;
-        for (uint j = 0; j < PER; ++j) {
-            const uint v = sg_counts[j][lane];
-            const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
-            const uint tie = (ties >> j) & 1u;
-            const uint rank = carry + before + simd_prefix_exclusive_sum(tie);
-            hits |= uint(j * TG + tid < n && (keys[j] > threshold || (tie && rank >= skip))) << j;
-            carry += simd_sum(v);
-        }
     }
-
-    for (uint j = 0; j < PER; ++j) {
-        const uint e = j * TG + tid;
-        if (e < n) {
-            const bool hit = (hits >> j) & 1u;
-            for (uint r = 0; r < R; ++r) {
-                mask[e * R + r] = hit;
-            }
-        }
-    }
-    const uint tail = uint(tail_arr[0]);
-    if (tid < tail) {
-        mask[n * R + tid] = true;
-    }
+    if (tid < TAIL) mask[base + 4 * n + tid] = true;

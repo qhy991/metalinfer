@@ -2,37 +2,24 @@
 
 from __future__ import annotations
 
-import math
 import struct
+from functools import lru_cache
 from typing import Optional
 
 import mlx.core as mx
 
+from .device import architecture
+from ._greedy import GreedyHead
+from ._sampling import gumbel_noise_f32, sample_gumbel, sample_topkp, sample_topkp_gpu
+from ._lossless import LosslessBF16
+from ._hybrid import hyper_add_read, hyper_read, moe_combine_shared, moe_router_sigmoid_topk, moe_router_softmax_topk
+from ._rope import project_qk_norm_rope, split_qk_norm_rope
+from ._qsa import qsa_block_mask, qsa_decode_scores, qsa_gated_attention, qsa_indexer_scores, qsa_prep_qk
+from ._moe import (bf16_swiglu_down, block_fp8_swiglu_down, moe_m4_swiglu_down,
+                   moe_slot_m4_qmv, moe_slot_m4_qmv_swiglu, moe_slot_plan_m4)
+from ._gdn import gated_delta_prefill, gdn_decode_step, gdn_fused_prep, gdn_input_gemv, gdn_output, gdn_prefill_inputs
+from ._validation import check_h3_qkv, check_paged_decode, h3_adaln_config, paged_heads_per_tile
 from ._loader import compile_kernel, read_gpu_source, read_include
-
-_ARGMAX_TG = 256
-_ARGMAX_CH = 2048
-_TOPKP_CAP = 512
-_TOPKP_TG = 256
-
-
-def _f32(x: float) -> float:
-    return struct.unpack("<f", struct.pack("<f", x))[0]
-
-
-def gumbel_noise_f32(seed: int, pos: int, token: int) -> float:
-    """Deterministic SplitMix64 Gumbel(0, 1) noise matching ``et_gumbel`` in MSL."""
-    mask = 0xFFFFFFFFFFFFFFFF
-    x = (
-        (seed & mask)
-        ^ (((pos & 0xFFFFFFFF) * 0x9E3779B97F4A7C15) & mask)
-        ^ (((token & 0xFFFFFFFF) * 0xBF58476D1CE4E5B9) & mask)
-    )
-    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask
-    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask
-    x = (x ^ (x >> 31)) & mask
-    u = _f32(_f32(float((x >> 40) & 0x00FFFFFF) + 0.5) * _f32(1.0 / 16777216.0))
-    return _f32(-math.log(-math.log(u)))
 
 
 def gemv_params(n_out: int, k: int) -> tuple[int, int, int, int, int, int]:
@@ -46,6 +33,21 @@ def gemv_params(n_out: int, k: int) -> tuple[int, int, int, int, int, int]:
     if n_out < tm:
         tm = 1
     return bm, bn, sm, sn, tm, tn
+
+
+@lru_cache(maxsize=32)
+def _packed_rms_kernel(eps: float):
+    eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
+    src = read_gpu_source("packed_residual_rmsnorm.metal").replace(
+        "EPSILON", f"{float(eps):.12e}f"
+    )
+    return compile_kernel(
+        name=f"metalinfer_packed_residual_rmsnorm_{eps_bits:08x}",
+        input_names=("x", "delta", "weight"),
+        output_names=("packed", "normalized"),
+        source=src,
+        header="#pragma clang fp contract(off)\n#define MI_SPLIT_RMS_OUTPUTS\n",
+    )
 
 
 def packed_residual_rmsnorm(
@@ -66,9 +68,9 @@ def packed_residual_rmsnorm(
         x.dtype == mx.bfloat16
         and delta.dtype == mx.bfloat16
         and weight.dtype == mx.bfloat16
-        and x.size == 2048
-        and delta.size == 2048
-        and weight.size == 2048
+        and x.size == 2048 and x.shape[-1] == 2048
+        and delta.shape == x.shape
+        and weight.shape == (2048,)
     )
     if not is_fast:
         if not auto_fallback:
@@ -78,26 +80,15 @@ def packed_residual_rmsnorm(
         res = x + delta
         return res, mx.fast.rms_norm(res, weight, eps)
 
-    eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
-    src = read_gpu_source("packed_residual_rmsnorm.metal").replace(
-        "EPSILON", f"{float(eps):.12e}f"
-    )
-    kernel = compile_kernel(
-        name=f"metalinfer_packed_residual_rmsnorm_{eps_bits:08x}",
-        input_names=("x", "delta", "weight"),
-        output_names=("packed",),
-        source=src,
-        header="#pragma clang fp contract(off)\n",
-    )
-    packed = kernel(
+    residual, normalized = _packed_rms_kernel(float(eps))(
         inputs=[x, delta, weight],
         template=[("T", mx.bfloat16)],
         grid=(256, 1, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[(4096,)],
-        output_dtypes=[mx.bfloat16],
-    )[0]
-    return packed[:2048].reshape(x.shape), packed[2048:].reshape(x.shape)
+        output_shapes=[x.shape, x.shape],
+        output_dtypes=[mx.bfloat16, mx.bfloat16],
+    )
+    return residual, normalized
 
 
 def multirow_gemv(
@@ -115,16 +106,16 @@ def multirow_gemv(
         auto_fallback: Use matmul above 16 rows. Disable for exact verification.
         widen: With FP32 weights, widen BF16 or FP16 activations in the kernel.
     """
+    if (w.ndim != 2 or x.ndim not in (1, 2) or x.shape[-1] != w.shape[1]
+            or min(w.shape) < 1 or min(x.shape) < 1):
+        raise ValueError(f"multirow_gemv expects [N, K] and [K] or [R, K], got {w.shape}, {x.shape}")
     squeeze = x.ndim == 1
-    x2 = x.reshape(1, -1) if squeeze else x
-    rows, k = int(x2.shape[0]), int(x2.shape[1])
-    if rows > 16 or int(w.shape[1]) != k:
-        if auto_fallback and int(w.shape[1]) == k:
-            out = x2 @ w.T
-            return out[0] if squeeze else out
-        raise ValueError(f"multirow_gemv expects R<=16 and matching K, got w={w.shape}, x={x.shape}")
-
+    x2 = x[None] if squeeze else x
     in_kernel = widen and w.dtype == mx.float32 and x2.dtype in (mx.bfloat16, mx.float16)
+    if x2.shape[0] > 16:
+        if not auto_fallback:
+            raise ValueError("multirow_gemv expects R<=16 with auto_fallback=False")
+        return x2 @ w.T
     if x2.dtype != w.dtype and not in_kernel:
         x2 = x2.astype(w.dtype)
     out = _launch_multirow_gemv(w, x2, router16=False)
@@ -156,6 +147,7 @@ def _launch_multirow_gemv(weights: mx.array, inputs: mx.array, *, router16: bool
         input_names=("mat", "vec"),
         output_names=("out",),
         source=read_gpu_source("multirow_gemv_router16.metal" if router16 else "multirow_gemv_bf16.metal"),
+        header=read_include("multirow_gemv.h"),
     )
     return kernel(
         inputs=[weights, inputs],
@@ -175,6 +167,81 @@ def _launch_multirow_gemv(weights: mx.array, inputs: mx.array, *, router16: bool
         threadgroup=(threads, 1, 1),
         output_shapes=[(rows, n_out)],
         output_dtypes=[dtype],
+    )[0]
+
+
+@lru_cache(maxsize=1)
+def _swiglu_gemv_kernel():
+    return compile_kernel(
+        "metalinfer_swiglu_gemv", ("gate", "up", "x"), ("y",),
+        read_gpu_source("swiglu_gemv.metal"), header=read_include("bf16_math.h"),
+    )
+
+
+def swiglu_gemv(gate: mx.array, up: mx.array, x: mx.array) -> mx.array:
+    """Compute SiLU(x @ gate.T) * (x @ up.T) for BF16 decode rows.
+
+    The separate [out, in] weights share a single read of each input tile.
+    The input can have arbitrary leading dimensions and a final dimension
+    divisible by 128. Both projections round to BF16 before activation.
+    """
+    if (gate.ndim != 2 or up.shape != gate.shape or not x.ndim or not x.size
+            or not gate.shape[0] or gate.shape[1] != x.shape[-1] or x.shape[-1] % 128):
+        raise ValueError("expected two [out, in] weights and an input of width in divisible by 128")
+    if not gate.dtype == up.dtype == x.dtype == mx.bfloat16:
+        raise ValueError("swiglu_gemv requires BF16 weights and inputs")
+    n, k = gate.shape
+    tm = 2
+    if architecture() == "applegpu_g17d":
+        if (n, k) == (512, 2048):
+            tm = 1
+        elif (n, k) in ((3584, 1024), (6144, 2048)):
+            tm = 4
+    return _swiglu_gemv_kernel()(
+        inputs=[gate, up, x], template=[("IN", k), ("OUT", n), ("TM", tm)],
+        grid=(32, (n + tm - 1) // tm, x.size // k), threadgroup=(32, 4, 1),
+        output_shapes=[(*x.shape[:-1], n)], output_dtypes=[x.dtype],
+    )[0]
+
+
+def mpp_swiglu_gemm(gate: mx.array, up: mx.array, x: mx.array) -> mx.array:
+    """Metal 4 BF16 prefill projection with fused SwiGLU, all sizes multiples of 64."""
+    if gate.ndim != 2 or gate.shape != up.shape or not x.ndim or x.shape[-1] != gate.shape[1]:
+        raise ValueError("expected gate and up [N, K] with matching input [..., K]")
+    n, k = gate.shape
+    if not gate.dtype == up.dtype == x.dtype == mx.bfloat16:
+        raise ValueError("expected BF16 input and projection weights")
+    if min(n, k, x.size) <= 0 or n % 64 or k % 64 or (x.size // k) % 64:
+        raise ValueError("expected positive M, N and K divisible by 64")
+    return _mpp_swiglu_gemm(gate, up, x, 64, 64, 64, 4, _swiglu_stripe(x.size // k, n, k))
+
+
+def _swiglu_stripe(m, n, k):
+    # In these large encoder projections the two weight tiles have a much
+    # larger footprint than the input. Schedule every row of one column
+    # tile together. Smaller language-model projections keep their order.
+    if architecture() != "applegpu_g17d":
+        return 1
+    if (((n, k) == (12288, 4096) and m in (128, 256, 512, 1024, 2048))
+            or ((n, k) == (25600, 5120) and m in (512, 1024, 2048))):
+        return m // 64
+    return 1
+
+
+def _mpp_swiglu_gemm(gate, up, x, bm, bn, bk, sg, stripe=1):
+    n, k = gate.shape
+    m = x.size // k
+    kernel = compile_kernel(
+        "metalinfer_mpp_swiglu_gemm", ("gate", "up", "x"), ("y",),
+        read_gpu_source("mpp_swiglu_gemm.metal"),
+        header=read_include("metal_tensor_mpp.h") + "\n" + read_include("bf16_math.h"),
+    )
+    return kernel(
+        inputs=[gate, up, x],
+        template=[("M", m), ("K", k), ("N", n), ("BM", bm), ("BN", bn), ("BK", bk),
+                  ("SG", sg), ("STRIPE", stripe)],
+        grid=(sg * 32 * (n // bn) * stripe, m // (bm * stripe), 1), threadgroup=(sg * 32, 1, 1),
+        output_shapes=[(*x.shape[:-1], n)], output_dtypes=[mx.bfloat16],
     )[0]
 
 
@@ -210,27 +277,25 @@ def multirow_gemv_qkv3(
 
     Routes output rows ``[0, c0)``, ``[c0, c1)``, ``[c1, c2)`` to input slices
     ``x3[0]``, ``x3[1]``, ``x3[2]`` respectively (``w: [OUT, K]``, ``x3: [3, R, K]``).
+    Any trailing rows from ``c2`` to ``OUT`` use the first slice.
     """
-    rows, k = int(x3.shape[1]), int(x3.shape[2])
-    n_out = int(w.shape[0])
-    bm, bn, sm, sn, tm, tn = gemv_params(n_out, k)
-    can_fuse = (
-        int(x3.shape[0]) == 3
-        and int(w.shape[1]) == k
-        and rows <= 16
-        and c0 % tm == 0
-        and c1 % tm == 0
-        and c2 % tm == 0
-    )
-    if not can_fuse:
+    if (w.ndim != 2 or x3.ndim != 3 or x3.shape[0] != 3
+            or min(x3.shape) < 1 or x3.shape[2] != w.shape[1] or not w.shape[0]
+            or not all(isinstance(c, int) for c in (c0, c1, c2))
+            or not 0 <= c0 <= c1 <= c2 <= w.shape[0]):
+        raise ValueError(f"invalid QKV dimensions or splits: {w.shape}, {x3.shape}, {(c0, c1, c2)}")
+    _, rows, k = x3.shape
+    n_out = w.shape[0]
+    if rows > 16:
         if not auto_fallback:
-            raise ValueError(
-                f"multirow_gemv_qkv3 contract failed: w={w.shape}, x3={x3.shape}, splits=({c0},{c1},{c2}), tm={tm}"
-            )
-        return mx.concatenate(
-            [x3[0] @ w[:c0].T, x3[1] @ w[c0:c1].T, x3[2] @ w[c1:c2].T], axis=-1
-        )
+            raise ValueError("multirow_gemv_qkv3 expects R<=16 with auto_fallback=False")
+        segments = ((0, 0, c0), (1, c0, c1), (2, c1, c2), (0, c2, n_out))
+        return mx.concatenate([x3[i] @ w[start:end].T for i, start, end in segments
+                               if end > start], axis=-1)
 
+    bm, bn, sm, sn, tm, tn = gemv_params(n_out, k)
+    if (c0 | c1 | c2) % tm:
+        tm = 1  # A tile must not straddle a routing boundary.
     xin = x3 if x3.dtype == w.dtype else x3.astype(w.dtype)
     per_tgp = bm * sm * tm
     threads = 32 * bn * bm
@@ -240,6 +305,7 @@ def multirow_gemv_qkv3(
         input_names=("mat", "vec"),
         output_names=("out",),
         source=read_gpu_source("multirow_gemv_qkv3.metal"),
+        header=read_include("multirow_gemv.h"),
     )
     return kernel(
         inputs=[w, xin],
@@ -285,196 +351,6 @@ def route_topk(logits: mx.array, bias: mx.array, top_k: int, route_scale: float)
         output_shapes=[(rows, top_k), (rows, top_k)], output_dtypes=[mx.uint32, mx.float32],
     )
     return indices, weights
-
-
-def moe_slot_plan_m4(
-    expert_indices: mx.array,
-    num_experts: int,
-    slot_cap: Optional[int] = None,
-) -> tuple[mx.array, int]:
-    """Pack MoE routing pairs sharing the same expert into M=4 slots on GPU.
-
-    Args:
-        expert_indices: ``[R, top_k]`` or flat ``[NP]`` integer expert IDs.
-        num_experts: Total experts ``E`` (``<= 128``).
-        slot_cap: Maximum number of slots to allocate (defaults to ``NP``).
-
-    Returns:
-        ``(plan, slot_cap)`` where ``plan`` has shape ``[slot_cap, 5]`` U32.
-    """
-    idx = expert_indices.reshape(-1)
-    if idx.dtype != mx.uint32:
-        idx = idx.astype(mx.uint32)
-    n_pairs = int(idx.size)
-    s_cap = int(slot_cap) if slot_cap is not None else n_pairs
-    if num_experts > 128:
-        raise ValueError(f"moe_slot_plan_m4 supports num_experts <= 128, got {num_experts}")
-
-    kernel = compile_kernel(
-        name="metalinfer_moe_slot_plan_m4",
-        input_names=("idx",),
-        output_names=("plan",),
-        source=read_gpu_source("moe_slot_plan_m4.metal"),
-    )
-    plan = kernel(
-        inputs=[idx],
-        template=[
-            ("E", num_experts),
-            ("NP", n_pairs),
-            ("NPMAX", n_pairs),
-            ("SCAP", s_cap),
-        ],
-        grid=(num_experts, 1, 1),
-        threadgroup=(num_experts, 1, 1),
-        output_shapes=[(s_cap, 5)],
-        output_dtypes=[mx.uint32],
-    )[0]
-    return plan, s_cap
-
-
-def moe_slot_m4_qmv(
-    x: mx.array,
-    w: mx.array,
-    scales: mx.array,
-    expert_indices: mx.array,
-    num_experts: int,
-    top_k: int,
-    *,
-    bits: int = 4,
-    group_size: int = 16,
-    plan: Optional[mx.array] = None,
-    slot_cap: Optional[int] = None,
-) -> mx.array:
-    """Vectorized M=4 shared-weight quantized MoE QMV (FP4/FP8).
-
-    Drop-in replacement for ``mx.gather_qmm(..., mode="nvfp4" | "mxfp4" | "mxfp8")``
-    when multiple speculative/batch tokens hit the same experts.
-
-    Args:
-        x: ``[R, K]`` (shared across top_k, ``XPER=1``) or ``[R, top_k, K]`` /
-            ``[R*top_k, K]`` (pair-major, ``XPER=top_k``).
-        w: ``[E, OUT, K_packed]`` U32 quantized weights.
-        scales: ``[E, OUT, K // group_size]`` U8 scales.
-        expert_indices: ``[R, top_k]`` expert IDs.
-    Returns:
-        ``[R, top_k, 1, OUT]`` matching ``mx.gather_qmm`` output shape.
-    """
-    rows = int(expert_indices.shape[0])
-    n_out = int(w.shape[1])
-    k = int(w.shape[2]) * 32 // bits
-    if x.ndim == 2 and int(x.shape[0]) == rows:
-        x_flat = x
-        x_per = 1
-    elif x.ndim == 3 and int(x.shape[0]) == rows and int(x.shape[1]) == top_k:
-        x_flat = x.reshape(rows * top_k, k)
-        x_per = top_k
-    elif x.ndim == 2 and int(x.shape[0]) == rows * top_k:
-        x_flat = x
-        x_per = top_k
-    else:
-        raise ValueError(f"Unsupported x shape {x.shape} for rows={rows}, top_k={top_k}, K={k}")
-
-    if plan is None:
-        plan, s_cap = moe_slot_plan_m4(expert_indices, num_experts, slot_cap)
-    else:
-        s_cap = int(plan.shape[0])
-
-    block = 32 * (32 // bits) * 2
-    fast = (n_out % 8 == 0) and (k % block == 0)
-    tiles = n_out // 8
-
-    kernel = compile_kernel(
-        name="metalinfer_moe_slot_m4_qmv",
-        input_names=("w", "scales", "x", "plan"),
-        output_names=("y",),
-        source=read_gpu_source("moe_slot_m4_qmv.metal"),
-        header=read_include("moe_slot_m4_lut.h"),
-    )
-    y = kernel(
-        inputs=[w, scales, x_flat, plan],
-        template=[
-            ("T", x_flat.dtype),
-            ("BITS", bits),
-            ("GS", group_size),
-            ("IN", k),
-            ("OUT", n_out),
-            ("TOPK", top_k),
-            ("XPER", x_per),
-            ("SCAP", s_cap),
-            ("FAST", fast),
-        ],
-        grid=(32, 4 * tiles * s_cap, 1),
-        threadgroup=(32, 4, 1),
-        output_shapes=[(rows * top_k, n_out)],
-        output_dtypes=[x_flat.dtype],
-    )[0]
-    return y.reshape(rows, top_k, 1, n_out)
-
-
-def moe_slot_m4_qmv_swiglu(
-    x: mx.array,
-    w: mx.array,
-    scales: mx.array,
-    expert_indices: mx.array,
-    num_experts: int,
-    top_k: int,
-    *,
-    bits: int = 4,
-    group_size: int = 16,
-    gate_cap: float = 10.0,
-    up_cap: float = 10.0,
-    expert_scales: Optional[mx.array] = None,
-    scale_const: float = 1.0,
-    plan: Optional[mx.array] = None,
-    slot_cap: Optional[int] = None,
-) -> mx.array:
-    """Fused M=4 shared-weight MoE gate+up QMV with exact capped SwiGLU epilogue.
-
-    Returns pair-major activations ``[R * top_k, OUT // 2]``.
-    """
-    rows = int(expert_indices.shape[0])
-    n_out = int(w.shape[1])
-    k = int(w.shape[2]) * 32 // bits
-    if plan is None:
-        plan, s_cap = moe_slot_plan_m4(expert_indices, num_experts, slot_cap)
-    else:
-        s_cap = int(plan.shape[0])
-
-    block = 32 * (32 // bits) * 2
-    fast = (n_out % 8 == 0) and (k % block == 0)
-    tiles = n_out // 8
-    has_s = expert_scales is not None
-    gcap_a = mx.array([gate_cap], dtype=mx.float32)
-    ucap_a = mx.array([up_cap], dtype=mx.float32)
-    gs_a = expert_scales.astype(mx.float32) if expert_scales is not None else gcap_a
-    c_a = mx.array([scale_const], dtype=mx.float32)
-
-    kernel = compile_kernel(
-        name="metalinfer_moe_slot_m4_qmv_swiglu",
-        input_names=("w", "scales", "x", "plan", "gs", "c", "gcap", "ucap"),
-        output_names=("act",),
-        source=read_gpu_source("moe_slot_m4_qmv_swiglu.metal"),
-        header=read_include("moe_slot_m4_lut.h"),
-    )
-    return kernel(
-        inputs=[w, scales, x, plan, gs_a, c_a, gcap_a, ucap_a],
-        template=[
-            ("T", x.dtype),
-            ("BITS", bits),
-            ("GS", group_size),
-            ("IN", k),
-            ("OUT", n_out),
-            ("TOPK", top_k),
-            ("XPER", 1),
-            ("SCAP", s_cap),
-            ("FAST", fast),
-            ("HAS_S", has_s),
-        ],
-        grid=(32, 4 * tiles * s_cap, 1),
-        threadgroup=(32, 4, 1),
-        output_shapes=[(rows * top_k, n_out // 2)],
-        output_dtypes=[x.dtype],
-    )[0]
 
 
 def flash_banded_attention(
@@ -588,181 +464,6 @@ def xattn_verify(
     return out.reshape(1, hq, length, d)
 
 
-def sample_gumbel(
-    logits: mx.array,
-    seed: int,
-    base_pos: int = 0,
-    temperature: float = 1.0,
-) -> mx.array:
-    """Zero-sync GPU SplitMix64 Gumbel-Max sampling for multi-row ``logits`` ``[R, V]``.
-
-    Returns ``[R]`` ``int32`` token IDs lazily on GPU.
-    """
-    squeeze = logits.ndim == 1
-    l2 = logits.reshape(1, -1) if squeeze else logits
-    if l2.dtype != mx.float32:
-        l2 = l2.astype(mx.float32)
-    rows, vocab = int(l2.shape[0]), int(l2.shape[1])
-    nc = (vocab + _ARGMAX_CH - 1) // _ARGMAX_CH
-
-    meta_u = mx.array([seed & 0xFFFFFFFF, (seed >> 32) & 0xFFFFFFFF, base_pos & 0xFFFFFFFF], dtype=mx.uint32)
-    inv_t = mx.array([1.0 / float(temperature)], dtype=mx.float32)
-    hdr = read_include("gumbel_splitmix64.h")
-
-    p1 = compile_kernel(
-        name="metalinfer_sample_gumbel_p1",
-        input_names=("x", "meta_u", "inv_t"),
-        output_names=("pv", "pi"),
-        source=read_gpu_source("sample_gumbel_p1.metal"),
-        header=hdr,
-    )
-    p2 = compile_kernel(
-        name="metalinfer_argmax_p2",
-        input_names=("pv", "pi"),
-        output_names=("out",),
-        source=read_gpu_source("argmax_p2.metal"),
-        header=hdr,
-    )
-    pv, pi = p1(
-        inputs=[l2, meta_u, inv_t],
-        template=[("N", vocab), ("NC", nc), ("CH", _ARGMAX_CH), ("TG", _ARGMAX_TG)],
-        grid=(nc * _ARGMAX_TG, rows, 1),
-        threadgroup=(_ARGMAX_TG, 1, 1),
-        output_shapes=[(rows, nc), (rows, nc)],
-        output_dtypes=[mx.float32, mx.uint32],
-    )
-    out = p2(
-        inputs=[pv, pi],
-        template=[("NC", nc), ("TG", _ARGMAX_TG)],
-        grid=(_ARGMAX_TG, rows, 1),
-        threadgroup=(_ARGMAX_TG, 1, 1),
-        output_shapes=[(rows,)],
-        output_dtypes=[mx.uint32],
-    )[0].astype(mx.int32)
-    return out[0] if squeeze else out
-
-
-def sample_topkp(
-    logits: mx.array,
-    seed: int,
-    base_pos: int = 0,
-    temperature: float = 1.0,
-    top_k: Optional[int] = None,
-    top_p: float = 1.0,
-) -> list[int]:
-    """Exact deterministic SplitMix64 Gumbel-Max sampling with ``top_k`` / ``top_p``.
-
-    Uses 2-pass GPU sparse nucleus compaction (``v >= max - 14 * T``) with exact
-    full-row fallback when sparse probability mass falls below ``top_p``.
-    """
-    l2 = logits.reshape(1, -1) if logits.ndim == 1 else logits
-    if top_k is None and top_p >= 1.0:
-        toks = sample_gumbel(l2, seed=seed, base_pos=base_pos, temperature=temperature)
-        mx.eval(toks)
-        return [int(v) for v in toks.tolist()]
-
-    if l2.dtype != mx.float32:
-        l2 = l2.astype(mx.float32)
-    rows, vocab = int(l2.shape[0]), int(l2.shape[1])
-    inv_temp = _f32(1.0 / float(temperature))
-    params_f = mx.array([inv_temp, 14.0 * float(temperature)], dtype=mx.float32)
-
-    k_stats = compile_kernel(
-        name="metalinfer_sample_topkp_stats",
-        input_names=("x", "params_f"),
-        output_names=("stats",),
-        source=read_gpu_source("sample_topkp_stats.metal"),
-    )
-    k_col = compile_kernel(
-        name="metalinfer_sample_topkp_collect",
-        input_names=("x", "stats", "params_f"),
-        output_names=("counts", "c_ids", "c_vals"),
-        source=read_gpu_source("sample_topkp_collect.metal"),
-        atomic_outputs=True,
-    )
-    stats = k_stats(
-        inputs=[l2, params_f],
-        template=[("N", vocab), ("TG", _TOPKP_TG)],
-        grid=(_TOPKP_TG, rows, 1),
-        threadgroup=(_TOPKP_TG, 1, 1),
-        output_shapes=[(rows * 2,)],
-        output_dtypes=[mx.float32],
-    )[0]
-    counts, c_ids, c_vals = k_col(
-        inputs=[l2, stats, params_f],
-        template=[("N", vocab), ("CAP", _TOPKP_CAP)],
-        grid=(((vocab + _TOPKP_TG - 1) // _TOPKP_TG) * _TOPKP_TG, rows, 1),
-        threadgroup=(_TOPKP_TG, 1, 1),
-        output_shapes=[(rows,), (rows, _TOPKP_CAP), (rows, _TOPKP_CAP)],
-        output_dtypes=[mx.uint32, mx.uint32, mx.uint32],
-        init_value=0.0,
-    )
-    mx.eval(stats, counts, c_ids, c_vals)
-    stats_h = stats.tolist()
-    counts_h = counts.tolist()
-    ids_h = c_ids.tolist()
-    vals_h = c_vals.tolist()
-
-    full_host: Optional[list[list[float]]] = None
-    out: list[int] = []
-    for r in range(rows):
-        gm = float(stats_h[r * 2])
-        tot = float(stats_h[r * 2 + 1])
-        cnt = int(counts_h[r])
-        pos = base_pos + r
-        used_sparse = 0 < cnt <= _TOPKP_CAP
-        if used_sparse:
-            cands = [
-                (
-                    int(ids_h[r][j]),
-                    struct.unpack("<f", struct.pack("<I", int(vals_h[r][j])))[0],
-                )
-                for j in range(cnt)
-            ]
-        else:
-            if full_host is None:
-                full_host = l2.tolist()
-            cands = [(i, v) for i, v in enumerate(full_host[r]) if math.isfinite(v)]
-        if not cands:
-            out.append(0)
-            continue
-        cands.sort(key=lambda item: (-item[1], item[0]))
-        if top_k is not None and len(cands) > top_k:
-            cands = cands[:top_k]
-        if top_p < 1.0 and tot > 0.0:
-            cum = 0.0
-            keep = 1
-            for i, (_, z) in enumerate(cands):
-                cum += math.exp((z - gm) * inv_temp) / tot
-                keep = i + 1
-                if cum >= top_p:
-                    break
-            if used_sparse and cum < top_p and (top_k is None or len(cands) < top_k):
-                if full_host is None:
-                    full_host = l2.tolist()
-                cands = [(i, v) for i, v in enumerate(full_host[r]) if math.isfinite(v)]
-                cands.sort(key=lambda item: (-item[1], item[0]))
-                if top_k is not None and len(cands) > top_k:
-                    cands = cands[:top_k]
-                cum = 0.0
-                keep = 1
-                for i, (_, z) in enumerate(cands):
-                    cum += math.exp((z - gm) * inv_temp) / tot
-                    keep = i + 1
-                    if cum >= top_p:
-                        break
-            cands = cands[:keep]
-        best_sc = float("-inf")
-        best_tok = cands[0][0]
-        for tok, z in cands:
-            sc = _f32(_f32(z) * inv_temp + gumbel_noise_f32(seed, pos, tok))
-            if sc > best_sc or (sc == best_sc and tok < best_tok):
-                best_sc = sc
-                best_tok = tok
-        out.append(int(best_tok))
-    return out
-
-
 def accept_len(target: mx.array, props: mx.array) -> mx.array:
     """GPU-side speculative acceptance prefix length ``a in 0..=K`` (returns ``[1]`` I32)."""
     t = target.reshape(-1)
@@ -792,7 +493,7 @@ def causal_depthwise_conv(x: mx.array, weight: mx.array) -> mx.array:
     """Causal depthwise 1D convolution over ``[1, L, C]`` with zero history.
 
     Uses ``kernels/gpu/causal_depthwise_conv.metal`` with FP32 tap accumulation.
-    ``weight`` has shape ``[C, K]`` (cast to float32).
+    ``weight`` has shape ``[C, K]``. FP16 and BF16 taps are promoted in registers.
     """
     if x.ndim != 3 or x.shape[0] != 1:
         raise ValueError(f"causal_depthwise_conv expects x shape [1, L, C], got {x.shape}")
@@ -802,7 +503,10 @@ def causal_depthwise_conv(x: mx.array, weight: mx.array) -> mx.array:
         )
     _, length, channels = x.shape
     kernel_size = weight.shape[1]
-    w_f32 = weight if weight.dtype == mx.float32 else weight.astype(mx.float32)
+    if kernel_size == 0:
+        raise ValueError("causal_depthwise_conv requires at least one tap")
+    if weight.dtype not in (mx.float32, mx.float16, mx.bfloat16):
+        weight = weight.astype(mx.float32)
     l_arr = mx.array(length, dtype=mx.int32)
     k_arr = mx.array(kernel_size, dtype=mx.int32)
     time_tg = 1
@@ -816,87 +520,13 @@ def causal_depthwise_conv(x: mx.array, weight: mx.array) -> mx.array:
         read_gpu_source("causal_depthwise_conv.metal"),
     )
     return kernel(
-        inputs=[x, w_f32, l_arr, k_arr],
+        inputs=[x, weight, l_arr, k_arr],
         template=[("InT", x.dtype), ("C", channels)],
         grid=(channels, length, 1),
         threadgroup=(chan_tg, time_tg, 1),
         output_shapes=[(1, length, channels)],
         output_dtypes=[x.dtype],
     )[0]
-
-
-def gdn_fused_prep(
-    x: mx.array,
-    weight: mx.array,
-    *,
-    num_k_heads: int,
-    num_v_heads: int,
-    head_k_dim: int,
-    head_v_dim: int,
-    eps: float = 1e-6,
-    q_scale: Optional[float] = None,
-    k_scale: float = 1.0,
-) -> tuple[mx.array, mx.array, mx.array]:
-    """Fused Gated-DeltaNet operand chain: causal depthwise conv + SiLU + Q/K/V split + Q/K L2 norm.
-
-    Uses ``kernels/gpu/gdn_fused_prep.metal``.
-    ``x`` has shape ``[1, T, C]`` or ``[T, C]`` where ``C = 2 * Hk * Dk + Hv * Dv``.
-    ``weight`` has shape ``[C, S]``.
-    Returns ``(q, k, v)`` with shapes ``([T, Hk, Dk], [T, Hk, Dk], [T, Hv, Dv])``
-    (or leading batch dim ``1`` if ``x`` was 3D).
-    """
-    squeeze = x.ndim == 2
-    x2 = x if squeeze else x.reshape(x.shape[1], x.shape[2])
-    length, channels = x2.shape
-    expected_c = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
-    if channels != expected_c:
-        raise ValueError(f"gdn_fused_prep expects C={expected_c}, got {channels}")
-    if head_k_dim % 32 != 0 or head_v_dim % 32 != 0:
-        raise ValueError("gdn_fused_prep requires head_k_dim and head_v_dim divisible by 32")
-    if num_v_heads % num_k_heads != 0:
-        raise ValueError("gdn_fused_prep requires num_v_heads divisible by num_k_heads")
-    s_taps = weight.shape[1]
-    qs = (head_k_dim ** -0.5) if q_scale is None else q_scale
-    header = (
-        f"constant constexpr float EPSILON = {eps:.9e}f;\n"
-        f"constant constexpr float QSCALE = {qs:.9e}f;\n"
-        f"constant constexpr float KSCALE = {k_scale:.9e}f;\n"
-    )
-    kernel = compile_kernel(
-        f"metalinfer_gdn_fused_prep_{eps:.3e}_{qs:.6e}_{k_scale:.6e}".replace(".", "_").replace("-", "m").replace("+", "p"),
-        ("x", "weight", "length"),
-        ("q", "k", "v"),
-        read_gpu_source("gdn_fused_prep.metal"),
-        header=header,
-    )
-    tt = 4
-    grid_y = ((length + tt - 1) // tt) * tt
-    l_arr = mx.array(length, dtype=mx.int32)
-    q, k, v = kernel(
-        inputs=[x2, weight, l_arr],
-        template=[
-            ("InT", x2.dtype),
-            ("C", channels),
-            ("S", s_taps),
-            ("Hk", num_k_heads),
-            ("Hv", num_v_heads),
-            ("Dk", head_k_dim),
-            ("Dv", head_v_dim),
-        ],
-        grid=(32, grid_y, num_v_heads),
-        threadgroup=(32, tt, 1),
-        output_shapes=[
-            (length, num_k_heads, head_k_dim),
-            (length, num_k_heads, head_k_dim),
-            (length, num_v_heads, head_v_dim),
-        ],
-        output_dtypes=[x2.dtype, x2.dtype, x2.dtype],
-    )
-    if not squeeze:
-        q = q.reshape(1, length, num_k_heads, head_k_dim)
-        k = k.reshape(1, length, num_k_heads, head_k_dim)
-        v = v.reshape(1, length, num_v_heads, head_v_dim)
-    return q, k, v
 
 
 def interleaved_qk_norm_rope(
@@ -1022,6 +652,8 @@ def prefill_residual_rms(
     Returns ``(res, nrm)`` in float32 with the same shape as ``a``.
     """
     orig_shape = a.shape
+    if not a.ndim or not a.size:
+        raise ValueError("prefill_residual_rms requires nonempty tensors")
     d = orig_shape[-1]
     rows = a.size // d
     if d > 4096:
@@ -1270,6 +902,31 @@ def attn_res_streams(
     )[0]
 
 
+def _h3_adaln(residual, branch, gate, row_map, weight, modulation,
+              gate_slot, shift_slot, scale_slot, eps, *, quantize):
+    config = h3_adaln_config(residual, branch, gate, row_map, weight, modulation,
+                             gate_slot, shift_slot, scale_slot, eps)
+    rows, width = residual.shape
+    body = "h3_gate_adaln_quantize_int8" if quantize else "h3_gate_adaln_bf16_exact_simd"
+    header = read_include("h3_adaln.h")
+    if quantize:
+        header += "\n" + read_include("h3_quantize.h")
+    outputs = ("gated_residual", "quantized", "quantized_scales") if quantize else ("gated_residual", "output")
+    kernel = compile_kernel(
+        f"metalinfer_{body}",
+        ("residual", "branch", "gate_modulation", "row_map", "weight", "norm_modulation", "eps"),
+        outputs, read_gpu_source(f"{body}.metal"), header=header,
+    )
+    return tuple(kernel(
+        inputs=[residual.astype(mx.bfloat16), branch.astype(mx.bfloat16), gate.astype(mx.bfloat16),
+                row_map.astype(mx.uint32), weight.astype(mx.bfloat16), modulation.astype(mx.bfloat16),
+                mx.array([eps], dtype=mx.float32)],
+        template=list(config), grid=(rows * 256, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(rows, width), (rows, width)] + ([(rows,)] if quantize else []),
+        output_dtypes=[mx.bfloat16, mx.int8, mx.float32] if quantize else [mx.bfloat16, mx.bfloat16],
+    ))
+
+
 def h3_gate_adaln_bf16(
     residual: mx.array,
     branch: mx.array,
@@ -1287,45 +944,10 @@ def h3_gate_adaln_bf16(
 
     Uses ``kernels/gpu/h3_gate_adaln_bf16_exact_simd.metal``.
     Returns ``(gated_residual, output)`` with shape ``[ROWS, WIDTH]`` in bfloat16.
+    The row map must contain valid zero-based condition indices.
     """
-    if residual.ndim != 2 or branch.shape != residual.shape:
-        raise ValueError(f"residual/branch shape mismatch: {residual.shape} vs {branch.shape}")
-    rows, width = residual.shape
-    slots = gate_modulation.shape[1]
-    if width > 5376:
-        raise ValueError(f"h3_gate_adaln_bf16 supports width <= 5376, got {width}")
-    eps_arr = mx.array([eps], dtype=mx.float32)
-    rmap = row_map.astype(mx.uint32)
-    kernel = compile_kernel(
-        "metalinfer_h3_gate_adaln_bf16_exact_simd",
-        ("residual", "branch", "gate_modulation", "row_map", "weight", "norm_modulation", "eps"),
-        ("gated_residual", "output"),
-        read_gpu_source("h3_gate_adaln_bf16_exact_simd.metal"),
-    )
-    gr, out = kernel(
-        inputs=[
-            residual.astype(mx.bfloat16),
-            branch.astype(mx.bfloat16),
-            gate_modulation.astype(mx.bfloat16),
-            rmap,
-            weight.astype(mx.bfloat16),
-            norm_modulation.astype(mx.bfloat16),
-            eps_arr,
-        ],
-        template=[
-            ("ROWS", rows),
-            ("WIDTH", width),
-            ("SLOTS", slots),
-            ("GATE_SLOT", gate_slot),
-            ("SHIFT_SLOT", shift_slot),
-            ("SCALE_SLOT", scale_slot),
-        ],
-        grid=(rows * 256, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(rows, width), (rows, width)],
-        output_dtypes=[mx.bfloat16, mx.bfloat16],
-    )
-    return gr, out
+    return _h3_adaln(residual, branch, gate_modulation, row_map, weight, norm_modulation,
+                     gate_slot, shift_slot, scale_slot, eps, quantize=False)
 
 
 def h3_qkv_rope_bf16(
@@ -1338,25 +960,27 @@ def h3_qkv_rope_bf16(
     num_heads: int,
     grouped: bool = False,
     eps: float = 1e-6,
+    norm_mode: str = "h3",
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Fused MiniMax-H3 cooperative BF16 QKV split + Q/K RMSNorm + split-half RoPE (D=128).
 
-    Uses ``kernels/gpu/h3_qkv_rope_bf16_coop.metal``.
+    The default ``norm_mode="h3"`` retains serial FP32 accumulation.
+    ``"mlx"`` uses a parallel reduction and BF16 rounding before and after
+    the norm weight. It requires a rotary half width divisible by four.
     ``qkv`` has shape ``[SEQ, 3 * HEADS * 128]``.
     ``rope_cos``, ``rope_sin`` have shape ``[SEQ, ROPE_HALF]`` (bfloat16).
     Returns ``(query, key, value)`` with shape ``[SEQ, HEADS, 128]`` in bfloat16.
     """
-    if qkv.ndim != 2 or qkv.shape[1] != 3 * num_heads * 128:
-        raise ValueError(f"expected qkv shape [SEQ, {3 * num_heads * 128}], got {qkv.shape}")
+    name = check_h3_qkv(qkv, q_weight, k_weight, rope_cos, rope_sin, num_heads, grouped, eps, norm_mode)
     seq = qkv.shape[0]
     rope_half = rope_cos.shape[1]
     eps_arr = mx.array([eps], dtype=mx.float32)
     head_groups = (num_heads + 3) // 4
     kernel = compile_kernel(
-        "metalinfer_h3_qkv_rope_bf16_coop",
+        f"metalinfer_{name}",
         ("qkv", "q_weight", "k_weight", "rope_cos", "rope_sin", "eps"),
         ("query", "key", "value"),
-        read_gpu_source("h3_qkv_rope_bf16_coop.metal"),
+        read_gpu_source(f"{name}.metal"),
     )
     q, k, v = kernel(
         inputs=[
@@ -1448,7 +1072,7 @@ def h3_quantize_bf16_int8_rows(x: mx.array) -> tuple[mx.array, mx.array]:
     Uses ``kernels/gpu/h3_quantize_bf16_int8_rows.metal``.
     Returns ``(quantized [ROWS, WIDTH] int8, scales [ROWS] float32)``.
     """
-    if x.ndim != 2:
+    if x.ndim != 2 or min(x.shape) < 1:
         raise ValueError(f"h3_quantize_bf16_int8_rows expects 2D [ROWS, WIDTH], got {x.shape}")
     rows, width = x.shape
     kernel = compile_kernel(
@@ -1456,6 +1080,7 @@ def h3_quantize_bf16_int8_rows(x: mx.array) -> tuple[mx.array, mx.array]:
         ("input",),
         ("output", "scales"),
         read_gpu_source("h3_quantize_bf16_int8_rows.metal"),
+        header=read_include("h3_quantize.h"),
     )
     q, s = kernel(
         inputs=[x.astype(mx.bfloat16)],
@@ -1485,45 +1110,25 @@ def h3_gate_adaln_quantize_int8(
 
     Uses ``kernels/gpu/h3_gate_adaln_quantize_int8.metal``.
     Returns ``(gated_residual [ROWS, WIDTH] bf16, quantized [ROWS, WIDTH] int8, scales [ROWS] f32)``.
+    The row map must contain valid zero-based condition indices.
     """
-    if residual.ndim != 2 or branch.shape != residual.shape:
-        raise ValueError(f"residual/branch shape mismatch: {residual.shape} vs {branch.shape}")
-    rows, width = residual.shape
-    slots = gate_modulation.shape[1]
-    if width > 5376:
-        raise ValueError(f"h3_gate_adaln_quantize_int8 supports width <= 5376, got {width}")
-    eps_arr = mx.array([eps], dtype=mx.float32)
-    rmap = row_map.astype(mx.uint32)
-    kernel = compile_kernel(
-        "metalinfer_h3_gate_adaln_quantize_int8",
-        ("residual", "branch", "gate_modulation", "row_map", "weight", "norm_modulation", "eps"),
-        ("gated_residual", "quantized", "quantized_scales"),
-        read_gpu_source("h3_gate_adaln_quantize_int8.metal"),
-    )
-    gr, q, s = kernel(
-        inputs=[
-            residual.astype(mx.bfloat16),
-            branch.astype(mx.bfloat16),
-            gate_modulation.astype(mx.bfloat16),
-            rmap,
-            weight.astype(mx.bfloat16),
-            norm_modulation.astype(mx.bfloat16),
-            eps_arr,
-        ],
-        template=[
-            ("ROWS", rows),
-            ("WIDTH", width),
-            ("SLOTS", slots),
-            ("GATE_SLOT", gate_slot),
-            ("SHIFT_SLOT", shift_slot),
-            ("SCALE_SLOT", scale_slot),
-        ],
-        grid=(rows * 256, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(rows, width), (rows, width), (rows,)],
-        output_dtypes=[mx.bfloat16, mx.int8, mx.float32],
-    )
-    return gr, q, s
+    return _h3_adaln(residual, branch, gate_modulation, row_map, weight, norm_modulation,
+                     gate_slot, shift_slot, scale_slot, eps, quantize=True)
+
+
+# BF16, 16-token pages. See evidence/receipts/paged{,-lengths}-g17d.json.
+# Keyed by table capacity to avoid a device-to-host read of live lengths.
+_PAGED_SPLITS_G17D = {
+    (1, 8, 2, 256, 2048): 16,
+    (1, 8, 2, 256, 8192): 32,
+    (1, 8, 2, 256, 16384): 32,
+    (1, 16, 8, 128, 2048): 8,
+    (1, 16, 8, 128, 8192): 16,
+    (1, 16, 8, 128, 16384): 16,
+    (1, 48, 8, 128, 8192): 16,
+    (4, 32, 4, 128, 2048): 8,
+    (4, 32, 4, 128, 8192): 16,
+}
 
 
 def paged_attention_decode(
@@ -1534,23 +1139,45 @@ def paged_attention_decode(
     context_lens: mx.array,
     *,
     scale: Optional[float] = None,
+    splits: int | str = 1,
 ) -> mx.array:
     """8-SIMD-group online-softmax GQA PagedAttention decode (read-only KV cache).
 
-    Uses ``kernels/gpu/paged_attention_decode.metal``.
+    ``splits=1`` uses one dispatch. Larger values (up to 256) stripe the
+    context and reduce FP32 partials, using 4 * B * HQ * splits * (D + 2)
+    bytes of scratch. The reduction order can change rounding.
+    ``splits="auto"`` uses measured BF16 shapes on applegpu_g17d, or one
+    dispatch otherwise. It uses page table capacity without reading lengths.
+    Keep one dispatch for short requests using oversized tables.
+    Empty contexts give zero. Head dimensions must be multiples of 32 up to 512.
+    Page IDs outside the physical pool are ignored.
     ``query``: ``[BATCH, HQ, HEAD_DIM]`` (BF16/F16/F32).
     ``k_cache``, ``v_cache``: ``[NUM_BLOCKS, BLOCK_SIZE, HKV, HEAD_DIM]``.
     ``block_tables``: ``[BATCH, MAX_BLOCKS_PER_SEQ]`` int32.
     ``context_lens``: ``[BATCH]`` int32.
     """
-    if query.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
-        raise ValueError(f"invalid shapes: query={query.shape}, k_cache={k_cache.shape}, v_cache={v_cache.shape}")
+    auto = isinstance(splits, str) and splits == "auto"
+    if auto:
+        splits = 1
+    sc = check_paged_decode(query, k_cache, v_cache, block_tables, context_lens, scale, splits)
+    if (auto and query.dtype == mx.bfloat16 and k_cache.shape[1] == 16
+            and architecture() == "applegpu_g17d" and mx.__version__ == "0.32.5"):
+        b, hq, d = query.shape
+        key = (b, hq, k_cache.shape[2], d, block_tables.shape[1] * 16)
+        splits = _PAGED_SPLITS_G17D.get(key, 1)
+    if query.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+        raise ValueError("expected BF16, F16 or F32 query dtype")
+    return _paged_decode(query, k_cache, v_cache, block_tables, context_lens, sc, splits)
+
+
+@mx.compile
+def _paged_decode(query, k_cache, v_cache, block_tables, context_lens, sc, splits):
+    # Specialize on shapes and scalar options. Page IDs and valid lengths
+    # stay device inputs, so the same graph can be used across decode steps.
     batch, hq, head_dim = query.shape
-    _, block_size, hkv, d_kv = k_cache.shape
-    if d_kv != head_dim or head_dim % 32 != 0 or hq % hkv != 0:
-        raise ValueError(f"incompatible heads/dim: HQ={hq}, HKV={hkv}, D={head_dim}")
+    _, block_size, hkv, _ = k_cache.shape
     max_blocks = block_tables.shape[1]
-    sc = (head_dim ** -0.5) if scale is None else scale
+    tile = paged_heads_per_tile(hq, hkv, head_dim, splits)
     scale_arr = mx.array([sc], dtype=mx.float32)
     kernel = compile_kernel(
         "metalinfer_paged_attention_decode",
@@ -1558,7 +1185,7 @@ def paged_attention_decode(
         ("out",),
         read_gpu_source("paged_attention_decode.metal"),
     )
-    return kernel(
+    result = kernel(
         inputs=[
             query,
             k_cache,
@@ -1569,14 +1196,28 @@ def paged_attention_decode(
         ],
         template=[
             ("T", query.dtype),
+            ("PARTS", splits),
+            ("Q_TILE", tile),
             ("HQ", hq),
             ("HKV", hkv),
             ("HEAD_DIM", head_dim),
             ("BLOCK_SIZE", block_size),
             ("MAX_BLOCKS_PER_SEQ", max_blocks),
         ],
-        grid=(256 * hq, batch, 1),
+        grid=(256 * (hq // tile), batch, splits),
         threadgroup=(256, 1, 1),
-        output_shapes=[(batch, hq, head_dim)],
-        output_dtypes=[query.dtype],
+        output_shapes=[(batch, hq, head_dim if splits == 1 else splits * (head_dim + 2))],
+        output_dtypes=[query.dtype if splits == 1 else mx.float32],
+    )[0]
+    if splits == 1:
+        return result
+    reduce = compile_kernel(
+        "metalinfer_paged_attention_reduce", ("partials",), ("out",),
+        read_gpu_source("paged_attention_reduce.metal"),
+    )
+    return reduce(
+        inputs=[result],
+        template=[("T", query.dtype), ("HQ", hq), ("HEAD_DIM", head_dim), ("PARTS", splits)],
+        grid=(32 * hq, batch, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(batch, hq, head_dim)], output_dtypes=[query.dtype],
     )[0]

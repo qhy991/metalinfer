@@ -1,0 +1,22 @@
+# minicpm5_moe_l1_r1_routed_independent_direct paired receipt
+
+compiled MetalInfer top-k, BF16 projections, direct routing and combine against compiled MLX stable sort, selected weights, BF16 gather_mm and FP32 sum.
+
+- Apple M5 Ultra (`applegpu_g17d`), Darwin 27.2.1, MLX `0.32.5`
+- Shape `1 independent layers, R=1, E=160, top_k=16, K=2048, independent`
+- Host wall time including dispatch, temporary allocations and mx.eval over 64 queued calls, amortized per call (us). Compilation and warmup excluded.
+- 40 pairs, alternating AB and BA order
+- Expert IDs, scores, expert rows, weighted reduction, shared expert and final output equal MLX
+
+[Raw paired samples](minicpm5_moe_l1_r1_routed_independent_direct.json) · source SHA-256 `a236b3870c9e17c3e1987ca849bf167ce401db037b6be1be5d1ca2855d8ed2f6`.
+
+| Arm | Mean (µs) | Median (µs) | Std dev (µs) | Min (µs) | Max (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Candidate | 76.47 | 76.15 | 2.60 | 71.24 | 84.99 |
+| Baseline | 103.75 | 103.68 | 4.17 | 96.05 | 113.76 |
+
+Candidate wins `40/40` pairs. Median change `-26.55%`. Recommendation `candidate`.
+
+MoE operators on synthetic BF16 rows. FP32 router, sigmoid selection with correction, normalized original scores times the configured scale and a BF16 shared expert. Both arms include the full bank, router, expert projections, FP32 weighted reduction and shared branch. Excludes other model work.
+
+The JSON includes the harness and checkpoint digests.

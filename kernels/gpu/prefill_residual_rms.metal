@@ -27,16 +27,12 @@
       }
     }
     acc = simd_sum(acc);
-    if (simd_group_id == 0) {
-      local_sums[simd_lane_id] = 0;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_lane_id == 0) {
       local_sums[simd_group_id] = acc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_group_id == 0) {
-      acc = simd_sum(local_sums[simd_lane_id]);
+      acc = simd_sum(simd_lane_id < simdgroups_per_threadgroup ? local_sums[simd_lane_id] : 0.0f);
       if (simd_lane_id == 0) {
         local_inv_mean[0] = metal::precise::rsqrt(acc / D + eps_v);
       }

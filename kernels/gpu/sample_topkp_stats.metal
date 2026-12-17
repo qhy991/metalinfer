@@ -3,7 +3,7 @@
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const float inv_t = params_f[0];
-    const device float* rowp = x + size_t(r) * N;
+    const auto rowp = x + size_t(r) * N;
 
     float lm = -INFINITY;
     for (uint i = tid; i < N; i += TG) {
@@ -22,20 +22,8 @@
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float gm = tg_gm[0];
-    float ls = 0.0f;
-    if (metal::isfinite(gm)) {
-      for (uint i = tid; i < N; i += TG) {
-        float v = rowp[i];
-        if (metal::isfinite(v)) ls += metal::fast::exp((v - gm) * inv_t);
-      }
-    }
-    float ss = simd_sum(ls);
-    if (lane == 0) tg_s[sg] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-      float tot = simd_sum((lane < 8) ? tg_s[lane] : 0.0f);
-      if (lane == 0) {
-        stats[r * 2u + 0u] = gm;
-        stats[r * 2u + 1u] = tot;
-      }
+    const float total = mi_topk_row_mass<N>(rowp, gm, inv_t, tid, sg, lane, tg_s);
+    if (tid == 0) {
+        stats[r * 2u] = gm;
+        stats[r * 2u + 1u] = total;
     }

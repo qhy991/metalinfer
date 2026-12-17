@@ -1,6 +1,6 @@
 // The hyper read's two input-side projections and their activations.
 //
-// Exact transcription of MLX GEMVKernel<bfloat16_t, 1, 8, 1, 32, TM=4, TN=4>
+// Exact transcription of MLX GEMVKernel<bfloat, 1, 8, 1, 32, TM=4, TN=4>
 // (BN=8 simdgroups, SN=32 lanes, TN=4, blockN=1024, default FP contraction)
 // fused with a contract-off BF16 epilogue matching MLX's Sigmoid, SiLU and
 // scaling primitives:
@@ -66,20 +66,22 @@
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg_phys == 0u && lane == 0u) {
+        #pragma clang fp contract(off)
 #pragma unroll
         for (int sgn = 1; sgn < BN; ++sgn) {
 #pragma unroll
             for (int tm = 0; tm < TM; ++tm) result[tm] += tgp_results[sgn * TM + tm];
         }
-        const bfloat16_t groups_bf16 = bfloat16_t(float(GROUPS));
+        const bfloat groups_bf16 = bfloat(float(GROUPS));
 #pragma unroll
         for (int tm = 0; tm < TM; ++tm) {
             const int r = out_row + tm;
-            const bfloat16_t v = bfloat16_t(result[tm]);
+            const bfloat v = bfloat(result[tm]) / groups_bf16;
+            const bfloat sig = mi_bf16_sigmoid(v);
             if (r < DOWN_ROWS) {
-                a[r] = static_cast<T>(apxinf_hc_exact_silu_div_bf16(v, groups_bf16));
+                a[r] = static_cast<T>(v * sig);
             } else {
-                gate[r - DOWN_ROWS] = static_cast<T>(apxinf_hc_exact_inj_div_bf16(v, groups_bf16));
+                gate[r - DOWN_ROWS] = static_cast<T>(bfloat(2) * sig);
             }
         }
     }

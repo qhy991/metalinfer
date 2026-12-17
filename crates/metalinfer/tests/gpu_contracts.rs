@@ -13,10 +13,35 @@ mod common;
 use metalinfer::shapes::inkling2 as ik;
 use metalinfer::specs;
 use metalinfer::wrapper::{self, Binding};
-use metalinfer::{DType, Launcher, Tensor};
+use metalinfer::{DType, Launcher, TemplateArg, Tensor};
 
 fn alloc(launcher: &Launcher, shape: &[usize], dtype: DType) -> Tensor {
     Tensor::allocate(launcher.device().device(), shape, dtype).expect("allocate tensor")
+}
+
+#[test]
+fn resident_bf16_rejects_invalid_matrices_before_encoding() {
+    use metalinfer::{PreparedBf16, SharedBf16};
+    let launcher = Launcher::system_default().unwrap();
+    let w = alloc(&launcher, &[2, 128], DType::BF16);
+    assert!(PreparedBf16::prepare_many(&launcher, &[]).unwrap().is_empty());
+    assert!(SharedBf16::prepare_many(&launcher, &[]).unwrap().is_empty());
+    let mut strided = w.clone();
+    strided.strides[0] += 1;
+    let mut truncated = w.clone();
+    truncated.shape[0] += 1;
+    for bad in [
+        strided, truncated, alloc(&launcher, &[2, 128], DType::F16),
+        alloc(&launcher, &[2, 127], DType::BF16), alloc(&launcher, &[128], DType::BF16),
+    ] {
+        assert!(PreparedBf16::new(&launcher, &bad, None).is_err());
+        assert!(PreparedBf16::new(&launcher, &w, Some(&bad)).is_err());
+        assert!(SharedBf16::new(&launcher, &bad, None).is_err());
+        assert!(SharedBf16::new(&launcher, &w, Some(&bad)).is_err());
+    }
+    let other = alloc(&launcher, &[3, 128], DType::BF16);
+    assert!(PreparedBf16::new(&launcher, &w, Some(&other)).is_err());
+    assert!(SharedBf16::new(&launcher, &w, Some(&other)).is_err());
 }
 
 #[test]
@@ -97,17 +122,17 @@ fn gpu_kernels_compile_to_metal_pipelines() {
     let launcher = Launcher::system_default().expect("metal device");
 
     // 1. moe_slot_plan_m4
-    {
-        let spec = specs::moe_slot_plan_m4(ik::EXPERTS, ik::MOE_PAIRS, ik::MOE_PAIRS, ik::MOE_PLAN_CAP);
+    for experts in [17, ik::EXPERTS, 384, 1024] {
+        let spec = specs::moe_slot_plan_m4(experts, ik::MOE_PAIRS, ik::MOE_PAIRS, ik::MOE_PLAN_CAP);
         let inputs = [alloc(&launcher, &[ik::MOE_PAIRS], DType::U32)];
         let outputs = [alloc(&launcher, &[ik::MOE_PLAN_CAP, 5], DType::U32)];
         launcher.compile(&spec, &inputs, &outputs).expect("compile moe_slot_plan_m4");
     }
 
     // 2. moe_slot_m4_qmv (FP4 g16)
-    {
+    for routing in [specs::MoeRouting::Slots(ik::MOE_SLOTS), specs::MoeRouting::Direct] {
         let spec = specs::moe_slot_m4_qmv(
-            DType::BF16, 4, 16, ik::MOE_IN, ik::MOE_OUT, ik::DECODE_ROWS, ik::MOE_TOP_K, 8, ik::MOE_SLOTS,
+            DType::BF16, 4, 16, ik::MOE_IN, ik::MOE_OUT, ik::DECODE_ROWS, ik::MOE_TOP_K, ik::MOE_TOP_K, routing,
         );
         let inputs = [
             alloc(&launcher, &[64, 256, 64], DType::U32),
@@ -120,9 +145,9 @@ fn gpu_kernels_compile_to_metal_pipelines() {
     }
 
     // 3. moe_slot_m4_qmv_swiglu (FP4 g16, with expert scale)
-    {
+    for routing in [specs::MoeRouting::Slots(ik::MOE_SLOTS), specs::MoeRouting::Direct] {
         let spec = specs::moe_slot_m4_qmv_swiglu(
-            DType::BF16, 4, 16, ik::MOE_IN, ik::MOE_UP, ik::DECODE_ROWS, ik::MOE_TOP_K, ik::MOE_SLOTS, true,
+            DType::BF16, 4, 16, ik::MOE_IN, ik::MOE_UP, ik::DECODE_ROWS, ik::MOE_TOP_K, routing, true,
         );
         let inputs = [
             alloc(&launcher, &[64, ik::MOE_UP, 64], DType::U32),
@@ -149,6 +174,134 @@ fn gpu_kernels_compile_to_metal_pipelines() {
         ];
         let outputs = [alloc(&launcher, &[ik::DECODE_ROWS, ik::OUT_DIM], DType::BF16)];
         launcher.compile(&spec, &inputs, &outputs).expect("compile multirow_gemv_bf16");
+    }
+
+    {
+        let (spec, _, _) = specs::gdn_input_gemv(1024, 16, 16);
+        let bf = |shape: &[usize]| alloc(&launcher, shape, DType::BF16);
+        let inputs = [bf(&[1, 1, 1024]), bf(&[6144, 1024]), bf(&[2048, 1024]),
+                      bf(&[16, 1024]), bf(&[16, 1024])];
+        let outputs: Vec<_> = spec.output_shapes.iter().map(|o| bf(&o.shape)).collect();
+        launcher.compile(&spec, &inputs, &outputs).expect("compile gdn_input_gemv");
+    }
+
+    for (k, variant) in [(1024, specs::GdnVariant::Qwen35), (2048, specs::GdnVariant::Qwen4),
+                         (4096, specs::GdnVariant::Qwen35)] {
+        let spec = specs::gdn_decode_with_gates(k, DType::BF16, variant);
+        let inputs: Vec<_> = (0..spec.inputs.len()).map(|i| {
+            let dtype = match i {
+                2 | 3 if k == 4096 => DType::U32,
+                6 | 10 => DType::F32,
+                _ => DType::BF16,
+            };
+            alloc(&launcher, &[1], dtype)
+        }).collect();
+        let outputs: Vec<_> = spec.output_shapes.iter()
+            .map(|o| alloc(&launcher, &o.shape, o.dtype)).collect();
+        launcher.compile(&spec, &inputs, &outputs).expect("compile GDN decode with gates");
+    }
+
+    for (dtype, variant) in [(DType::BF16, specs::GdnVariant::Qwen35),
+                             (DType::F32, specs::GdnVariant::Qwen35),
+                             (DType::BF16, specs::GdnVariant::Qwen4)] {
+        let spec = specs::gdn_decode_step_with_variant(16, 16, dtype, variant);
+        let bf = |shape: &[usize]| alloc(&launcher, shape, DType::BF16);
+        let inputs = [
+            bf(&[1, 1, 6144]), bf(&[1, 1, 16, 128]), bf(&[1, 1, 16]), bf(&[1, 1, 16]),
+            bf(&[1, 3, 6144]), bf(&[6144, 4, 1]),
+            alloc(&launcher, &[1, 16, 128, 128], DType::F32),
+            alloc(&launcher, &[16], dtype), bf(&[16]), alloc(&launcher, &[128], dtype),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs: Vec<_> = spec.output_shapes.iter()
+            .map(|o| alloc(&launcher, &o.shape, o.dtype)).collect();
+        launcher.compile(&spec, &inputs, &outputs).expect("compile gdn_decode_step");
+
+        let (spec, _, _) = specs::gdn_output_with_variant(2, 13, 5, dtype, variant);
+        let inputs = [bf(&[2, 13, 5, 128]), bf(&[2, 13, 5, 128]),
+                      alloc(&launcher, &[128], dtype), alloc(&launcher, &[1], DType::F32)];
+        launcher.compile(&spec, &inputs, &[bf(&[2, 13, 5, 128])]).expect("compile gdn_output");
+    }
+
+    for (dtype, variant) in [(DType::BF16, specs::GdnVariant::Qwen35),
+                             (DType::F32, specs::GdnVariant::Qwen35),
+                             (DType::BF16, specs::GdnVariant::Qwen4)] {
+        let (spec, _, _) = specs::gdn_prefill_inputs_with_variant(2, 19, 2, 4, variant);
+        let bf = |shape: &[usize]| alloc(&launcher, shape, DType::BF16);
+        let inputs = [
+            bf(&[2, 19, 1024]), bf(&[2, 19, 4]), bf(&[2, 19, 4]), bf(&[2, 3, 1024]),
+            bf(&[1024, 4, 1]), alloc(&launcher, &[4], dtype), bf(&[4]),
+        ];
+        let outputs: Vec<_> = spec.output_shapes.iter()
+            .map(|o| alloc(&launcher, &o.shape, o.dtype)).collect();
+        launcher.compile(&spec, &inputs, &outputs).expect("compile gdn_prefill_inputs");
+    }
+
+    for lanes in [4, 8, 16, 32] {
+        let (spec, _, _) = specs::gated_delta_prefill(1, 19, 2, 4, lanes);
+        let bf = |shape: &[usize]| alloc(&launcher, shape, DType::BF16);
+        let inputs = [
+            bf(&[1, 19, 2, 128]), bf(&[1, 19, 2, 128]), bf(&[1, 19, 4, 128]),
+            alloc(&launcher, &[1, 19, 4], DType::F32), bf(&[1, 19, 4]),
+            alloc(&launcher, &[1, 4, 128, 128], DType::F32),
+        ];
+        let outputs: Vec<_> = spec.output_shapes.iter()
+            .map(|o| alloc(&launcher, &o.shape, o.dtype)).collect();
+        launcher.compile(&spec, &inputs, &outputs).expect("compile gated_delta_prefill");
+    }
+
+    {
+        let (pack, _, _) = specs::lossless_bf16_pack(17);
+        let inputs = [alloc(&launcher, &[17, 128], DType::BF16)];
+        let outputs = [32, 16, 1].map(|n| alloc(&launcher, &[17 * n], DType::U32));
+        launcher.compile(&pack, &inputs, &outputs).expect("compile BF16 pack");
+        let (pack, _, _) = specs::lossless_bf16_pack_pair(256, 7);
+        let weights = || alloc(&launcher, &[7, 256], DType::BF16);
+        let outputs = [32, 16, 1].map(|n| alloc(&launcher, &[28 * n], DType::U32));
+        launcher.compile(&pack, &[weights(), weights()], &outputs).expect("compile paired pack");
+        for paired in [false, true] {
+            let groups = if paired { 28 } else { 14 };
+            let (compact, _, _) = specs::lossless_bf16_compact(256, 7, paired, 3);
+            let indices = || alloc(&launcher, &[groups], DType::U32);
+            let inputs = [weights(), weights(), indices(), indices()];
+            let outputs = [indices(), alloc(&launcher, &[3, 128], DType::BF16)];
+            launcher.compile(&compact, &inputs, &outputs).expect("compile raw BF16 groups");
+        }
+    }
+    for tm in [2, 4] {
+        let (mut spec, _, _) = specs::swiglu_gemv(1, 1024, 3584);
+        spec.templates.iter_mut().find(|(key, _)| *key == "TM").unwrap().1 = TemplateArg::Int(tm);
+        let bf = |shape: &[usize]| alloc(&launcher, shape, DType::BF16);
+        let inputs = [bf(&[3584, 1024]), bf(&[3584, 1024]), bf(&[1, 1024])];
+        let outputs = [bf(&[1, 3584])];
+        launcher.compile(&spec, &inputs, &outputs).expect("compile swiglu_gemv");
+    }
+    for (k, n, swiglu) in [(1024, 3584, true), (2048, 6144, true), (2048, 512, true),
+                           (1024, 2048, false), (1024, 248320, false)] {
+        let (mut pack, _, _) = specs::lossless_bf16_gemv(1, k, n, swiglu);
+        let packed = [DType::U32, DType::U32, DType::U32, DType::BF16, DType::BF16]
+            .map(|t| alloc(&launcher, &[1], t));
+        let outputs = [alloc(&launcher, &[1, n], DType::BF16)];
+        launcher.compile(&pack, &packed, &outputs).expect("compile lossless projection");
+        if swiglu {
+            pack.templates.iter_mut().find(|(key, _)| *key == "FUSED_SILU").unwrap().1 = TemplateArg::Int(1);
+            launcher.compile(&pack, &packed, &outputs).expect("compile lossless fused SiLU");
+        }
+    }
+
+    {
+        let (mut spec, _, _) = specs::mpp_swiglu_gemm(128, 1024, 3584);
+        let bf = |shape: &[usize]| alloc(&launcher, shape, DType::BF16);
+        let inputs = [bf(&[3584, 1024]), bf(&[3584, 1024]), bf(&[128, 1024])];
+        common::check_mpp(&launcher, &spec, &inputs, &[bf(&[128, 3584])]);
+        spec.templates.iter_mut().find(|e| e.0 == "STRIPE").unwrap().1 = TemplateArg::Int(2);
+        common::check_mpp(&launcher, &spec, &inputs, &[bf(&[128, 3584])]);
+        let (qk, _, _) = specs::mpp_project_qk_norm_rope(128, 1024, 4, 2);
+        let inputs = [
+            bf(&[128, 1024]), bf(&[512, 1024]), bf(&[256, 1024]), bf(&[128]), bf(&[128]),
+            alloc(&launcher, &[128, 128], DType::F32), alloc(&launcher, &[1], DType::F32),
+        ];
+        common::check_mpp(&launcher, &qk, &inputs, &[bf(&[1, 4, 128, 128]), bf(&[1, 2, 128, 128])]);
     }
 
     // 5. multirow_gemv_qkv3
@@ -186,6 +339,14 @@ fn gpu_kernels_compile_to_metal_pipelines() {
         launcher
             .compile(&spec, &inputs, &outputs)
             .expect("compile q8_screen_lm_head");
+    }
+
+    for bits in 4..=5 {
+        let (spec, _, _) = specs::compact_screen_lm_head(1024, 19, bits);
+        let inputs = [DType::U32, DType::BF16, DType::BF16, DType::BF16, DType::BF16,
+                      DType::F32, DType::F32].map(|t| alloc(&launcher, &[1], t));
+        let outputs = [0, 1].map(|_| alloc(&launcher, &[19], DType::F32));
+        launcher.compile(&spec, &inputs, &outputs).expect("compile compact screen");
     }
 
     // 7. q8_screen_select
@@ -258,6 +419,38 @@ fn gpu_kernels_compile_to_metal_pipelines() {
         ];
         let st_out = [alloc(&launcher, &[ik::DECODE_ROWS * 2], DType::F32)];
         launcher.compile(&st, &st_in, &st_out).expect("compile sample_topkp_stats");
+
+        let blocks = specs::sample_topk_blocks(ik::DECODE_ROWS, ik::VOCAB, 40);
+        let shape = [ik::DECODE_ROWS, ik::VOCAB.div_ceil(2048) * 40];
+        let compact = [
+            alloc(&launcher, &shape, DType::F32),
+            alloc(&launcher, &shape, DType::U32),
+        ];
+        launcher.compile(&blocks, &st_in[..1], &compact).expect("compile sample_topk_blocks");
+
+        let select = specs::sample_topkp_select(ik::DECODE_ROWS, ik::VOCAB, 40);
+        let select_in = [
+            st_in[0].clone(),
+            alloc(&launcher, &[ik::DECODE_ROWS, ik::VOCAB], DType::U32),
+            st_out[0].clone(),
+            st_in[1].clone(),
+            alloc(&launcher, &[3], DType::U32),
+        ];
+        let selected = [alloc(&launcher, &[ik::DECODE_ROWS], DType::I32)];
+        launcher.compile(&select, &select_in, &selected).expect("compile sample_topkp_select");
+        let merge = specs::sample_topkp_merge(ik::DECODE_ROWS, ik::VOCAB, 40);
+        let mut merge_in = select_in;
+        merge_in[..2].clone_from_slice(&compact);
+        launcher.compile(&merge, &merge_in, &selected).expect("compile sample_topkp_merge");
+
+        let (blocks, merge) = specs::sample_topkp_parallel(ik::DECODE_ROWS, ik::VOCAB, 40);
+        let partials = alloc(&launcher, &blocks.output_shapes[2].shape, DType::F32);
+        let parallel = [compact[0].clone(), compact[1].clone(), partials.clone()];
+        launcher.compile(&blocks, &st_in, &parallel).expect("compile top-k with partial sums");
+        let mut parallel_in = Vec::from(merge_in);
+        parallel_in[2] = partials;
+        parallel_in.push(st_in[0].clone());
+        launcher.compile(&merge, &parallel_in, &selected).expect("compile parallel nucleus merge");
 
         let col = specs::sample_topkp_collect(ik::DECODE_ROWS, ik::VOCAB, ik::TOPKP_CAP);
         let col_in = [st_in[0].clone(), st_out[0].clone(), st_in[1].clone()];
@@ -847,6 +1040,10 @@ fn minimax_h3_kernels_compile() {
             alloc(&launcher, &[h3::GATE_SEQ, h3::ATTN_HEADS, h3::HEAD_DIM], DType::BF16),
         ];
         launcher.compile(&spec, &inputs, &outputs).expect("compile h3_qkv_rope_bf16_coop");
+        let (simd, _, _) = specs::h3_qkv_rope_bf16_simd(
+            h3::GATE_SEQ, h3::ATTN_HEADS, h3::ROPE_HALF, grouped,
+        );
+        launcher.compile(&simd, &inputs, &outputs).expect("compile h3_qkv_rope_bf16_simd");
     }
 }
 
@@ -951,5 +1148,148 @@ fn paged_attention_kernels_compile() {
         ];
         let outputs = [alloc(&launcher, &[pa::BATCH, pa::HQ, pa::HEAD_DIM], DType::BF16)];
         launcher.compile(&spec, &inputs, &outputs).expect("compile paged_attention_decode");
+        let [(partial, _, _), (reduce, _, _)] = specs::paged_attention_decode_split(
+            DType::BF16, pa::BATCH, pa::HQ, pa::HKV, pa::HEAD_DIM, pa::BLOCK_SIZE, pa::MAX_BLOCKS_PER_SEQ, 16,
+        );
+        let scratch = [alloc(&launcher, &partial.output_shapes[0].shape, DType::F32)];
+        launcher.compile(&partial, &inputs, &scratch).expect("compile paged partials");
+        launcher.compile(&reduce, &scratch, &outputs).expect("compile paged reduction");
+    }
+}
+
+#[test]
+fn split_rotary_attention_compiles() {
+    let launcher = Launcher::system_default().expect("Metal device");
+    for (hq, hkv, dim, rotary) in [(16, 8, 128, 128), (8, 2, 256, 64)] {
+        let (spec, _, _) = specs::split_qk_norm_rope(1, 7, hq, hkv, dim, rotary);
+        let inputs = [
+            alloc(&launcher, &[1, 7, hq, dim], DType::BF16),
+            alloc(&launcher, &[1, 7, hkv, dim], DType::BF16),
+            alloc(&launcher, &[dim], DType::BF16),
+            alloc(&launcher, &[dim], DType::BF16),
+            alloc(&launcher, &[7, rotary], DType::F32),
+            alloc(&launcher, &[1], DType::F32),
+        ];
+        let outputs: Vec<_> = spec.output_shapes.iter().map(|o| alloc(&launcher, &o.shape, o.dtype)).collect();
+        launcher.compile(&spec, &inputs, &outputs).expect("compile split_qk_norm_rope");
+    }
+}
+
+#[test]
+fn bf16_and_block_fp8_expert_pipelines() {
+    use metalinfer::specs::{MoeRouting, MoeStage::{Down, SwiGLU}};
+    let launcher = Launcher::system_default().unwrap();
+    let (rows, top_k) = (2, 8);
+    for (stage, k, n) in [(SwiGLU, 2048, 512), (Down, 512, 2048)] {
+        for routing in [MoeRouting::Direct, MoeRouting::Slots(8)] {
+            for fp8 in [true, false] {
+                let builder = if fp8 { specs::block_fp8_moe } else { specs::bf16_moe };
+                let (spec, _, _) = builder(stage, rows, top_k, k, n, routing);
+                let x_rows = if stage == SwiGLU { rows } else { rows * top_k };
+                let mut inputs = vec![
+                    alloc(&launcher, &[x_rows, k], DType::BF16),
+                    alloc(&launcher, if routing == MoeRouting::Direct { &[16] } else { &[8, 5] }, DType::U32),
+                ];
+                for _ in 0..if stage == SwiGLU { 2 } else { 1 } {
+                    if fp8 {
+                        inputs.push(alloc(&launcher, &[8, n, k], DType::U8));
+                        inputs.push(alloc(&launcher, &[8, n / 128, k / 128], DType::F32));
+                    } else {
+                        inputs.push(alloc(&launcher, &[8, n, k], DType::BF16));
+                    }
+                }
+                let output = alloc(&launcher, &spec.output_shapes[0].shape, DType::BF16);
+                let outputs = [output];
+                launcher.compile(&spec, &inputs, &outputs).expect("compile selected expert projection");
+                if fp8 {
+                    let vector = specs::with_vectorized_fp8(spec);
+                    launcher.compile(&vector, &inputs, &outputs).expect("compile vectorized block FP8 projection");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn affine_q4_expert_pipelines() {
+    use metalinfer::specs::{MoeRouting, MoeStage::{Down, SwiGLU}};
+    let launcher = Launcher::system_default().unwrap();
+    for (stage, k, n) in [(SwiGLU, 4608, 4608), (Down, 2304, 4608)] {
+        for routing in [MoeRouting::Slots(2), MoeRouting::Direct] {
+            let (spec, _, _) = specs::moe_affine_q4(stage, 4, 2, k, n, routing);
+            let x_rows = if stage == SwiGLU { 4 } else { 8 };
+            let mut inputs = vec![
+                alloc(&launcher, &[2, n, k / 8], DType::U32),
+                alloc(&launcher, &[2, n, k / 64], DType::BF16),
+                alloc(&launcher, &[2, n, k / 64], DType::BF16),
+                alloc(&launcher, &[x_rows, k], DType::BF16),
+                alloc(&launcher, if routing == MoeRouting::Direct { &[8] } else { &[2, 5] }, DType::U32),
+            ];
+            if stage == SwiGLU {
+                inputs.push(alloc(&launcher, &[1], DType::F32));
+                inputs.push(alloc(&launcher, &[1], DType::F32));
+            }
+            let output = alloc(&launcher, &spec.output_shapes[0].shape, DType::BF16);
+            launcher.compile(&spec, &inputs, &[output]).expect("compile affine Q4 expert projection");
+        }
+    }
+}
+
+#[test]
+fn hybrid_pipelines() {
+    use DType::{BF16, F32, U32};
+    let launcher = Launcher::system_default().expect("metal device");
+    let compile = |spec: metalinfer::KernelSpec, dtypes: &[DType]| {
+        let inputs: Vec<_> = dtypes.iter().map(|&t| alloc(&launcher, &[1], t)).collect();
+        let outputs: Vec<_> = spec.output_shapes.iter().map(|o| alloc(&launcher, &o.shape, o.dtype)).collect();
+        launcher.compile(&spec, &inputs, &outputs).expect("compile hybrid projection");
+    };
+    for (vocab, k) in [(248320, 40), (262144, 64)] {
+        let (blocks, merge) = specs::sample_topkp_parallel(1, vocab, k);
+        compile(blocks, &[F32, F32]);
+        compile(merge, &[F32, U32, F32, F32, U32, F32]);
+        compile(specs::sample_topkp_merge(1, vocab, k), &[F32, U32, F32, F32, U32]);
+    }
+    for score in [BF16, DType::F16, F32] {
+        compile(specs::sample_topkp_stats(2, 248100, 256), &[score, F32]);
+        let [sums, prefix, p1, p2] = specs::sample_nucleus(2, 248100);
+        compile(sums.0, &[score, U32, F32]);
+        compile(prefix.0, &[F32]);
+        compile(p1.0, &[score, U32, F32, U32, F32, F32]);
+        compile(p2.0, &[F32, U32]);
+    }
+    for score in [BF16, DType::F16, F32] {
+        for byte in 0..score.size() {
+            let [bins, offsets, scatter] = specs::sample_radix_byte(2, 248100, byte);
+            compile(bins.0, &[score, U32]);
+            compile(offsets.0, &[U32]);
+            compile(scatter.0, &[U32; 4]);
+        }
+    }
+    compile(specs::hyper_norm(4, 2048).0, &[BF16, F32, F32]);
+    compile(specs::hyper_add_norm(2).0, &[BF16, F32, F32, BF16, BF16]);
+    compile(specs::hyper_down_act(8192, 260, 4).0, &[BF16; 3]);
+    compile(specs::hyper_up_mix(256, 4, 2048).0, &[BF16; 3]);
+    compile(specs::moe_router_softmax_topk(256, 8).0, &[BF16]);
+    compile(specs::moe_router_softmax_topk(160, 16).0, &[F32]);
+    compile(specs::moe_router_sigmoid_topk(8, 160, 16).0, &[F32, F32, F32]);
+    compile(specs::moe_combine_shared(8, 16, false).0, &[BF16, F32, BF16, BF16]);
+    compile(specs::moe_combine_shared(8, 8, true).0, &[BF16, BF16, BF16, BF16]);
+    compile(specs::qsa_attention_pass1(16, 2, 128, false).0, &[BF16, BF16, BF16, F32]);
+    compile(specs::qsa_attention_pass1(16, 2, 512, false).0, &[BF16, BF16, BF16, F32]);
+    compile(specs::qsa_attention_pass1(16, 2, 128, true).0, &[BF16, BF16, BF16, F32, DType::Bool]);
+    compile(specs::qsa_attention_pass2(16, 128).0, &[BF16, F32, F32, BF16]);
+    compile(specs::qsa_prep_qk(4, 16, 2).0, &[BF16, BF16, F32, F32, U32, F32, F32]);
+    compile(specs::qsa_decode_scores(1025).0, &[BF16, BF16, F32, U32, F32, F32]);
+    compile(specs::qsa_block_mask(7, 1031, 512, 3).0, &[F32]);
+    compile(specs::qsa_block_mask(3, 32768, 512, 2).0, &[F32]);
+    compile(specs::qsa_indexer_scores(5, 13, 128).0, &[BF16, BF16, U32]);
+    for (spec, dtypes) in [
+        (specs::hyper_up_mix_mpp(64).0, [BF16; 3]),
+        (specs::qsa_indexer_scores_mpp(256, 64, 128).0, [BF16, BF16, U32]),
+    ] {
+        let inputs = dtypes.map(|t| alloc(&launcher, &[1], t));
+        let outputs: Vec<_> = spec.output_shapes.iter().map(|o| alloc(&launcher, &o.shape, o.dtype)).collect();
+        common::check_mpp(&launcher, &spec, &inputs, &outputs);
     }
 }

@@ -1,47 +1,43 @@
+// One thread per expert. Keep the first hit, then rescan only experts with
+// multiple hits. No per-thread array proportional to the number of tokens.
     const uint e = thread_position_in_threadgroup.x;
-    if (e >= E) {
-        return;
-    }
-    threadgroup uint cnt[128];
-    threadgroup uint base_tg[128];
-    threadgroup uint total_tg[1];
-    uint pairs[NPMAX];
-    uint m = 0;
+    constexpr uint groups = (E + 31u) / 32u;
+    threadgroup uint group_slots[groups];
+    uint first = NP;
+    uint hits = 0;
     for (uint p = 0; p < NP; ++p) {
-        if (idx[p] == e && m < NPMAX) {
-            pairs[m] = p;
-            m += 1u;
+        if (idx[p] == e) {
+            first = min(first, p);
+            ++hits;
         }
     }
-    const uint ns = (m + 3u) >> 2;
-    cnt[e] = ns;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (e == 0) {
-        uint off = 0;
-        for (uint i = 0; i < E; ++i) {
-            base_tg[i] = off;
-            off += cnt[i];
+    const uint slots = (hits + 3u) >> 2;
+    uint base = simd_prefix_exclusive_sum(slots);
+    uint total = simd_sum(slots);
+    if constexpr (groups > 1) {
+        const uint group = simdgroup_index_in_threadgroup;
+        if (thread_index_in_simdgroup == 0) group_slots[group] = total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        total = 0;
+        for (uint g = 0; g < groups; ++g) {
+            const uint count = group_slots[g];
+            if (g < group) base += count;
+            total += count;
         }
-        total_tg[0] = off;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint base = base_tg[e];
-    for (uint s = 0; s < ns; ++s) {
-        const uint slot = base + s;
-        const uint off5 = slot * 5u;
-        plan[off5 + 0u] = e;
-        const uint pm0 = s * 4u;
-        plan[off5 + 1u] = (pm0 + 0u < m) ? pairs[pm0 + 0u] : 0xFFFFFFFFu;
-        plan[off5 + 2u] = (pm0 + 1u < m) ? pairs[pm0 + 1u] : 0xFFFFFFFFu;
-        plan[off5 + 3u] = (pm0 + 2u < m) ? pairs[pm0 + 2u] : 0xFFFFFFFFu;
-        plan[off5 + 4u] = (pm0 + 3u < m) ? pairs[pm0 + 3u] : 0xFFFFFFFFu;
+    if (hits && base < SCAP) {
+        uint p = first;
+        for (uint s = 0; s < slots && base + s < SCAP; ++s) {
+            const uint off = (base + s) * 5u;
+            plan[off] = e;
+            for (uint j = 1; j <= 4; ++j) {
+                plan[off+j] = hits ? p : 0xFFFFFFFFu;
+                if (hits && --hits) {
+                    do { ++p; } while (p < NP && idx[p] != e);
+                }
+            }
+        }
     }
-    const uint total = total_tg[0];
     for (uint s = total + e; s < SCAP; s += E) {
-        const uint off5 = s * 5u;
-        plan[off5 + 0u] = 0xFFFFFFFFu;
-        plan[off5 + 1u] = 0xFFFFFFFFu;
-        plan[off5 + 2u] = 0xFFFFFFFFu;
-        plan[off5 + 3u] = 0xFFFFFFFFu;
-        plan[off5 + 4u] = 0xFFFFFFFFu;
+        for (uint j = 0; j < 5; ++j) plan[s * 5u + j] = 0xFFFFFFFFu;
     }

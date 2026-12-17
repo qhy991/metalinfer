@@ -3,7 +3,7 @@
 //! Usage:
 //!
 //! ```text
-//! metalinfer-bench gate <kernel>            # run a kernel's correctness gate
+//! metalinfer-bench gate <kernel|all>        # run one or all correctness gates
 //! metalinfer-bench bench <kernel>           # paired ABBA timing, writes a receipt
 //! metalinfer-bench power-loop <k> <seconds> # steady load for a power sampler
 //! metalinfer-bench list                     # list kernels with specs and evidence
@@ -15,9 +15,19 @@
 //! brackets with `tools/power.py`; see the "Power receipts" section of that
 //! doc.
 
+mod batch;
+mod fp8;
+mod gdn;
+mod greedy;
+mod hybrid;
+mod moe;
+mod nucleus;
+mod prepare;
+mod rope;
+
 use metalinfer::shapes::{self, inkling2 as ik};
 use metalinfer::specs;
-use metalinfer::{DType, Launcher, TemplateArg, Tensor};
+use metalinfer::{DType, KernelSpec, Launcher, TemplateArg, Tensor};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -26,8 +36,12 @@ fn main() {
     let command = args.first().map(String::as_str).unwrap_or("list");
     let result = match command {
         "list" => list(),
+        "batch-samples" => batch::run(),
+        "bindings-samples" => batch::bindings(),
+        "prepare-samples" => prepare::run(false),
+        "shared-samples" => prepare::run(true),
         "gate" => {
-            let name = arg(&args, 1, "gate <kernel>");
+            let name = arg(&args, 1, "gate <kernel|all>");
             gate(&name)
         }
         "bench" => {
@@ -60,7 +74,7 @@ fn arg(args: &[String], i: usize, usage: &str) -> String {
 }
 
 fn list() -> Result<(), String> {
-    println!("MetalInfer Kernel & Bench Catalog (85 GPU .metal + 2 ANE .metal + NAX header-only)");
+    println!("MetalInfer Kernel & Bench Catalog (GPU, ANE, NAX header-only)");
     println!();
     println!("Lanes:");
     println!("  apxinf / general GPU (evidence/apxinf.md):  packed_residual_rmsnorm, causal_depthwise_conv,");
@@ -72,18 +86,17 @@ fn list() -> Result<(), String> {
     println!("    prefill_residual_rms, moe_swiglu_scaled, l2_clip_fused, attn_res, nax_full_attention");
     println!("  minimax-h3 (evidence/minimax-h3.md):        h3_qkv_rope_bf16_coop, h3_gate_adaln_bf16_exact_simd,");
     println!("    h3_gate_adaln_quantize_int8, h3_quantize_bf16_int8_rows,");
-    println!("  paged_kv_write, paged_attention_decode");
+    println!("  local weights (evidence/checkpoints.md):   bf16_moe / block_fp8_moe, moe_affine_q4,");
+    println!("    hyper_read, moe_router_softmax_topk, moe_router_sigmoid_topk,");
+    println!("    moe_combine_shared, qsa_indexer_scores,");
+    println!("    gdn_decode_step, swiglu_gemv, sample_radix_*, sample_nucleus_*");
     println!("  paged attention (evidence/pytorch-mps.md):  paged_kv_write (in-place), paged_attention_decode");
-  println!("  ANE boundary (evidence/ane.md):             ane_tile_handoff, ane_tile_merge");
+    println!("  ANE boundary (evidence/ane.md):             ane_tile_handoff, ane_tile_merge");
     println!();
-    println!("Registered Rust correctness gates (`metalinfer-bench gate <name>`):");
-    println!("  packed_residual_rmsnorm, causal_depthwise_conv, moe_slot_plan_m4,");
-    println!("  multirow_gemv_bf16, multirow_gemv_qkv3, sample_gumbel_gpu,");
-    println!("  sample_topkp_collect, xattn_verify, accept_len, l2_clip_fused,");
-    println!("  moe_swiglu_scaled, attn_res,");
-    println!("  h3_gate_adaln_bf16, h3_qkv_rope_bf16,");
-    println!("  h3_gate_adaln_quantize_int8, h3_quantize_bf16_int8_rows,");
-    println!("  paged_kv_write, paged_attention_decode");
+    println!("Rust correctness gates ({} total, run `metalinfer-bench gate <name|all>`):", GATES.len());
+    for (name, _) in GATES {
+        println!("  {name}");
+    }
     println!();
     println!("Registered Rust paired ABBA benches (`metalinfer-bench bench <name>`):");
     println!("  packed_residual_rmsnorm, multirow_gemv_qkv3");
@@ -93,31 +106,67 @@ fn list() -> Result<(), String> {
     println!("  xattn_verify, sample_gumbel_gpu");
     Ok(())
 }
-/// Correctness gate. Runs one kernel against a host reference.
+
+type Gate = fn() -> Result<(), String>;
+
+const GATES: &[(&str, Gate)] = &[
+    ("packed_residual_rmsnorm", gate_packed_residual_rmsnorm),
+    ("causal_depthwise_conv", gate_causal_depthwise_conv),
+    ("split_qk_norm_rope", rope::gate),
+    ("gdn_input_gemv", gdn::gate_projections),
+    ("gdn_decode_step", gdn::gate),
+    ("swiglu_gemv", gate_swiglu_gemv),
+    ("gated_delta_prefill", gdn::gate_prefill),
+    ("gdn_prefill_inputs", gdn::gate_inputs),
+    ("gdn_output", gdn::gate_output),
+    ("moe_slot_plan_m4", gate_moe_slot_plan_m4),
+    ("moe_slot_m4_qmv", moe::gate),
+    ("moe_affine_q4", moe::gate_affine),
+    ("block_fp8_moe", fp8::gate),
+    ("bf16_moe", fp8::gate_bf16),
+    ("hyper_read", hybrid::hyper),
+    ("moe_router_softmax_topk", hybrid::router),
+    ("moe_router_sigmoid_topk", hybrid::sigmoid_router),
+    ("moe_combine_shared", hybrid::combine_shared),
+    ("qsa_indexer_scores", hybrid::indexer),
+    ("qsa_block_mask", hybrid::block_mask),
+    ("qsa_prep_qk", hybrid::prep_qk),
+    ("qsa_decode_scores", hybrid::decode_scores),
+    ("qsa_gated_attention", hybrid::attention),
+    ("greedy_head", greedy::gate),
+    ("multirow_gemv_bf16", gate_multirow_gemv_bf16),
+    ("multirow_gemv_qkv3", gate_multirow_gemv_qkv3),
+    ("sample_nucleus", nucleus::gate_sample_nucleus),
+    ("sample_radix", nucleus::gate_sample_radix),
+    ("sample_gumbel_gpu", gate_sample_gumbel_gpu),
+    ("sample_topkp_collect", gate_sample_topkp_collect),
+    ("sample_topk_blocks", gate_sample_topk_blocks),
+    ("sample_topkp_select", gate_sample_topkp_select),
+    ("sample_topkp_merge", gate_sample_topkp_merge),
+    ("xattn_verify", gate_xattn_verify),
+    ("accept_len", gate_accept_len),
+    ("l2_clip_fused", gate_l2_clip_fused),
+    ("moe_swiglu_scaled", gate_moe_swiglu_scaled),
+    ("attn_res", gate_attn_res),
+    ("h3_gate_adaln_bf16", gate_h3_gate_adaln_bf16),
+    ("h3_qkv_rope_bf16", gate_h3_qkv_rope_bf16),
+    ("h3_gate_adaln_quantize_int8", gate_h3_gate_adaln_quantize_int8),
+    ("h3_quantize_bf16_int8_rows", gate_h3_quantize_bf16_int8_rows),
+    ("paged_kv_write", gate_paged_kv_write),
+    ("paged_attention_decode", gate_paged_attention_decode),
+];
+
 fn gate(name: &str) -> Result<(), String> {
-    match name {
-        "packed_residual_rmsnorm" => gate_packed_residual_rmsnorm(),
-        "causal_depthwise_conv" => gate_causal_depthwise_conv(),
-        "moe_slot_plan_m4" => gate_moe_slot_plan_m4(),
-        "multirow_gemv_bf16" => gate_multirow_gemv_bf16(),
-        "multirow_gemv_qkv3" => gate_multirow_gemv_qkv3(),
-        "sample_gumbel_gpu" => gate_sample_gumbel_gpu(),
-        "sample_topkp_collect" => gate_sample_topkp_collect(),
-        "xattn_verify" => gate_xattn_verify(),
-        "accept_len" => gate_accept_len(),
-        "l2_clip_fused" => gate_l2_clip_fused(),
-        "moe_swiglu_scaled" => gate_moe_swiglu_scaled(),
-        "attn_res" => gate_attn_res(),
-        "h3_gate_adaln_bf16" => gate_h3_gate_adaln_bf16(),
-        "h3_qkv_rope_bf16" => gate_h3_qkv_rope_bf16(),
-        "h3_gate_adaln_quantize_int8" => gate_h3_gate_adaln_quantize_int8(),
-        "h3_quantize_bf16_int8_rows" => gate_h3_quantize_bf16_int8_rows(),
-        "paged_kv_write" => gate_paged_kv_write(),
-        "paged_attention_decode" => gate_paged_attention_decode(),
-        other => Err(format!(
-            "no gate for `{other}`. See evidence/*.md for each kernel's contract."
-        )),
+    if name == "all" {
+        for (kernel, run) in GATES {
+            run().map_err(|e| format!("{kernel}: {e}"))?;
+        }
+        println!("All {} correctness gates passed.", GATES.len());
+        return Ok(());
     }
+    let (_, run) = GATES.iter().find(|(kernel, _)| *kernel == name)
+        .ok_or_else(|| format!("no gate for `{name}`. Run `metalinfer-bench list` to see available gates."))?;
+    run()
 }
 
 /// Paired ABBA timing of a candidate arm against its baseline.
@@ -184,6 +233,27 @@ fn make_inputs(launcher: &Launcher) -> Inputs {
 
 fn read_u16(buffer: &metal::Buffer, n: usize) -> Vec<u16> {
     unsafe { std::slice::from_raw_parts(buffer.contents() as *const u16, n) }.to_vec()
+}
+
+fn launch_gate(
+    launcher: &Launcher,
+    (spec, grid, group): (KernelSpec, [usize; 3], [usize; 3]),
+    inputs: &[Tensor],
+) -> Result<Vec<Tensor>, String> {
+    let outputs = spec
+        .output_shapes
+        .iter()
+        .map(|out| Tensor::allocate(launcher.device().device(), &out.shape, out.dtype))
+        .collect::<metalinfer::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    let mut stream = launcher.device().stream();
+    launcher
+        .launch(&mut stream, &spec, inputs, &outputs, grid, group)
+        .map_err(|e| e.to_string())?;
+    stream
+        .run()
+        .ok_or_else(|| format!("{} launch failed", spec.name))?;
+    Ok(outputs)
 }
 
 fn gate_packed_residual_rmsnorm() -> Result<(), String> {
@@ -706,10 +776,147 @@ fn gate_l2_clip_fused() -> Result<(), String> {
     Ok(())
 }
 
+fn gate_swiglu_gemv() -> Result<(), String> {
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let mut sample: Vec<u16> = (0..384u16)
+        .map(|i| ((i & 1) << 15) | ((112 + (i % 16)) << 7) | (i % 128))
+        .collect();
+    sample[383] = 0;
+    let planes = launch_gate(
+        &launcher,
+        specs::lossless_bf16_pack(3),
+        &[upload_bf16(dev, &sample, &[3, 128])],
+    )?;
+    if read_u32(&planes[0].buffer, 1)[0] != 0x83028100
+        || read_u32(&planes[1].buffer, 1)[0] != 0x76543210
+        || read_u32(&planes[2].buffer, 3) != [112, 112, 256] {
+        return Err("BF16 pack layout or raw group marker".into());
+    }
+    let mut gate = vec![112u16 << 7; 512];
+    let mut up = vec![117u16 << 7; 512];
+    gate[134] = 1;
+    up[0] = 0x8000;
+    up[511] = 0x7fc1;
+    let inputs = [upload_bf16(dev, &gate, &[2, 256]), upload_bf16(dev, &up, &[2, 256])];
+    let mut planes = launch_gate(&launcher, specs::lossless_bf16_pack_pair(256, 2), &inputs)?;
+    let bases = planes.pop().unwrap();
+    if read_u32(&bases.buffer, 8) != [112, 256, 256, 117, 112, 112, 117, 256] {
+        return Err("BF16 packed rows must alternate gate and up".into());
+    }
+    let ranks = upload_u32(dev, &[0, 1, 2, 2, 2, 2, 2, 3], &[8]);
+    let [gate_tensor, up_tensor] = inputs;
+    let raw = launch_gate(
+        &launcher, specs::lossless_bf16_compact(256, 2, true, 3),
+        &[gate_tensor, up_tensor, bases, ranks],
+    )?;
+    if read_u32(&raw[0].buffer, 8) != [112, 256, 257, 117, 112, 112, 117, 258]
+        || read_u16(&raw[1].buffer, 384) != [&gate[128..256], &up[..128], &up[384..]].concat() {
+        return Err("BF16 raw descriptors or uncompressed bits mismatch".into());
+    }
+    for (paired, k, n) in [(false, 256, 37), (true, 256, 37), (true, 2048, 512)] {
+        let mut w = vec![0.125; n * k];
+        let mut x = vec![0.0; k];
+        x[k - 1] = 1.;
+        let mut expected = vec![];
+        for (i, row) in w.chunks_mut(k).enumerate() {
+            if i % 3 == 0 {
+                row[k - 2] = 0.; // Uncompressed group, including the final element.
+                row[k - 1] = 2.;
+            } else {
+                row[k - 1] = -1.5;
+            }
+            expected.push(row[k - 1] * if paired { 16. } else { 1. });
+        }
+        let gate = bf16_bytes(&vec![16.; n * k]);
+        let up = bf16_bytes(&w);
+        let packed = metalinfer::LosslessBf16::new(
+            k, if paired { &gate } else { &up }, paired.then_some(up.as_slice()),
+        ).map_err(|e| e.to_string())?;
+        let mut inputs = Vec::from(packed.upload(dev));
+        inputs.push(upload_bf16(dev, &bf16_bytes(&x), &[1, k]));
+        let out = launch_gate(&launcher, packed.spec(1), &inputs)?;
+        if read_u16(&out[0].buffer, n) != bf16_bytes(&expected) {
+            return Err(format!("lossless projection mismatch, paired={paired}"));
+        }
+        let w = upload_bf16(dev, &up, &[n, k]);
+        let g = upload_bf16(dev, &gate, &[n, k]);
+        let projections = metalinfer::PreparedBf16::prepare_many(
+            &launcher, &[(&g, None), if paired { (&g, Some(&w)) } else { (&w, None) }],
+        ).map_err(|e| e.to_string())?;
+        let mut bound = Vec::from(projections[1].buffers().clone());
+        bound.push(upload_bf16(dev, &bf16_bytes(&x), &[1, k]));
+        let out = launch_gate(&launcher, projections[1].spec(1), &bound)?;
+        if read_u16(&out[0].buffer, n) != bf16_bytes(&expected)
+            || projections[1].nbytes() != packed.nbytes()
+            || read_u32(&projections[0].buffers()[2].buffer, n * k / 128) != vec![131; n * k / 128] {
+            return Err(format!("resident BF16 preparation mismatch, paired={paired}"));
+        }
+        let shared = metalinfer::SharedBf16::prepare_many(
+            &launcher, &[if paired { (&g, Some(&w)) } else { (&w, None) }],
+        ).map_err(|e| e.to_string())?;
+        let mut inputs = Vec::from(shared[0].buffers().clone());
+        inputs.push(upload_bf16(dev, &bf16_bytes(&x), &[1, k]));
+        let out = launch_gate(&launcher, shared[0].spec(1), &inputs)?;
+        let groups = n * k / 128 * if paired { 2 } else { 1 };
+        if read_u16(&out[0].buffer, n) != bf16_bytes(&expected)
+            || shared[0].nbytes() != groups * 193 {
+            return Err(format!("shared BF16 preparation mismatch, paired={paired}"));
+        }
+    }
+    let mpp = dev.supports_family(metal::MTLGPUFamily::Metal4);
+    let mut cases = vec![(1, 1024, 3584), (3, 128, 37)];
+    if mpp {
+        cases.push((128, 1024, 256));
+    }
+    for (rows, k, n) in cases {
+        let (spec, grid, group) = if rows == 128 {
+            specs::mpp_swiglu_gemm(rows, k, n)
+        } else {
+            specs::swiglu_gemv(rows, k, n)
+        };
+        let mut gate = vec![0.0; n * k];
+        let mut up = gate.clone();
+        let mut x = vec![0.0; rows * k];
+        for row in 0..rows {
+            x[row * k] = 1.0;
+            x[(row + 1) * k - 1] = (row % 8) as f32 + 1.0;
+        }
+        for i in 0..n {
+            gate[i * k] = if i % 2 == 0 { 1.0 } else { -1.0 };
+            up[(i + 1) * k - 1] = ((i % 3) + 1) as f32;
+        }
+        let inputs = [
+            upload_bf16(dev, &bf16_bytes(&gate), &[n, k]),
+            upload_bf16(dev, &bf16_bytes(&up), &[n, k]),
+            upload_bf16(dev, &bf16_bytes(&x), &[rows, k]),
+        ];
+        let out = Tensor::allocate(dev, &[rows, n], DType::BF16).map_err(|e| e.to_string())?;
+        let mut stream = launcher.device().stream();
+        launcher.launch(&mut stream, &spec, &inputs, std::slice::from_ref(&out), grid, group)
+            .map_err(|e| e.to_string())?;
+        stream.run().ok_or("SwiGLU projection failed")?;
+        for (i, bits) in read_u16(&out.buffer, rows * n).into_iter().enumerate() {
+            let g = gate[(i % n) * k];
+            let u = up[(i % n + 1) * k - 1] * (i / n % 8 + 1) as f32;
+            let expected = g / (1.0 + (-g).exp()) * u;
+            let got = bf16_to_f32(bits);
+            if !got.is_finite() || (got - expected).abs() > 0.006 * expected.abs() {
+                return Err(format!("{} {i}: {got} vs {expected}", spec.name));
+            }
+        }
+    }
+    println!("GATE PASS swiglu_gemv, single and multiple rows, tested MPP prefill={mpp}");
+    Ok(())
+}
+
 fn gate_moe_slot_plan_m4() -> Result<(), String> {
-    let experts = ik::EXPERTS;
-    let n_pairs = ik::MOE_PAIRS;
-    let slot_cap = ik::MOE_PLAN_CAP;
+    check_moe_plan(ik::EXPERTS, ik::MOE_PAIRS, ik::MOE_PLAN_CAP)?;
+    check_moe_plan(384, 48, 48)?;
+    check_moe_plan(1024, 256, 256)
+}
+
+fn check_moe_plan(experts: usize, n_pairs: usize, slot_cap: usize) -> Result<(), String> {
     // Construct routing indices with 1, 2, 4, and 5 duplicates on selected experts.
     let idx: Vec<u32> = (0..n_pairs)
         .map(|p| match p {
@@ -789,7 +996,7 @@ fn gate_multirow_gemv_bf16() -> Result<(), String> {
     launcher
         .launch(&mut stream, &spec, &[mat_t, vec_t], std::slice::from_ref(&out_t), grid, tg)
         .map_err(|e| e.to_string())?;
-    stream.run();
+    stream.run().ok_or("GEMV command failed")?;
 
     let got = read_u16(&out_t.buffer, rows * out_dim);
     let mut max_abs = 0.0f32;
@@ -800,12 +1007,16 @@ fn gate_multirow_gemv_bf16() -> Result<(), String> {
                 acc += bf16_to_f32(mat_b[o * in_dim + k]) * bf16_to_f32(vec_b[r * in_dim + k]);
             }
             let diff = (bf16_to_f32(got[r * out_dim + o]) - acc).abs();
+            if !diff.is_finite() {
+                return Err(format!("non-finite GEMV output at row {r}, column {o}"));
+            }
             if diff > max_abs {
                 max_abs = diff;
             }
         }
     }
     if max_abs <= 1e-2 {
+        check_split_gemv(&launcher)?;
         println!("GATE PASS multirow_gemv_bf16, {rows}x{in_dim}->{out_dim}, max_abs={max_abs:.6}");
         Ok(())
     } else {
@@ -838,7 +1049,7 @@ fn gate_multirow_gemv_qkv3() -> Result<(), String> {
     launcher
         .launch(&mut stream, &spec, &[mat_t, vec3_t], std::slice::from_ref(&out_t), grid, tg)
         .map_err(|e| e.to_string())?;
-    stream.run();
+    stream.run().ok_or("GEMV command failed")?;
 
     let got = read_u16(&out_t.buffer, rows * out_dim);
     let mut max_abs = 0.0f32;
@@ -851,6 +1062,9 @@ fn gate_multirow_gemv_qkv3() -> Result<(), String> {
                     * bf16_to_f32(vec3_b[(sel * rows + r) * in_dim + k]);
             }
             let diff = (bf16_to_f32(got[r * out_dim + o]) - acc).abs();
+            if !diff.is_finite() {
+                return Err(format!("non-finite GEMV output at row {r}, column {o}"));
+            }
             if diff > max_abs {
                 max_abs = diff;
             }
@@ -862,6 +1076,51 @@ fn gate_multirow_gemv_qkv3() -> Result<(), String> {
     } else {
         Err(format!("GATE FAIL multirow_gemv_qkv3, max_abs={max_abs:.6}"))
     }
+}
+
+// K = 1027 exercises all eight SIMD groups plus a partial column tile.
+// Integer-valued operands make all sums exact in FP32.
+fn check_split_gemv(launcher: &Launcher) -> Result<(), String> {
+    let dev = launcher.device().device();
+    let (rows, width, n) = (3usize, 1027usize, 15usize);
+    let weights: Vec<f32> = (0..n * width).map(|i| (i / width + 1) as f32).collect();
+    let x = vec![1.0f32; rows * width];
+    let x3: Vec<f32> = (0..3 * rows * width).map(|i| (i / (rows * width) + 1) as f32).collect();
+    let w = upload_f32(dev, &weights, &[n, width]);
+    let v = upload_f32(dev, &x, &[rows, width]);
+    let ids: Vec<u32> = (0..n as u32).rev().collect();
+    let cases = [
+        (specs::multirow_gemv_bf16(DType::F32, rows, width, n), vec![w.clone(), v.clone()]),
+        (specs::multirow_gemv_router16(rows, width, n), vec![
+            upload_bf16(dev, &bf16_bytes(&weights), &[n, width]), v.clone(),
+        ]),
+        (specs::multirow_gemv_qkv3(DType::F32, rows, width, n, 5, 9, 13),
+            vec![w.clone(), upload_f32(dev, &x3, &[3, rows, width])]),
+        (specs::gather_gemv(DType::F32, rows, width, n), vec![
+            w, v, upload_u32(dev, &ids, &[n]), upload_u32(dev, &[13], &[1]),
+        ]),
+    ];
+    for ((spec, grid, tg), inputs) in cases {
+        let out = Tensor::allocate(dev, &[rows, n], DType::F32).map_err(|e| e.to_string())?;
+        let mut stream = launcher.device().stream();
+        launcher.launch(&mut stream, &spec, &inputs, std::slice::from_ref(&out), grid, tg)
+            .map_err(|e| e.to_string())?;
+        stream.run().ok_or("split-K GEMV command failed")?;
+        for (i, value) in read_f32(&out.buffer, rows * n).into_iter().enumerate() {
+            let j = i % n;
+            let factor = match spec.name.as_str() {
+                "gather_gemv" if j >= 13 => continue,
+                "gather_gemv" => n - j,
+                "multirow_gemv_qkv3" if (5..9).contains(&j) => (j + 1) * 2,
+                "multirow_gemv_qkv3" if (9..13).contains(&j) => (j + 1) * 3,
+                _ => j + 1,
+            };
+            if value != (factor * width) as f32 {
+                return Err(format!("{} split-K mismatch at {i}: {value}", spec.name));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn bench_multirow_gemv_qkv3(out: &PathBuf) -> Result<(), String> {
@@ -1131,6 +1390,171 @@ fn gate_sample_topkp_collect() -> Result<(), String> {
     Ok(())
 }
 
+fn gate_sample_topk_blocks() -> Result<(), String> {
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let (rows, vocab) = (4usize, 4099usize);
+    let blocks = vocab.div_ceil(2048);
+    let logits: Vec<f32> = (0..rows * vocab)
+        .map(|i| match i / vocab {
+            0 => ((i * 17 + 7) % 53) as f32 * 0.0625 - 2.0,
+            1 => if i % 2 == 0 { -0.0 } else { 0.0 },
+            2 => [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 3],
+            _ => (i % vocab) as f32,
+        })
+        .collect();
+    let x = upload_f32(dev, &logits, &[rows, vocab]);
+    for k in [2, 40, 65, 512] {
+        let shape = [rows, blocks * k];
+        let scores = Tensor::allocate(dev, &shape, DType::F32).map_err(|e| e.to_string())?;
+        let ids = Tensor::allocate(dev, &shape, DType::U32).map_err(|e| e.to_string())?;
+        let mut stream = launcher.device().stream();
+        launcher.launch(
+            &mut stream, &specs::sample_topk_blocks(rows, vocab, k),
+            std::slice::from_ref(&x), &[scores.clone(), ids.clone()],
+            [blocks * 256, rows, 1], [256, 1, 1],
+        ).map_err(|e| e.to_string())?;
+        stream.run().ok_or("sample_topk_blocks command failed")?;
+        let got = read_u32(&ids.buffer, rows * blocks * k);
+        let keys = read_f32(&scores.buffer, rows * blocks * k);
+        for (r, row) in logits.chunks_exact(vocab).enumerate() {
+            for b in 0..blocks {
+                let start = b * 2048;
+                let score = |i: usize| row.get(i).filter(|v| v.is_finite())
+                    .map_or(f32::INFINITY, |v| -v);
+                let mut expected: Vec<_> = (start..start + 2048).collect();
+                expected.sort_by(|&a, &b| score(a).partial_cmp(&score(b)).unwrap());
+                expected.truncate(k);
+                expected.sort_unstable();
+                for (i, id) in expected.into_iter().enumerate() {
+                    let pos = (r * blocks + b) * k + i;
+                    if got[pos] as usize != id || keys[pos] != score(id) {
+                        return Err(format!("sample_topk_blocks mismatch row={r} block={b} k={k} slot={i}"));
+                    }
+                }
+            }
+        }
+    }
+    println!("GATE PASS sample_topk_blocks, compact scores and IDs match stable host sort");
+    Ok(())
+}
+
+fn gate_sample_topkp_select() -> Result<(), String> {
+    check_sample_topkp(false, 257)
+}
+
+fn gate_sample_topkp_merge() -> Result<(), String> {
+    for n in [4099, 248320, 262144] {
+        check_sample_topkp(true, n)?;
+    }
+    Ok(())
+}
+
+fn check_sample_topkp(merge: bool, vocab: usize) -> Result<(), String> {
+    let launcher = Launcher::system_default().map_err(|e| e.to_string())?;
+    let dev = launcher.device().device();
+    let rows = 4usize;
+    let name = if merge { "sample_topkp_merge" } else { "sample_topkp_select" };
+    let seed = 0x1234_5678_9abc_def0u64;
+    let logits: Vec<f32> = (0..rows * vocab)
+        .map(|i| ((i * 17 + 7) % 53) as f32 * 0.0625)
+        .collect();
+    let mut order = Vec::new();
+    for row in logits.chunks_exact(vocab) {
+        let mut ids: Vec<_> = (0..vocab as u32).collect();
+        ids.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]));
+        order.extend(ids);
+    }
+    let x = upload_f32(dev, &logits, &[rows, vocab]);
+    let meta = upload_u32(dev, &[seed as u32, (seed >> 32) as u32, 11], &[3]);
+    let stats = Tensor::allocate(dev, &[rows * 2], DType::F32).map_err(|e| e.to_string())?;
+    let out = Tensor::allocate(dev, &[rows], DType::I32).map_err(|e| e.to_string())?;
+    let cases = if merge {
+        [(40, 1.0f32, 0), (40, 0.01, 0), (64, 0.95, 0), (2, 0.001, 0)]
+    } else {
+        [(40, 1.0f32, 40), (67, 0.43, 67), (67, 0.43, vocab), (vocab, 0.91, vocab)]
+    };
+    for (k, p, width) in cases {
+        let params = upload_f32(dev, &[1.0, p], &[2]);
+        let mut stream = launcher.device().stream();
+        launcher.launch(
+            &mut stream, &specs::sample_topkp_stats(rows, vocab, 256),
+            &[x.clone(), params.clone()], std::slice::from_ref(&stats),
+            [256, rows, 1], [256, 1, 1],
+        ).map_err(|e| e.to_string())?;
+        let mut parallel = None;
+        let (spec, values, ids, threads) = if merge {
+            let blocks = vocab.div_ceil(2048);
+            let shape = [rows, blocks * k];
+            let scores = Tensor::allocate(dev, &shape, DType::F32).map_err(|e| e.to_string())?;
+            let ids = Tensor::allocate(dev, &shape, DType::U32).map_err(|e| e.to_string())?;
+            launcher.launch(
+                &mut stream, &specs::sample_topk_blocks(rows, vocab, k),
+                std::slice::from_ref(&x), &[scores.clone(), ids.clone()],
+                [blocks * 256, rows, 1], [256, 1, 1],
+            ).map_err(|e| e.to_string())?;
+            let (compact, select) = specs::sample_topkp_parallel(rows, vocab, k);
+            let partials = Tensor::allocate(dev, &compact.output_shapes[2].shape, DType::F32)
+                .map_err(|e| e.to_string())?;
+            let result = Tensor::allocate(dev, &[rows], DType::I32).map_err(|e| e.to_string())?;
+            let block_scores = Tensor::allocate(dev, &shape, DType::F32).map_err(|e| e.to_string())?;
+            let block_ids = Tensor::allocate(dev, &shape, DType::U32).map_err(|e| e.to_string())?;
+            launcher.launch(
+                &mut stream, &compact, &[x.clone(), params.clone()],
+                &[block_scores.clone(), block_ids.clone(), partials.clone()],
+                [blocks * 256, rows, 1], [256, 1, 1],
+            ).map_err(|e| e.to_string())?;
+            launcher.launch(
+                &mut stream, &select,
+                &[block_scores, block_ids, partials, params.clone(), meta.clone(), x.clone()],
+                std::slice::from_ref(&result), [256, rows, 1], [256, 1, 1],
+            ).map_err(|e| e.to_string())?;
+            parallel = Some(result);
+            (specs::sample_topkp_merge(rows, vocab, k), scores, ids, 256)
+        } else {
+            let prefix: Vec<_> = order.chunks_exact(vocab)
+                .flat_map(|row| row[..width].iter().copied())
+                .collect();
+            let ids = upload_u32(dev, &prefix, &[rows, width]);
+            (specs::sample_topkp_select(rows, vocab, k), x.clone(), ids, 32)
+        };
+        launcher.launch(
+            &mut stream, &spec, &[values, ids, stats.clone(), params, meta.clone()],
+            std::slice::from_ref(&out), [threads, rows, 1], [threads, 1, 1],
+        ).map_err(|e| e.to_string())?;
+        stream.run().ok_or_else(|| format!("{name} command failed"))?;
+        let got = read_i32(&out.buffer, rows);
+        if let Some(result) = parallel {
+            if got != read_i32(&result.buffer, rows) {
+                return Err(format!("parallel and reference row sums disagree for k={k} p={p}"));
+            }
+        }
+        for (r, row) in logits.chunks_exact(vocab).enumerate() {
+            let total = row.iter().map(|&v| (v as f64).exp()).sum::<f64>();
+            let mut mass = 0.0;
+            let mut best = f32::NEG_INFINITY;
+            let mut token = 0;
+            for &id in &order[r * vocab..r * vocab + k] {
+                let value = row[id as usize];
+                let score = value + specs::gumbel_noise_f32(seed, 11 + r as u32, id);
+                if score > best || (score == best && id < token) {
+                    best = score;
+                    token = id;
+                }
+                mass += (value as f64).exp();
+                if mass >= p as f64 * total {
+                    break;
+                }
+            }
+            if got[r] != token as i32 {
+                return Err(format!("{name} row={r} k={k} p={p} got {} expected {token}", got[r]));
+            }
+        }
+    }
+    println!("GATE PASS {name}, vocab={vocab}, top-k, nucleus and combined filters match host");
+    Ok(())
+}
+
 fn gate_xattn_verify() -> Result<(), String> {
     let hkv = 2usize;
     let gqa = 2usize;
@@ -1326,12 +1750,17 @@ fn gate_h3_gate_adaln_bf16() -> Result<(), String> {
 }
 
 fn gate_h3_qkv_rope_bf16() -> Result<(), String> {
+    check_h3_qkv(8, false, false)?;
+    check_h3_qkv(56, true, false)?;
+    check_h3_qkv(7, true, true)
+}
+
+fn check_h3_qkv(heads: usize, simd: bool, grouped: bool) -> Result<(), String> {
     use metalinfer::shapes::minimax_h3 as h3;
     let seq = h3::GATE_SEQ;
-    let heads = 8usize;
     let d = h3::HEAD_DIM;
     let rh = h3::ROPE_HALF;
-    let eps = 1e-6f32;
+    let eps = if simd { 1e-5f32 } else { 1e-6f32 };
     let inner = heads * d;
 
     let qkv_b = bf16_bytes(&(0..seq * inner * 3).map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) * 0.02).collect::<Vec<_>>());
@@ -1352,7 +1781,8 @@ fn gate_h3_qkv_rope_bf16() -> Result<(), String> {
     let out_k = Tensor::allocate(dev, &[seq, heads, d], DType::BF16).map_err(|e| e.to_string())?;
     let out_v = Tensor::allocate(dev, &[seq, heads, d], DType::BF16).map_err(|e| e.to_string())?;
 
-    let (spec, grid, tg) = specs::h3_qkv_rope_bf16_coop(seq, heads, rh, false);
+    let kernel = if simd { specs::h3_qkv_rope_bf16_simd } else { specs::h3_qkv_rope_bf16_coop };
+    let (spec, grid, tg) = kernel(seq, heads, rh, grouped);
     let mut stream = launcher.device().stream();
     launcher
         .launch(&mut stream, &spec, &[qkv_t, qw_t, kw_t, cos_t, sin_t, eps_t], &[out_q.clone(), out_k.clone(), out_v.clone()], grid, tg)
@@ -1365,12 +1795,23 @@ fn gate_h3_qkv_rope_bf16() -> Result<(), String> {
     let mut max_q = 0.0f32;
     let mut max_k = 0.0f32;
     let mut v_exact = true;
+    let norm = |x: u16, inv: f32, weight: u16| {
+        let value = bf16_to_f32(x) * inv;
+        let w = bf16_to_f32(weight);
+        if simd {
+            let round = |v| bf16_to_f32(bf16_bytes(&[v])[0]);
+            round(round(value) * w)
+        } else {
+            value * w
+        }
+    };
     for r in 0..seq {
         let rb = r * inner * 3;
         for h in 0..heads {
-            let qb = rb + h * d;
-            let kb = qb + inner;
-            let vb = qb + inner * 2;
+            let qb = rb + h * d * if grouped { 3 } else { 1 };
+            let stride = if grouped { d } else { inner };
+            let kb = qb + stride;
+            let vb = qb + stride * 2;
             let mut qs = 0.0f32;
             let mut ks = 0.0f32;
             for j in 0..d {
@@ -1385,10 +1826,10 @@ fn gate_h3_qkv_rope_bf16() -> Result<(), String> {
             let qi = 1.0f32 / (qs / (d as f32) + eps).sqrt();
             let ki = 1.0f32 / (ks / (d as f32) + eps).sqrt();
             for j in 0..rh {
-                let q0 = bf16_to_f32(qkv_b[qb + j]) * qi * bf16_to_f32(qw_b[j]);
-                let q1 = bf16_to_f32(qkv_b[qb + j + rh]) * qi * bf16_to_f32(qw_b[j + rh]);
-                let k0 = bf16_to_f32(qkv_b[kb + j]) * ki * bf16_to_f32(kw_b[j]);
-                let k1 = bf16_to_f32(qkv_b[kb + j + rh]) * ki * bf16_to_f32(kw_b[j + rh]);
+                let q0 = norm(qkv_b[qb + j], qi, qw_b[j]);
+                let q1 = norm(qkv_b[qb + j + rh], qi, qw_b[j + rh]);
+                let k0 = norm(qkv_b[kb + j], ki, kw_b[j]);
+                let k1 = norm(qkv_b[kb + j + rh], ki, kw_b[j + rh]);
                 let c = bf16_to_f32(cos_b[r * rh + j]);
                 let s = bf16_to_f32(sin_b[r * rh + j]);
                 let oi = (r * heads + h) * d;
@@ -1400,10 +1841,10 @@ fn gate_h3_qkv_rope_bf16() -> Result<(), String> {
         }
     }
     if v_exact && max_q <= 2e-2 && max_k <= 2e-2 {
-        println!("GATE PASS h3_qkv_rope_bf16, seq={seq} heads={heads} D={d}, V bit-exact, max_q={max_q:.6} max_k={max_k:.6}");
+        println!("GATE PASS h3_qkv_rope_bf16, simd={simd} grouped={grouped} seq={seq} heads={heads} D={d}, V bit-exact, max_q={max_q:.6} max_k={max_k:.6}");
         Ok(())
     } else {
-        Err(format!("GATE FAIL h3_qkv_rope_bf16: v_exact={v_exact} max_q={max_q:.6} max_k={max_k:.6}"))
+        Err(format!("GATE FAIL h3_qkv_rope_bf16 simd={simd} grouped={grouped}: v_exact={v_exact} max_q={max_q:.6} max_k={max_k:.6}"))
     }
 }
 
@@ -1572,17 +2013,24 @@ fn gate_paged_kv_write() -> Result<(), String> {
 }
 
 fn gate_paged_attention_decode() -> Result<(), String> {
-    let batch = 2usize;
-    let hq = 8usize;
-    let hkv = 2usize;
-    let d = 128usize;
+    for (hq, hkv, d, lens, splits) in [
+        (8, 2, 128, [37, 21, 0], 7),
+        (8, 2, 256, [2048, 9, 1], 64),
+        (16, 8, 128, [4095, 998, 0], 32),
+    ] {
+        check_paged_attention(hq, hkv, d, lens, splits)?;
+    }
+    Ok(())
+}
+
+fn check_paged_attention(hq: usize, hkv: usize, d: usize, ctx_lens: [i32; 3], splits: usize) -> Result<(), String> {
+    let batch = ctx_lens.len();
     let block_size = 16usize;
-    let num_blocks = 16usize;
-    let max_blocks = 8usize;
-    let ctx_lens = vec![37i32, 21];
-    let mut bt = vec![0i32; batch * max_blocks];
-    bt[0] = 5; bt[1] = 2; bt[2] = 9;
-    bt[max_blocks] = 11; bt[max_blocks + 1] = 3;
+    let max_blocks = (ctx_lens[0] as usize + block_size - 1) / block_size;
+    let num_blocks = (max_blocks * batch).next_power_of_two();
+    let bt: Vec<i32> = (0..batch * max_blocks)
+        .map(|i| ((i * 37 + 13) % num_blocks) as i32)
+        .collect();
     let scale = (d as f32).powf(-0.5);
 
     let q_b = bf16_bytes(&(0..batch * hq * d).map(|i| (((i * 7 + 3) % 53) as f32 - 26.0) * 0.04).collect::<Vec<_>>());
@@ -1599,13 +2047,24 @@ fn gate_paged_attention_decode() -> Result<(), String> {
     let sc_t = upload_f32(dev, &[scale], &[1]);
     let out_t = Tensor::allocate(dev, &[batch, hq, d], DType::BF16).map_err(|e| e.to_string())?;
 
+    let inputs = [q_t, kc_t, vc_t, bt_t, cl_t, sc_t];
     let (spec, grid, tg) = specs::paged_attention_decode(DType::BF16, batch, hq, hkv, d, block_size, max_blocks);
+    let [(partial, p_grid, p_tg), (reduce, r_grid, r_tg)] =
+        specs::paged_attention_decode_split(DType::BF16, batch, hq, hkv, d, block_size, max_blocks, splits);
+    let scratch = [Tensor::allocate(dev, &partial.output_shapes[0].shape, DType::F32).map_err(|e| e.to_string())?];
+    let reduced = [Tensor::allocate(dev, &[batch, hq, d], DType::BF16).map_err(|e| e.to_string())?];
     let mut stream = launcher.device().stream();
     launcher
-        .launch(&mut stream, &spec, &[q_t, kc_t, vc_t, bt_t, cl_t, sc_t], std::slice::from_ref(&out_t), grid, tg)
+        .launch(&mut stream, &spec, &inputs, std::slice::from_ref(&out_t), grid, tg)
+        .map_err(|e| e.to_string())?;
+    launcher
+        .launch(&mut stream, &partial, &inputs, &scratch, p_grid, p_tg)
+        .map_err(|e| e.to_string())?;
+    launcher
+        .launch(&mut stream, &reduce, &scratch, &reduced, r_grid, r_tg)
         .map_err(|e| e.to_string())?;
     stream.run();
-
+    let split = read_u16(&reduced[0].buffer, batch * hq * d);
     let got = read_u16(&out_t.buffer, batch * hq * d);
     let mut max_abs = 0.0f32;
     for b in 0..batch {
@@ -1638,13 +2097,19 @@ fn gate_paged_attention_decode() -> Result<(), String> {
                 }
             }
             for j in 0..d {
-                let expected = acc[j] / l;
-                max_abs = max_abs.max((bf16_to_f32(got[(b * hq + h) * d + j]) - expected).abs());
+                let expected = if cl == 0 { 0.0 } else { acc[j] / l };
+                let i = (b * hq + h) * d + j;
+                for value in [got[i], split[i]].map(bf16_to_f32) {
+                    if !value.is_finite() || (cl == 0 && value != 0.0) {
+                        return Err(format!("invalid paged attention output at {i}"));
+                    }
+                    max_abs = max_abs.max((value - expected).abs());
+                }
             }
         }
     }
     if max_abs <= 1e-2 {
-        println!("GATE PASS paged_attention_decode, B={batch} Hq={hq} Hkv={hkv} D={d}, max_abs={max_abs:.6}");
+        println!("GATE PASS paged_attention_decode, B={batch} Hq={hq} Hkv={hkv} D={d} single / {splits} splits, max_abs={max_abs:.6}");
         Ok(())
     } else {
         Err(format!("GATE FAIL paged_attention_decode: max_abs={max_abs:.6}"))

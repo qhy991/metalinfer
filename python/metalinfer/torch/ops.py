@@ -8,6 +8,7 @@ from typing import Optional
 
 import torch
 
+from .._validation import check_h3_qkv, check_gdn_prep, check_paged_decode, check_sampling, h3_adaln_config, paged_heads_per_tile
 from ._mps_loader import compile_mps_kernel, dtype_to_msl, ensure_mps_contiguous, scalar_f32, scalar_i32, read_include
 
 
@@ -36,7 +37,10 @@ def paged_kv_write(
 
     num_tokens, hkv, head_dim = key.shape
     _, block_size, hkv_c, d_c = k_cache.shape
-    if hkv_c != hkv or d_c != head_dim or key.dtype != k_cache.dtype:
+    if slot_mapping.shape != (num_tokens,):
+        raise ValueError(f"expected slot_mapping [{num_tokens}], got {slot_mapping.shape}")
+    if (hkv_c != hkv or d_c != head_dim
+            or not (key.dtype == value.dtype == k_cache.dtype == v_cache.dtype)):
         raise ValueError("key/value shape or dtype mismatch with k_cache/v_cache")
 
     k_in = ensure_mps_contiguous(key, "key")
@@ -77,20 +81,24 @@ def paged_attention_decode(
     context_lens: torch.Tensor,
     *,
     scale: Optional[float] = None,
+    splits: int = 1,
 ) -> torch.Tensor:
     """8-SIMD-group online-softmax GQA PagedAttention decode on PyTorch MPS.
 
-    Uses ``kernels/gpu/paged_attention_decode.metal``.
+    ``splits=1`` uses one dispatch. Larger values (up to 256) stripe the
+    context and reduce FP32 partials, using 4 * B * HQ * splits * (D + 2)
+    bytes of scratch. The reduction order can change rounding.
+    Empty contexts give zero. Head dimensions must be multiples of 32 up to 512.
+    Page IDs outside the physical pool are ignored.
     """
-    if query.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
-        raise ValueError(f"invalid shapes: query={query.shape}, k_cache={k_cache.shape}")
+    sc = check_paged_decode(query, k_cache, v_cache, block_tables, context_lens, scale, splits)
     batch, hq, head_dim = query.shape
-    _, block_size, hkv, d_kv = k_cache.shape
-    if d_kv != head_dim or head_dim % 32 != 0 or hq % hkv != 0:
-        raise ValueError(f"incompatible heads/dim: HQ={hq}, HKV={hkv}, D={head_dim}")
+    _, block_size, hkv, _ = k_cache.shape
     max_blocks = block_tables.shape[1]
-    sc = (head_dim ** -0.5) if scale is None else scale
+    tile = paged_heads_per_tile(hq, hkv, head_dim, splits)
 
+    if query.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("expected BF16, F16 or F32 query dtype")
     q_in = ensure_mps_contiguous(query, "query")
     kc = ensure_mps_contiguous(k_cache, "k_cache")
     vc = ensure_mps_contiguous(v_cache, "v_cache")
@@ -100,20 +108,26 @@ def paged_attention_decode(
     out = torch.empty((batch, hq, head_dim), dtype=q_in.dtype, device="mps")
     msl_t = dtype_to_msl(q_in.dtype)
 
+    dest = out if splits == 1 else torch.empty(
+        (batch, hq, splits * (head_dim + 2)), device="mps", dtype=torch.float32,
+    )
     fn = compile_mps_kernel(
         "metalinfer_paged_attention_decode",
         "paged_attention_decode.metal",
         input_specs=(
             ("query", msl_t),
             ("k_cache", msl_t),
+            ("k_cache_shape", "int"),
             ("v_cache", msl_t),
             ("block_tables", "int"),
             ("context_lens", "int"),
             ("scale", "float"),
         ),
-        mutable_specs=(("out", msl_t),),
+        mutable_specs=(("out", dtype_to_msl(dest.dtype)),),
         templates=(
             ("T", "dtype", msl_t),
+            ("PARTS", "int", splits),
+            ("Q_TILE", "int", tile),
             ("HQ", "int", hq),
             ("HKV", "int", hkv),
             ("HEAD_DIM", "int", head_dim),
@@ -122,10 +136,18 @@ def paged_attention_decode(
         ),
     )
     fn(
-        q_in, kc, vc, bt, cl, sc_t, out,
-        threads=(256 * hq, batch, 1),
+        q_in, kc, scalar_i32(kc.shape[0]), vc, bt, cl, sc_t, dest,
+        threads=(256 * (hq // tile), batch, splits),
         group_size=(256, 1, 1),
     )
+    if splits > 1:
+        reduce = compile_mps_kernel(
+            "metalinfer_paged_attention_reduce", "paged_attention_reduce.metal",
+            input_specs=(("partials", "float"),), mutable_specs=(("out", msl_t),),
+            templates=(("T", "dtype", msl_t), ("HQ", "int", hq),
+                       ("HEAD_DIM", "int", head_dim), ("PARTS", "int", splits)),
+        )
+        reduce(dest, out, threads=(32 * hq, batch, 1), group_size=(32, 1, 1))
     return out
 
 
@@ -134,7 +156,7 @@ def h3_quantize_bf16_int8_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
 
     Uses ``kernels/gpu/h3_quantize_bf16_int8_rows.metal``.
     """
-    if x.ndim != 2:
+    if x.ndim != 2 or min(x.shape) < 1:
         raise ValueError(f"expected 2D [ROWS, WIDTH], got {x.shape}")
     rows, width = x.shape
     x_in = ensure_mps_contiguous(x.to(torch.bfloat16), "x")
@@ -144,6 +166,7 @@ def h3_quantize_bf16_int8_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     fn = compile_mps_kernel(
         "metalinfer_h3_quantize_bf16_int8_rows",
         "h3_quantize_bf16_int8_rows.metal",
+        header=read_include("h3_quantize.h"),
         input_specs=(("input", "bfloat"),),
         mutable_specs=(("output", "int8_t"), ("scales", "float")),
         templates=(("ROWS", "int", rows), ("WIDTH", "int", width)),
@@ -162,13 +185,15 @@ def h3_qkv_rope_bf16(
     num_heads: int,
     grouped: bool = False,
     eps: float = 1e-6,
+    norm_mode: str = "h3",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Cooperative BF16 QKV split + Q/K RMSNorm + split-half RoPE (D=128) on PyTorch MPS.
 
-    Uses ``kernels/gpu/h3_qkv_rope_bf16_coop.metal``.
+    The default ``norm_mode="h3"`` retains serial FP32 accumulation.
+    ``"mlx"`` uses a parallel reduction and BF16 rounding before and after
+    the norm weight. It requires a rotary half width divisible by four.
     """
-    if qkv.ndim != 2 or qkv.shape[1] != 3 * num_heads * 128:
-        raise ValueError(f"expected qkv [SEQ, {3 * num_heads * 128}], got {qkv.shape}")
+    name = check_h3_qkv(qkv, q_weight, k_weight, rope_cos, rope_sin, num_heads, grouped, eps, norm_mode)
     seq = qkv.shape[0]
     rope_half = rope_cos.shape[1]
     qkv_in = ensure_mps_contiguous(qkv.to(torch.bfloat16), "qkv")
@@ -183,8 +208,8 @@ def h3_qkv_rope_bf16(
 
     head_groups = (num_heads + 3) // 4
     fn = compile_mps_kernel(
-        "metalinfer_h3_qkv_rope_bf16_coop",
-        "h3_qkv_rope_bf16_coop.metal",
+        f"metalinfer_{name}",
+        f"{name}.metal",
         input_specs=(
             ("qkv", "bfloat"),
             ("q_weight", "bfloat"),
@@ -209,6 +234,38 @@ def h3_qkv_rope_bf16(
     return q_out, k_out, v_out
 
 
+def _h3_adaln(residual, branch, gate, row_map, weight, modulation,
+              gate_slot, shift_slot, scale_slot, eps, *, quantize):
+    config = h3_adaln_config(residual, branch, gate, row_map, weight, modulation,
+                             gate_slot, shift_slot, scale_slot, eps)
+    rows, width = residual.shape
+    body = "h3_gate_adaln_quantize_int8" if quantize else "h3_gate_adaln_bf16_exact_simd"
+    header = read_include("h3_adaln.h")
+    if quantize:
+        header += "\n" + read_include("h3_quantize.h")
+    inputs = (
+        ("residual", "bfloat"), ("branch", "bfloat"), ("gate_modulation", "bfloat"),
+        ("row_map", "uint"), ("weight", "bfloat"), ("norm_modulation", "bfloat"), ("eps", "float"),
+    )
+    mutable = (("gated_residual", "bfloat"), ("quantized", "int8_t"), ("quantized_scales", "float")) if quantize else (
+        ("gated_residual", "bfloat"), ("output", "bfloat"),
+    )
+    fn = compile_mps_kernel(
+        f"metalinfer_{body}", f"{body}.metal", header=header, input_specs=inputs, mutable_specs=mutable,
+        templates=tuple((k, "int", v) for k, v in config),
+    )
+    args = [ensure_mps_contiguous(x.to(torch.int32 if t == "uint" else torch.bfloat16), name)
+            for x, (name, t) in zip((residual, branch, gate, row_map, weight, modulation), inputs[:-1])]
+    outputs = (
+        torch.empty((rows, width), dtype=torch.bfloat16, device="mps"),
+        torch.empty((rows, width), dtype=torch.int8 if quantize else torch.bfloat16, device="mps"),
+    )
+    if quantize:
+        outputs += (torch.empty((rows,), dtype=torch.float32, device="mps"),)
+    fn(*args, scalar_f32(eps), *outputs, threads=(rows * 256, 1, 1), group_size=(256, 1, 1))
+    return outputs
+
+
 def h3_gate_adaln_bf16(
     residual: torch.Tensor,
     branch: torch.Tensor,
@@ -225,47 +282,10 @@ def h3_gate_adaln_bf16(
     """Fused BF16 residual gate + SIMD RMSNorm + AdaLN modulation on PyTorch MPS.
 
     Uses ``kernels/gpu/h3_gate_adaln_bf16_exact_simd.metal``.
+    The row map must contain valid zero-based condition indices.
     """
-    rows, width = residual.shape
-    slots = gate_modulation.shape[1]
-    res_in = ensure_mps_contiguous(residual.to(torch.bfloat16), "residual")
-    br_in = ensure_mps_contiguous(branch.to(torch.bfloat16), "branch")
-    gm_in = ensure_mps_contiguous(gate_modulation.to(torch.bfloat16), "gate_modulation")
-    rmap_in = ensure_mps_contiguous(row_map.to(torch.int32), "row_map")
-    w_in = ensure_mps_contiguous(weight.to(torch.bfloat16), "weight")
-    nm_in = ensure_mps_contiguous(norm_modulation.to(torch.bfloat16), "norm_modulation")
-    eps_t = scalar_f32(eps)
-    gr_out = torch.empty((rows, width), dtype=torch.bfloat16, device="mps")
-    y_out = torch.empty((rows, width), dtype=torch.bfloat16, device="mps")
-
-    fn = compile_mps_kernel(
-        "metalinfer_h3_gate_adaln_bf16_exact_simd",
-        "h3_gate_adaln_bf16_exact_simd.metal",
-        input_specs=(
-            ("residual", "bfloat"),
-            ("branch", "bfloat"),
-            ("gate_modulation", "bfloat"),
-            ("row_map", "uint"),
-            ("weight", "bfloat"),
-            ("norm_modulation", "bfloat"),
-            ("eps", "float"),
-        ),
-        mutable_specs=(("gated_residual", "bfloat"), ("output", "bfloat")),
-        templates=(
-            ("ROWS", "int", rows),
-            ("WIDTH", "int", width),
-            ("SLOTS", "int", slots),
-            ("GATE_SLOT", "int", gate_slot),
-            ("SHIFT_SLOT", "int", shift_slot),
-            ("SCALE_SLOT", "int", scale_slot),
-        ),
-    )
-    fn(
-        res_in, br_in, gm_in, rmap_in, w_in, nm_in, eps_t, gr_out, y_out,
-        threads=(rows * 256, 1, 1),
-        group_size=(256, 1, 1),
-    )
-    return gr_out, y_out
+    return _h3_adaln(residual, branch, gate_modulation, row_map, weight, norm_modulation,
+                     gate_slot, shift_slot, scale_slot, eps, quantize=False)
 
 
 def h3_gate_adaln_quantize_int8(
@@ -284,52 +304,10 @@ def h3_gate_adaln_quantize_int8(
     """Fused BF16 residual gate + SIMD RMSNorm + AdaLN + dynamic INT8 quantizer on PyTorch MPS.
 
     Uses ``kernels/gpu/h3_gate_adaln_quantize_int8.metal``.
+    The row map must contain valid zero-based condition indices.
     """
-    rows, width = residual.shape
-    slots = gate_modulation.shape[1]
-    res_in = ensure_mps_contiguous(residual.to(torch.bfloat16), "residual")
-    br_in = ensure_mps_contiguous(branch.to(torch.bfloat16), "branch")
-    gm_in = ensure_mps_contiguous(gate_modulation.to(torch.bfloat16), "gate_modulation")
-    rmap_in = ensure_mps_contiguous(row_map.to(torch.int32), "row_map")
-    w_in = ensure_mps_contiguous(weight.to(torch.bfloat16), "weight")
-    nm_in = ensure_mps_contiguous(norm_modulation.to(torch.bfloat16), "norm_modulation")
-    eps_t = scalar_f32(eps)
-    gr_out = torch.empty((rows, width), dtype=torch.bfloat16, device="mps")
-    q_out = torch.empty((rows, width), dtype=torch.int8, device="mps")
-    s_out = torch.empty((rows,), dtype=torch.float32, device="mps")
-
-    fn = compile_mps_kernel(
-        "metalinfer_h3_gate_adaln_quantize_int8",
-        "h3_gate_adaln_quantize_int8.metal",
-        input_specs=(
-            ("residual", "bfloat"),
-            ("branch", "bfloat"),
-            ("gate_modulation", "bfloat"),
-            ("row_map", "uint"),
-            ("weight", "bfloat"),
-            ("norm_modulation", "bfloat"),
-            ("eps", "float"),
-        ),
-        mutable_specs=(
-            ("gated_residual", "bfloat"),
-            ("quantized", "int8_t"),
-            ("quantized_scales", "float"),
-        ),
-        templates=(
-            ("ROWS", "int", rows),
-            ("WIDTH", "int", width),
-            ("SLOTS", "int", slots),
-            ("GATE_SLOT", "int", gate_slot),
-            ("SHIFT_SLOT", "int", shift_slot),
-            ("SCALE_SLOT", "int", scale_slot),
-        ),
-    )
-    fn(
-        res_in, br_in, gm_in, rmap_in, w_in, nm_in, eps_t, gr_out, q_out, s_out,
-        threads=(rows * 256, 1, 1),
-        group_size=(256, 1, 1),
-    )
-    return gr_out, q_out, s_out
+    return _h3_adaln(residual, branch, gate_modulation, row_map, weight, norm_modulation,
+                     gate_slot, shift_slot, scale_slot, eps, quantize=True)
 
 
 def gdn_fused_prep(
@@ -348,6 +326,7 @@ def gdn_fused_prep(
 
     Uses ``kernels/gpu/gdn_fused_prep.metal``.
     """
+    check_gdn_prep(x, weight, num_k_heads, num_v_heads, head_k_dim, head_v_dim, eps, q_scale, k_scale)
     squeeze = x.ndim == 2
     x2 = x if squeeze else x.reshape(x.shape[1], x.shape[2])
     length, channels = x2.shape
@@ -403,9 +382,13 @@ def causal_depthwise_conv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
     if x.ndim != 3 or x.shape[0] != 1:
         raise ValueError(f"expected x [1, L, C], got {x.shape}")
     _, length, channels = x.shape
+    if weight.ndim != 2 or weight.shape[0] != channels or not weight.shape[1]:
+        raise ValueError(f"expected weight [{channels}, K] with K > 0, got {weight.shape}")
     k_size = weight.shape[1]
     x_in = ensure_mps_contiguous(x, "x")
-    w_in = ensure_mps_contiguous(weight.to(torch.float32), "weight")
+    if weight.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        weight = weight.to(torch.float32)
+    w_in = ensure_mps_contiguous(weight, "weight")
     l_t = scalar_i32(length)
     k_t = scalar_i32(k_size)
     out = torch.empty((1, length, channels), dtype=x_in.dtype, device="mps")
@@ -420,7 +403,7 @@ def causal_depthwise_conv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
     fn = compile_mps_kernel(
         "metalinfer_causal_depthwise_conv",
         "causal_depthwise_conv.metal",
-        input_specs=(("x", msl_t), ("weight", "float"), ("length_buf", "int"), ("kernel_size_buf", "int")),
+        input_specs=(("x", msl_t), ("weight", dtype_to_msl(w_in.dtype)), ("length_buf", "int"), ("kernel_size_buf", "int")),
         mutable_specs=(("out", msl_t),),
         templates=(("InT", "dtype", msl_t), ("C", "int", channels)),
         header=header,
@@ -519,10 +502,13 @@ def sample_gumbel(
 
     Uses ``kernels/gpu/sample_gumbel_p1.metal`` + ``kernels/gpu/argmax_p2.metal``.
     """
+    check_sampling(logits, temperature)
     squeeze = logits.ndim == 1
     l2 = logits.reshape(1, -1) if squeeze else logits
     rows, vocab = l2.shape
-    l_in = ensure_mps_contiguous(l2.to(torch.float32), "logits")
+    if l2.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        l2 = l2.to(torch.float32)
+    l_in = ensure_mps_contiguous(l2, "logits")
     chunk = 2048
     tg = 256
     nc = (vocab + chunk - 1) // chunk
@@ -542,7 +528,7 @@ def sample_gumbel(
     p1 = compile_mps_kernel(
         "metalinfer_sample_gumbel_p1",
         "sample_gumbel_p1.metal",
-        input_specs=(("x", "float"), ("meta_u", "uint"), ("inv_t", "float")),
+        input_specs=(("x", dtype_to_msl(l_in.dtype)), ("meta_u", "uint"), ("inv_t", "float")),
         mutable_specs=(("pv", "float"), ("pi", "uint")),
         templates=(("N", "int", vocab), ("NC", "int", nc), ("CH", "int", chunk), ("TG", "int", tg)),
         header=gumbel_h,

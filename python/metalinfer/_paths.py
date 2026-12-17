@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Sequence
 
 
+@lru_cache(maxsize=1)
 def kernels_root() -> Path:
     here = Path(__file__).resolve().parent
     packaged = here / "_kernels"

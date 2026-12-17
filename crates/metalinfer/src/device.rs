@@ -1,6 +1,6 @@
 use crate::{Error, Result};
 use objc::{msg_send, sel, sel_impl};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// A Metal device, its default command queue, and the architecture string.
 ///
@@ -22,6 +22,18 @@ pub struct Architecture {
     pub name: String,
     /// The chip's advertised core count, if Metal reports one.
     pub core_count: usize,
+}
+
+/// Shape-only spec builders target the same system device as Launcher.
+/// Avoid creating a queue and querying Metal on every projection.
+pub(crate) fn system_architecture() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        metal::Device::system_default()
+            .as_ref()
+            .map(architecture_string)
+            .unwrap_or_default()
+    })
 }
 
 impl Device {
@@ -90,9 +102,17 @@ impl Stream {
         self.buffer.commit();
     }
 
-    /// Submit and wait for completion. Returns the GPU start and end
-    /// timestamps in seconds when the driver reports them.
-    pub fn run(&self) -> Option<(f64, f64)> {
+    /// Submit once and wait for completion. Returns the GPU start and
+    /// end timestamps in seconds when the driver reports them.
+    /// Use a fresh stream for subsequent work on the same device.
+    ///
+    /// ```compile_fail,E0382
+    /// fn resubmit(stream: metalinfer::Stream) {
+    ///     stream.run();
+    ///     stream.run();
+    /// }
+    /// ```
+    pub fn run(self) -> Option<(f64, f64)> {
         self.buffer.commit();
         self.buffer.wait_until_completed();
         self.gpu_times()

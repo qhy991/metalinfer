@@ -17,6 +17,58 @@ if HAS_MPS:
 
 @unittest.skipUnless(HAS_MPS, "PyTorch MPS with compile_shader not available")
 class TestMetalInferTorchMPS(unittest.TestCase):
+    def test_lossless_projection_groups_offsets_and_swiglu(self):
+        torch.manual_seed(702)
+        for k, n in ((128, 17), (1024, 3072), (2048, 514), (2048, 512)):
+            w = (torch.randn(k, n, device="mps") * 0.02).to(torch.bfloat16).T
+            u = (torch.randn(n, k, device="mps") * 0.02).to(torch.bfloat16)
+            w[0, 2] = 2.0**-66
+            w[-1, -3] = -(2.0**-80)
+            u[1::5, 1] = 0
+            v = torch.randn(k + 1, dtype=torch.bfloat16, device="mps")[1:]
+            plain, both = mit.LosslessBF16(w), mit.LosslessBF16(w, u)
+            self.assertGreater(plain.nbytes, 0)
+            self.assertGreater(both.nbytes, plain.nbytes)
+            # The shared Metal reduction and BF16 sigmoid can round
+            # differently from MPS matmul and fused SiLU.
+            g = F.linear(v.float(), w.float()).to(torch.bfloat16)
+            up = F.linear(v.float(), u.float()).to(torch.bfloat16)
+            expected = F.silu(g) * up
+            torch.testing.assert_close(plain(v), g, rtol=0.01, atol=2e-4)
+            torch.testing.assert_close(both(v), expected, rtol=0.02, atol=1e-3)
+            if k == 128:
+                basis = torch.eye(k, device="mps", dtype=torch.bfloat16).reshape(2, 64, k)
+                saved = w.T.clone()
+                w.zero_()
+                self.assertTrue(torch.equal(plain(basis).reshape(k, n), saved))
+
+    def test_lossless_vocab_tail_and_validation(self):
+        w = torch.ones((65537, 128), device="mps", dtype=torch.bfloat16)
+        x = torch.ones((1, 1, 256), device="mps", dtype=torch.bfloat16)[:, :, ::2]
+        w[-1] = 2
+        op = mit.LosslessBF16(w)
+        self.assertLess(op.nbytes, w.nbytes)
+        self.assertTrue(torch.equal(op(x), F.linear(x, w)))
+        for bad in (w[0], w[:, :-1], w[:0], w[:1].float(), w[:1].cpu()):
+            with self.assertRaises(ValueError):
+                mit.LosslessBF16(bad)
+            with self.assertRaises(ValueError):
+                mit.LosslessBF16(w, bad)
+        for bad in (x[..., 1:], x.float(), x.cpu(), x[:0], x.clone().requires_grad_()):
+            with self.assertRaises(ValueError):
+                op(bad)
+
+    def test_lossless_fused_silu_rounds_after_activation(self):
+        # One nonzero input column makes the projection exact, so this
+        # isolates the SiLU rounding boundary from the reduction order.
+        gate = torch.ones((257, 128), device="mps", dtype=torch.bfloat16)
+        up = torch.ones_like(gate)
+        gate[:, 0] = torch.linspace(-4.0, 4.0, 257, device="mps")
+        x = torch.zeros((1, 128), device="mps", dtype=torch.bfloat16)
+        x[0, 0] = 1.0
+        op = mit.LosslessBF16(gate, up)
+        self.assertTrue(torch.equal(op(x), F.silu(gate[:, :1].T)))
+
     def test_paged_kv_write_true_inplace_zero_copy(self) -> None:
         torch.manual_seed(1)
         num_tokens, num_blocks, block_size, hkv, d = 6, 16, 16, 4, 128
@@ -38,6 +90,32 @@ class TestMetalInferTorchMPS(unittest.TestCase):
             b, o = s // block_size, s % block_size
             self.assertTrue(torch.equal(k_cache[b, o], key[tok]))
             self.assertTrue(torch.equal(v_cache[b, o], val[tok]))
+
+    def test_low_precision_inputs_match_explicit_promotion(self):
+        torch.manual_seed(31)
+        x = torch.randn((1, 9, 64), device="mps", dtype=torch.bfloat16)
+        for dtype in (torch.float16, torch.bfloat16):
+            w = torch.randn((64, 3), device="mps", dtype=dtype)
+            logits = torch.randn((3, 4097), device="mps", dtype=dtype)
+            self.assertTrue(torch.equal(
+                mit.causal_depthwise_conv(x, w), mit.causal_depthwise_conv(x, w.float())
+            ))
+            self.assertTrue(torch.equal(
+                mit.sample_gumbel(logits, 42), mit.sample_gumbel(logits.float(), 42)
+            ))
+
+    def test_invalid_metadata_fails_before_dispatch(self):
+        q = torch.ones((1, 1, 32), device="mps")
+        cache = torch.zeros((1, 16, 1, 32), device="mps")
+        slots = torch.tensor([0], device="mps")
+        with self.assertRaisesRegex(ValueError, "slot_mapping"):
+            mit.paged_kv_write(q, q, cache, cache, slots[:0])
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            mit.paged_kv_write(q, q.half(), cache, cache, slots)
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            mit.paged_attention_decode(q, cache, cache.half(), slots[None], slots)
+        with self.assertRaisesRegex(ValueError, "temperature"):
+            mit.sample_gumbel(q[0], 42, temperature=float("nan"))
 
     def test_paged_attention_decode_parity(self) -> None:
         torch.manual_seed(2)
@@ -67,6 +145,17 @@ class TestMetalInferTorchMPS(unittest.TestCase):
         torch.mps.synchronize()
         diff = (got.float() - ref.float()).abs().max().item()
         self.assertLessEqual(diff, 2e-2)
+        for splits in (2, 17, 64):
+            y = mit.paged_attention_decode(q, kc, vc, bt, cl, scale=scale, splits=splits)
+            self.assertLessEqual((y.float() - ref.float()).abs().max().item(), 2e-2)
+        bt[0, 0] = -1
+        bt[0, 1] = num_blocks
+        bt[0, 2] = 9
+        cl[0] = 33
+        cl[1] = 0
+        y = mit.paged_attention_decode(q, kc, vc, bt, cl, splits=8)
+        self.assertTrue(torch.equal(y[0], vc[9, 0].repeat_interleave(gqa, dim=0)))
+        self.assertTrue((y[1] == 0).all().item())
 
     def test_h3_quantize_bf16_int8_rows_parity(self) -> None:
         torch.manual_seed(3)
@@ -101,6 +190,22 @@ class TestMetalInferTorchMPS(unittest.TestCase):
         self.assertTrue(torch.equal(v, v_ref))
         self.assertLessEqual((q.float() - q_ref.float()).abs().max().item(), 2e-2)
         self.assertLessEqual((k.float() - k_ref.float()).abs().max().item(), 2e-2)
+
+    def test_h3_simd_norm(self) -> None:
+        torch.manual_seed(321)
+        heads, rows, half = 7, 15, 32
+        qkv, qw, kw, rc, rs = [torch.randn(shape, device="mps", dtype=torch.bfloat16)
+                               for shape in ((rows, heads * 384), (128,), (128,), (rows, half), (rows, half))]
+        q, k, v = mit.h3_qkv_rope_bf16(qkv, qw, kw, rc, rs, num_heads=heads, grouped=True, norm_mode="mlx")
+        raw_q, raw_k, raw_v = qkv.reshape(rows, heads, 3, 128).unbind(dim=2)
+        self.assertTrue(torch.equal(v, raw_v))
+        c, s = rc.float()[:, None], rs.float()[:, None]
+        for got, raw, w in ((q, raw_q, qw), (k, raw_k, kw)):
+            x = raw.float()
+            unit = (x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + 1e-6)).bfloat16()
+            a, b, tail = (unit * w).float().split([half, half, 128 - 2 * half], dim=-1)
+            expected = torch.cat((a * c - b * s, b * c + a * s, tail), dim=-1).bfloat16()
+            self.assertTrue(torch.equal(got, expected))
 
     def test_h3_gate_adaln_and_quantize_int8_parity(self) -> None:
         torch.manual_seed(5)
