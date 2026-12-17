@@ -223,7 +223,9 @@ pub fn qsa_block_mask(
 ) -> (KernelSpec, [usize; 3], [usize; 3]) {
     assert!(rows > 0 && (1..=32768).contains(&blocks));
     assert!((1..=blocks).contains(&top_k) && tail < 4);
-    let groups = blocks.div_ceil(256).min(32);
+    // Register-heavy long rows can cap virtual GPUs below 1024 threads.
+    let max_groups = if crate::device::system_architecture() == "applegpu_g17d" { 32 } else { 8 };
+    let groups = blocks.div_ceil(256).min(max_groups);
     let threads = 32 * groups;
     let mut spec = KernelSpec::new("qsa_block_mask", gpu_body!("qsa_decode_select_mask.metal"));
     spec.inputs = vec!["scores".into()];

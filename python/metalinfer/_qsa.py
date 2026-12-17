@@ -76,7 +76,10 @@ def qsa_block_mask(scores: mx.array, top_k: int, *, tail: int = 0) -> mx.array:
     if (type(top_k) is not int or not 1 <= top_k <= n
             or type(tail) is not int or not 0 <= tail < 4):
         raise ValueError("expected 1 <= top_k <= blocks and 0 <= tail < 4")
-    groups = min(32, (n + 255) // 256)
+    # The 1024-thread schedule is qualified only on g17d. Smaller groups
+    # stream long runs directly from the score row.
+    max_groups = 32 if n > 2048 and architecture() == "applegpu_g17d" else 8
+    groups = min(max_groups, (n + 255) // 256)
     threads = 32 * groups
     items = (n + threads - 1) // threads
     kernel = compile_kernel(

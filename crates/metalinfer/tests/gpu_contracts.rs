@@ -1282,6 +1282,7 @@ fn hybrid_pipelines() {
     compile(specs::qsa_prep_qk(4, 16, 2).0, &[BF16, BF16, F32, F32, U32, F32, F32]);
     compile(specs::qsa_decode_scores(1025).0, &[BF16, BF16, F32, U32, F32, F32]);
     compile(specs::qsa_block_mask(7, 1031, 512, 3).0, &[F32]);
+    compile(specs::qsa_block_mask(3, 32768, 512, 2).0, &[F32]);
     compile(specs::qsa_indexer_scores(5, 13, 128).0, &[BF16, BF16, U32]);
     for (spec, dtypes) in [
         (specs::hyper_up_mix_mpp(64).0, [BF16; 3]),

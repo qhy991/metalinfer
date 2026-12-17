@@ -1,6 +1,7 @@
 """Four-stream read, expert softmax and compressed-key scoring against stock MLX."""
 import math
 import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -161,6 +162,20 @@ class TestHybrid(unittest.TestCase):
                 self.assertTrue(mx.array_equal(result[:, :4 * n], ref).item())
                 if tail:
                     self.assertTrue(mx.all(result[:, -tail:]).item())
+
+    @patch("metalinfer._qsa.architecture", return_value="other")
+    def test_portable_long_mask(self, _architecture):
+        for n in (8192, 8193, 32768):
+            with self.subTest(n=n):
+                low = mx.finfo(mx.float32).min
+                prefix = mx.array([float("nan"), float("inf"), low, -0., 0.])
+                ties = mx.concatenate([prefix, mx.zeros((n - 6,)), mx.array([1.])])
+                sparse = mx.where(mx.arange(n) == n - 1, -2., low)
+                result = mi.qsa_block_mask(mx.stack([ties, sparse]), 512, tail=3)
+                index = mx.arange(n)
+                expected = mx.stack([((index >= 3) & (index < 514)) | (index == n - 1), index == n - 1])
+                self.assertTrue(mx.array_equal(result[:, :-3], mx.repeat(expected, 4, axis=1)).item())
+                self.assertTrue(mx.all(result[:, -3:]).item())
 
     def test_mask_exclusions(self):
         scores = mx.array([[float("nan"), float("inf"), -float("inf"), -0., 0., -2., 1.]])
