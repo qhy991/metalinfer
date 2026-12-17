@@ -5,6 +5,12 @@ MiniMax-H3 native lane
 (`EngineTailor-internal/enginetailor/models/minimax_h3/vendor/h3c/h3_shaders.metal`,
 83 `kernel void` entry points).
 
+For checkpoint-backed comparisons, see [the 56-head FL2VA
+measurements](checkpoints.md#minimax-h3-dit-projections-and-modulation)
+and [reproduction steps](../doc/local-models.md#measure-minimax-h3-on-local-dit-weights).
+The optional SIMD path rounds to BF16 on both sides of the Q/K norm weights.
+The original cooperative variant keeps its serial FP32 sum.
+
 ## Provenance and licensing
 
 - Upstream engine: `h3-metal` (MIT License, Copyright (c) 2026 Salvatore Sanfilippo),

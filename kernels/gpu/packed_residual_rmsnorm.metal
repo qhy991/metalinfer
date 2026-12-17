@@ -1,4 +1,8 @@
 // Adapted from EngineTailor. Copyright 2026 Haiyan Qin. MIT; see NOTICE.
+// Native callers retain the single packed buffer. MLX binds two shaped outputs.
+#ifndef MI_SPLIT_RMS_OUTPUTS
+auto normalized = packed + 2048u;
+#endif
 uint tid = thread_position_in_threadgroup.x;
 uint lane = thread_index_in_simdgroup;
 uint group = simdgroup_index_in_threadgroup;
@@ -29,5 +33,5 @@ float inverse_rms = metal::precise::rsqrt(variance + EPSILON);
 for (uint i = 0; i < 8u; ++i) {
     uint column = tid * 8u + i;
     T normalized_round = static_cast<T>(values[i] * inverse_rms);
-    packed[2048u + column] = static_cast<T>(float(weight[column]) * float(normalized_round));
+    normalized[column] = static_cast<T>(float(weight[column]) * float(normalized_round));
 }

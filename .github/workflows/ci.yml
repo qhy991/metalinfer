@@ -15,7 +15,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Check shader catalog, receipts, and SVG chart sync
-        run: python3 -I tools/check_repo.py
+        run: |
+          python3 -I tools/check_repo.py
+          python3 -I tools/test_check_repo.py
       - name: Run hermetic power math & mark tests
         run: python3 -I tools/test_power.py
       - name: Build Python wheel and verify bundled kernels
@@ -23,19 +25,15 @@ jobs:
           pip install --quiet hatchling build
           python3 -m build --outdir /tmp/wheel-check
           python3 -m pip install --no-deps /tmp/wheel-check/*.whl
+          python3 -I tools/check_wheel.py /tmp/wheel-check/*.whl
+          python3 -I -m unittest discover -s python/tests -p test_package.py -v
+          python3 -I -m unittest discover -s python/tests -p test_measurement.py -v
+          metalinfer list paged
           python3 -I -c '
-          import zipfile, glob
           from pathlib import Path
           from metalinfer import read_ane_source
           for name in ("ane_tile_handoff.metal", "ane_tile_merge.metal"):
               assert read_ane_source(name) == Path("kernels/ane", name).read_text(encoding="utf-8"), name
-          whl = glob.glob("/tmp/wheel-check/*.whl")[0]
-          with zipfile.ZipFile(whl) as zf:
-              names = zf.namelist()
-              gpu = [n for n in names if n.startswith("metalinfer/_kernels/gpu/") and n.endswith(".metal")]
-              assert len(gpu) >= 85, f"expected >=80 bundled GPU shaders, got {len(gpu)}"
-              assert "metalinfer/NOTICE" in names
-              print(f"Wheel OK: {whl} ({len(gpu)} GPU shaders bundled)")
           '
 
   apple-silicon:
@@ -53,5 +51,8 @@ jobs:
         run: |
           cargo build --release -p metalinfer-bench
           target/release/metalinfer-bench list
+          target/release/metalinfer-bench gate all
       - name: Python MLX + PyTorch MPS parity tests
-        run: uv run python -m unittest discover -s python/tests -v
+        run: uv run --locked python -m unittest discover -s python/tests -v
+      - name: Synthetic MLX-LM adapter parity
+        run: uv run --isolated --locked --no-dev --extra mlx-lm --python 3.12 python -m unittest discover -s python/tests -p 'test_mlx_lm*.py' -v

@@ -8,6 +8,6 @@
     for (int i = 0; i < kernel_size; ++i) {
         const int row = t + i - (kernel_size - 1);
         const InT value = row >= 0 ? x[row * C + c] : InT(0);
-        acc += static_cast<float>(value) * w[i];
+        acc += static_cast<float>(value) * static_cast<float>(w[i]);
     }
     out[t * C + c] = static_cast<InT>(acc);

@@ -1,0 +1,1146 @@
+{
+  "kernel": "qwen4_all40_r1_block_fp8_vector_vs_scalar",
+  "device": "Apple M5 Ultra",
+  "architecture": "applegpu_g17d",
+  "os": "Darwin 27.2.1",
+  "mlx_version": "0.32.5",
+  "boundary": "Host wall time including dispatch, temporary allocations and mx.eval over 4 queued calls, amortized per call (us). Compilation and warmup excluded.",
+  "shape": "R=1, E=256, 40 independent layers, top_k=8, K=2048, H=512, E4M3 weights, FP32 scales per 128x128 tile, independent",
+  "candidate": "MetalInfer block_fp8 projections and SwiGLU, direct, vector E4M3",
+  "baseline": "MetalInfer block_fp8 projections and SwiGLU, direct, scalar E4M3",
+  "parity": "All SwiGLU activations and down projections exactly equal BF16 gather_mm in 40 layer(s)",
+  "inner_repeats": 4,
+  "warmups_per_arm": 6,
+  "queued_warmups_per_arm": 53,
+  "blocks": 40,
+  "candidate_stats": {
+    "mean_us": 1183.074,
+    "median_us": 1179.833,
+    "stdev_us": 15.276,
+    "min_us": 1159.406,
+    "max_us": 1235.375
+  },
+  "baseline_stats": {
+    "mean_us": 1191.746,
+    "median_us": 1191.052,
+    "stdev_us": 18.56,
+    "min_us": 1153.635,
+    "max_us": 1246.396
+  },
+  "wins": 28,
+  "mean_delta_pct": -0.73,
+  "median_delta_pct": -0.94,
+  "paired_t": 2.54,
+  "candidate_us": [
+    1198.1043,
+    1187.3438,
+    1171.5207,
+    1177.5522,
+    1178.0105,
+    1179.9165,
+    1179.1562,
+    1193.3855,
+    1163.6875,
+    1177.0,
+    1181.875,
+    1185.8125,
+    1179.75,
+    1184.8335,
+    1186.4168,
+    1203.573,
+    1178.9688,
+    1191.6353,
+    1188.5938,
+    1235.375,
+    1172.1875,
+    1162.9062,
+    1159.4062,
+    1179.6355,
+    1168.5938,
+    1189.0522,
+    1200.521,
+    1167.0418,
+    1197.2605,
+    1170.7605,
+    1205.75,
+    1167.4688,
+    1178.2188,
+    1216.604,
+    1161.2918,
+    1187.3543,
+    1186.448,
+    1173.521,
+    1180.052,
+    1176.3645
+  ],
+  "baseline_us": [
+    1199.2605,
+    1199.823,
+    1191.521,
+    1176.0938,
+    1213.6145,
+    1183.2915,
+    1197.0105,
+    1186.9688,
+    1187.2812,
+    1215.0,
+    1186.2293,
+    1174.323,
+    1219.4895,
+    1153.6353,
+    1202.8125,
+    1207.0625,
+    1181.5312,
+    1193.1457,
+    1196.5832,
+    1202.7293,
+    1198.5312,
+    1182.552,
+    1190.5832,
+    1228.0832,
+    1210.7812,
+    1182.0207,
+    1246.396,
+    1183.8645,
+    1174.8957,
+    1175.8022,
+    1172.7082,
+    1162.729,
+    1164.0625,
+    1204.5938,
+    1176.948,
+    1164.8957,
+    1189.7293,
+    1202.2812,
+    1191.7812,
+    1199.2082
+  ],
+  "case": "fp8_decode",
+  "rows": 1,
+  "experts": 256,
+  "top_k": 8,
+  "vectorized": true,
+  "baseline_vectorized": false,
+  "schema": "metalinfer-qwen4.v1",
+  "checkpoint_sha256": {
+    "config.json": "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f",
+    "model.safetensors.index.json": "2b2c439ee21216b63d9fb49fe214c37f527077f4b40454a34c6e87ced12c0d28",
+    "layer_0": "918f19a212224dcc277fcd39b3d13a031f7fd6b9dd2cb7d8ca94614370c59774",
+    "layer_1": "f8aad6ebc12721b4e6245bdfc750df4f4fed3e3fab1d56fb35b8004a40be1a95",
+    "layer_2": "8a5a1e170136a2e2b4c98a1f669fd55c2016c24ed41fe2f2569ea5d2b068a4ec",
+    "layer_3": "297259494501e6bb8951e8ad55d3191d81204b71bb1b7fac402c8bf939b65757",
+    "layer_4": "882d715c0915f4e9773db15bd66af753a0f92dc1c57ad9630dc98cc575d73c49",
+    "layer_5": "f2f7f5cefb6f5656de892ea26a60831904290c40b3e33cbe34aceffa45277bfb",
+    "layer_6": "80cc47db79e55d44711491d3da9bcd2e993c22ca12b4f1b873fdb933139b58c8",
+    "layer_7": "2bda2609c2e4a349e8879992c98319e43697569bc3c8862b21280ac81c98a8a4",
+    "layer_8": "1d16164647db7591105050ec364cdbefb19b0e27a9c50f92deb5a95f627f64c4",
+    "layer_9": "db12a9184e82637836db2fc1c19a5a9ddf16f40fa6151a1ba4f1f8c7f25a8cb7",
+    "layer_10": "52060f21793e3f8e3bd3c81794521935f243deb0bb3348d5f1da90af01be5a8a",
+    "layer_11": "03a35b47e1be1da00ed6bce09eedfe8e4728fdf50ae1b983c52641ed17520034",
+    "layer_12": "e1eacbebb9a967df6e765750f0049466f029c64e4fca33a1f3d136ea6eae066a",
+    "layer_13": "c4c492b929e9329ce6428faf7c461181b8c9e06e7519395bd9a1aefb02c3fcaf",
+    "layer_14": "6efc1b2a02052211106f6a38b31ef0377a76be29ecdf395b541d1c66f7c582d5",
+    "layer_15": "d95d6afa8a3dde7787c490bc2620f8691ad66cf078d95615c52c33fc26a8d1fd",
+    "layer_16": "13d950196a9a0b404fc0d92f620c82724ab631ce41f75c60a43716d3e34bf2a0",
+    "layer_17": "01c1ce3af3a9ea7d1d8c1ec5c16e9913925f37183923cb0584f00e9ce72d50f5",
+    "layer_18": "0aa097403fcfecb0199b4be551d0417437222ea7d2dd91f3062581c142816c5d",
+    "layer_19": "4217d9f96172149b8cd9700b49afce0892a2d10b54863011371d2562a2f199d5",
+    "layer_20": "5c6c59793caebc0fa24bd8f7688fe31d5856e319414f8bb92cf4b3b1bf9691a1",
+    "layer_21": "dc7630a7518771bf8abc912f6c293252900cd1de1521e25c1bce7233f645979c",
+    "layer_22": "f2625287b63f46b1b0d667abd85d837bc6b02763e2f626c847b5b621c1f9e9f9",
+    "layer_23": "52af7b55f7fa69ade9a4612a6a91b4254e3bfc8e2dc27ce8707b6f6a0e33a82d",
+    "layer_24": "85282c971d907d7db297d91a293af90454ca18881f1197179abe0ff9922ee0c9",
+    "layer_25": "fc0392a86f02c12983da727e6c6e66da44885e04ec6f1216a151a09b32a9dfdb",
+    "layer_26": "6a5519d6ac7cbedb2f3562c35635b7dd5ef006cbec55c9f84693b598095c5195",
+    "layer_27": "8ef9e9555c074770bdb02f9a8846d433259861589072a9d46e055b22f76b8b94",
+    "layer_28": "3dab95f90e7596498b13445b1baa538b08a101474aeb4ae5cc7410ea4e7dafb8",
+    "layer_29": "b8a8b71e18d2e75a3cd561f13c72b39d0a1a792532244d82a68bb1717a0ffcc5",
+    "layer_30": "64d47575654240594576e703a46a9b5f7b0c54a9d98e333d6c471931dc27d8d9",
+    "layer_31": "f4d45009015f92e6ca75a066323ef2e8131a6c6f9cb7e1fa4e93495f9ea8c447",
+    "layer_32": "fbecb0640ef641e6a12ea48b1df3b9e0d4723c4cd87739fb6d1e70bd9ebf9e1d",
+    "layer_33": "30e4945d59e83a7a96d0cb9391effbdef19089cbdbbe4a131b433d9cfc4459a6",
+    "layer_34": "d2dd366da71a36b8fc074f158f9adf4f4ffa684242c598b39e1eb87ea449ab0a",
+    "layer_35": "8311a0734881890994441b7418e780f84cf5e2813afb3834a417339797533e0f",
+    "layer_36": "597386c9f1e45e2ca36d33f258cb3c79d5faf37b70f9f7a77a7bb6b8f3449cf2",
+    "layer_37": "3f7c45716b784a798f7a28e0fb19ca033f5f6fd7c1a612ac144473cccde11bf7",
+    "layer_38": "9c4506ed2c941337c8f70c234022174158d430a26588deed26eb290a98cfd3fe",
+    "layer_39": "7035a3d2bd3d67a8c79382d0e1a77c15c60476db30c9115505ae9ee2d18cdd6f"
+  },
+  "seed": 821,
+  "routes": {
+    "0": {
+      "expert_ids": [
+        [
+          253,
+          115,
+          172,
+          60,
+          196,
+          67,
+          178,
+          229
+        ]
+      ],
+      "active_experts": [
+        60,
+        67,
+        115,
+        172,
+        178,
+        196,
+        229,
+        253
+      ]
+    },
+    "1": {
+      "expert_ids": [
+        [
+          123,
+          82,
+          167,
+          49,
+          242,
+          177,
+          119,
+          115
+        ]
+      ],
+      "active_experts": [
+        49,
+        82,
+        115,
+        119,
+        123,
+        167,
+        177,
+        242
+      ]
+    },
+    "2": {
+      "expert_ids": [
+        [
+          170,
+          174,
+          54,
+          19,
+          227,
+          168,
+          166,
+          100
+        ]
+      ],
+      "active_experts": [
+        19,
+        54,
+        100,
+        166,
+        168,
+        170,
+        174,
+        227
+      ]
+    },
+    "3": {
+      "expert_ids": [
+        [
+          12,
+          217,
+          87,
+          60,
+          10,
+          126,
+          228,
+          153
+        ]
+      ],
+      "active_experts": [
+        10,
+        12,
+        60,
+        87,
+        126,
+        153,
+        217,
+        228
+      ]
+    },
+    "4": {
+      "expert_ids": [
+        [
+          172,
+          26,
+          114,
+          246,
+          175,
+          253,
+          148,
+          151
+        ]
+      ],
+      "active_experts": [
+        26,
+        114,
+        148,
+        151,
+        172,
+        175,
+        246,
+        253
+      ]
+    },
+    "5": {
+      "expert_ids": [
+        [
+          244,
+          222,
+          82,
+          128,
+          81,
+          208,
+          180,
+          73
+        ]
+      ],
+      "active_experts": [
+        73,
+        81,
+        82,
+        128,
+        180,
+        208,
+        222,
+        244
+      ]
+    },
+    "6": {
+      "expert_ids": [
+        [
+          216,
+          184,
+          145,
+          16,
+          231,
+          162,
+          234,
+          165
+        ]
+      ],
+      "active_experts": [
+        16,
+        145,
+        162,
+        165,
+        184,
+        216,
+        231,
+        234
+      ]
+    },
+    "7": {
+      "expert_ids": [
+        [
+          162,
+          101,
+          179,
+          171,
+          226,
+          253,
+          135,
+          192
+        ]
+      ],
+      "active_experts": [
+        101,
+        135,
+        162,
+        171,
+        179,
+        192,
+        226,
+        253
+      ]
+    },
+    "8": {
+      "expert_ids": [
+        [
+          157,
+          0,
+          32,
+          229,
+          172,
+          86,
+          5,
+          38
+        ]
+      ],
+      "active_experts": [
+        0,
+        5,
+        32,
+        38,
+        86,
+        157,
+        172,
+        229
+      ]
+    },
+    "9": {
+      "expert_ids": [
+        [
+          60,
+          240,
+          10,
+          214,
+          206,
+          91,
+          39,
+          37
+        ]
+      ],
+      "active_experts": [
+        10,
+        37,
+        39,
+        60,
+        91,
+        206,
+        214,
+        240
+      ]
+    },
+    "10": {
+      "expert_ids": [
+        [
+          97,
+          188,
+          179,
+          210,
+          35,
+          222,
+          165,
+          147
+        ]
+      ],
+      "active_experts": [
+        35,
+        97,
+        147,
+        165,
+        179,
+        188,
+        210,
+        222
+      ]
+    },
+    "11": {
+      "expert_ids": [
+        [
+          4,
+          11,
+          58,
+          247,
+          22,
+          238,
+          162,
+          142
+        ]
+      ],
+      "active_experts": [
+        4,
+        11,
+        22,
+        58,
+        142,
+        162,
+        238,
+        247
+      ]
+    },
+    "12": {
+      "expert_ids": [
+        [
+          142,
+          211,
+          127,
+          53,
+          230,
+          141,
+          60,
+          46
+        ]
+      ],
+      "active_experts": [
+        46,
+        53,
+        60,
+        127,
+        141,
+        142,
+        211,
+        230
+      ]
+    },
+    "13": {
+      "expert_ids": [
+        [
+          165,
+          55,
+          68,
+          220,
+          64,
+          175,
+          119,
+          213
+        ]
+      ],
+      "active_experts": [
+        55,
+        64,
+        68,
+        119,
+        165,
+        175,
+        213,
+        220
+      ]
+    },
+    "14": {
+      "expert_ids": [
+        [
+          140,
+          152,
+          183,
+          112,
+          55,
+          114,
+          19,
+          126
+        ]
+      ],
+      "active_experts": [
+        19,
+        55,
+        112,
+        114,
+        126,
+        140,
+        152,
+        183
+      ]
+    },
+    "15": {
+      "expert_ids": [
+        [
+          69,
+          233,
+          146,
+          105,
+          48,
+          135,
+          87,
+          22
+        ]
+      ],
+      "active_experts": [
+        22,
+        48,
+        69,
+        87,
+        105,
+        135,
+        146,
+        233
+      ]
+    },
+    "16": {
+      "expert_ids": [
+        [
+          84,
+          248,
+          25,
+          64,
+          12,
+          242,
+          193,
+          228
+        ]
+      ],
+      "active_experts": [
+        12,
+        25,
+        64,
+        84,
+        193,
+        228,
+        242,
+        248
+      ]
+    },
+    "17": {
+      "expert_ids": [
+        [
+          171,
+          202,
+          68,
+          150,
+          4,
+          197,
+          124,
+          11
+        ]
+      ],
+      "active_experts": [
+        4,
+        11,
+        68,
+        124,
+        150,
+        171,
+        197,
+        202
+      ]
+    },
+    "18": {
+      "expert_ids": [
+        [
+          179,
+          13,
+          202,
+          246,
+          74,
+          76,
+          35,
+          67
+        ]
+      ],
+      "active_experts": [
+        13,
+        35,
+        67,
+        74,
+        76,
+        179,
+        202,
+        246
+      ]
+    },
+    "19": {
+      "expert_ids": [
+        [
+          172,
+          142,
+          81,
+          179,
+          150,
+          69,
+          217,
+          48
+        ]
+      ],
+      "active_experts": [
+        48,
+        69,
+        81,
+        142,
+        150,
+        172,
+        179,
+        217
+      ]
+    },
+    "20": {
+      "expert_ids": [
+        [
+          74,
+          238,
+          80,
+          66,
+          116,
+          72,
+          159,
+          73
+        ]
+      ],
+      "active_experts": [
+        66,
+        72,
+        73,
+        74,
+        80,
+        116,
+        159,
+        238
+      ]
+    },
+    "21": {
+      "expert_ids": [
+        [
+          68,
+          232,
+          90,
+          40,
+          1,
+          219,
+          146,
+          65
+        ]
+      ],
+      "active_experts": [
+        1,
+        40,
+        65,
+        68,
+        90,
+        146,
+        219,
+        232
+      ]
+    },
+    "22": {
+      "expert_ids": [
+        [
+          173,
+          183,
+          122,
+          57,
+          43,
+          62,
+          147,
+          151
+        ]
+      ],
+      "active_experts": [
+        43,
+        57,
+        62,
+        122,
+        147,
+        151,
+        173,
+        183
+      ]
+    },
+    "23": {
+      "expert_ids": [
+        [
+          78,
+          244,
+          38,
+          0,
+          255,
+          58,
+          193,
+          205
+        ]
+      ],
+      "active_experts": [
+        0,
+        38,
+        58,
+        78,
+        193,
+        205,
+        244,
+        255
+      ]
+    },
+    "24": {
+      "expert_ids": [
+        [
+          51,
+          38,
+          4,
+          56,
+          245,
+          129,
+          201,
+          163
+        ]
+      ],
+      "active_experts": [
+        4,
+        38,
+        51,
+        56,
+        129,
+        163,
+        201,
+        245
+      ]
+    },
+    "25": {
+      "expert_ids": [
+        [
+          243,
+          201,
+          114,
+          151,
+          86,
+          55,
+          22,
+          32
+        ]
+      ],
+      "active_experts": [
+        22,
+        32,
+        55,
+        86,
+        114,
+        151,
+        201,
+        243
+      ]
+    },
+    "26": {
+      "expert_ids": [
+        [
+          201,
+          112,
+          130,
+          38,
+          211,
+          148,
+          92,
+          47
+        ]
+      ],
+      "active_experts": [
+        38,
+        47,
+        92,
+        112,
+        130,
+        148,
+        201,
+        211
+      ]
+    },
+    "27": {
+      "expert_ids": [
+        [
+          13,
+          58,
+          231,
+          251,
+          93,
+          100,
+          1,
+          171
+        ]
+      ],
+      "active_experts": [
+        1,
+        13,
+        58,
+        93,
+        100,
+        171,
+        231,
+        251
+      ]
+    },
+    "28": {
+      "expert_ids": [
+        [
+          148,
+          158,
+          108,
+          34,
+          159,
+          236,
+          228,
+          115
+        ]
+      ],
+      "active_experts": [
+        34,
+        108,
+        115,
+        148,
+        158,
+        159,
+        228,
+        236
+      ]
+    },
+    "29": {
+      "expert_ids": [
+        [
+          62,
+          139,
+          137,
+          252,
+          162,
+          58,
+          41,
+          17
+        ]
+      ],
+      "active_experts": [
+        17,
+        41,
+        58,
+        62,
+        137,
+        139,
+        162,
+        252
+      ]
+    },
+    "30": {
+      "expert_ids": [
+        [
+          201,
+          172,
+          251,
+          185,
+          9,
+          218,
+          86,
+          209
+        ]
+      ],
+      "active_experts": [
+        9,
+        86,
+        172,
+        185,
+        201,
+        209,
+        218,
+        251
+      ]
+    },
+    "31": {
+      "expert_ids": [
+        [
+          70,
+          216,
+          251,
+          119,
+          167,
+          252,
+          93,
+          20
+        ]
+      ],
+      "active_experts": [
+        20,
+        70,
+        93,
+        119,
+        167,
+        216,
+        251,
+        252
+      ]
+    },
+    "32": {
+      "expert_ids": [
+        [
+          161,
+          101,
+          110,
+          4,
+          151,
+          119,
+          44,
+          246
+        ]
+      ],
+      "active_experts": [
+        4,
+        44,
+        101,
+        110,
+        119,
+        151,
+        161,
+        246
+      ]
+    },
+    "33": {
+      "expert_ids": [
+        [
+          127,
+          103,
+          216,
+          104,
+          85,
+          167,
+          84,
+          49
+        ]
+      ],
+      "active_experts": [
+        49,
+        84,
+        85,
+        103,
+        104,
+        127,
+        167,
+        216
+      ]
+    },
+    "34": {
+      "expert_ids": [
+        [
+          19,
+          88,
+          36,
+          113,
+          110,
+          127,
+          232,
+          25
+        ]
+      ],
+      "active_experts": [
+        19,
+        25,
+        36,
+        88,
+        110,
+        113,
+        127,
+        232
+      ]
+    },
+    "35": {
+      "expert_ids": [
+        [
+          218,
+          230,
+          244,
+          236,
+          128,
+          221,
+          217,
+          183
+        ]
+      ],
+      "active_experts": [
+        128,
+        183,
+        217,
+        218,
+        221,
+        230,
+        236,
+        244
+      ]
+    },
+    "36": {
+      "expert_ids": [
+        [
+          17,
+          173,
+          170,
+          216,
+          222,
+          112,
+          109,
+          40
+        ]
+      ],
+      "active_experts": [
+        17,
+        40,
+        109,
+        112,
+        170,
+        173,
+        216,
+        222
+      ]
+    },
+    "37": {
+      "expert_ids": [
+        [
+          187,
+          217,
+          228,
+          22,
+          158,
+          195,
+          132,
+          113
+        ]
+      ],
+      "active_experts": [
+        22,
+        113,
+        132,
+        158,
+        187,
+        195,
+        217,
+        228
+      ]
+    },
+    "38": {
+      "expert_ids": [
+        [
+          115,
+          26,
+          9,
+          35,
+          93,
+          108,
+          103,
+          136
+        ]
+      ],
+      "active_experts": [
+        9,
+        26,
+        35,
+        93,
+        103,
+        108,
+        115,
+        136
+      ]
+    },
+    "39": {
+      "expert_ids": [
+        [
+          238,
+          151,
+          83,
+          163,
+          244,
+          198,
+          19,
+          213
+        ]
+      ],
+      "active_experts": [
+        19,
+        83,
+        151,
+        163,
+        198,
+        213,
+        238,
+        244
+      ]
+    }
+  },
+  "layers": 40,
+  "routing": "direct",
+  "scope": "Independent expert projections on a synthetic BF16 input. Both arms use the same FP8 codes, scales and routes. Only the untimed check expands weights. Both arms include gate, up, SwiGLU and down. Shared routing includes slot construction. Excludes expert selection, shared experts, weighting, combination and all other model work.",
+  "source_sha256": "802305f0d186948031cc71182172967ef81b8d89db12386dc1ac2474c5d7e040",
+  "timestamp_utc": "2026-12-17T01:37:00.461825+00:00",
+  "order": "alternating AB and BA",
+  "recommendation": "inconclusive",
+  "harness_sha256": "12c304236b79b8385c4c9965de4fe3d79116b4d7603664dcdec53afb818dd169",
+  "guard_sha256": "878c2047d8df643552b5f63696f9de67f32f543ee0753c0a3a7b27eb1acaf8d5",
+  "locks": [
+    "/private/tmp/enginetailor-metal.lock",
+    "~/.cache/enginetailor/metal-measure.lock"
+  ],
+  "failures": 0
+}

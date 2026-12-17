@@ -12,13 +12,15 @@ mod device;
 mod dtype;
 mod error;
 mod launcher;
+mod lossless;
 mod spec;
 mod tensor;
 
 pub use device::{Architecture, Device, Stream};
 pub use dtype::DType;
 pub use error::{Error, Result};
-pub use launcher::{Launch, Launcher, Tensor};
+pub use launcher::{BoundLaunch, ComputeBatch, Launch, Launcher, Tensor};
+pub use lossless::{LosslessBf16, PreparedBf16, SharedBf16};
 pub use spec::{ExactnessClass, KernelSpec, MlxKernelDescriptor, OutputSpec, TemplateArg};
 pub use tensor::row_major_strides;
 

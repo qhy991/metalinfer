@@ -26,6 +26,9 @@ The Qwen-Image MetalPerformancePrimitives BF16 GEMM kernel, its fused epilogue
 variants and the LayerNorm modulation kernels are adapted from EngineTailor (MIT),
 Copyright 2026 Haiyan Qin.
 
+The MPP SwiGLU and Q/K projection kernels adapt EngineTailor's BF16 GEMM
+layout (MIT), Copyright 2026 Haiyan Qin, and use the MLX BF16 rounding sequence.
+
 The metal_qwen3_tts cast boundaries and the SwiGLU GEMV kernels are adapted
 from EngineTailor (MIT), Copyright 2026 Haiyan Qin.
 
@@ -163,7 +166,8 @@ kernel derivations retain the notices in this file.
 The inkling2 Tier-1 decode, verification, and speculative sampling kernels
 (moe_slot_plan_m4, moe_slot_m4_qmv, moe_slot_m4_qmv_swiglu, multirow_gemv_bf16,
 multirow_gemv_qkv3, q8_screen_lm_head, q8_screen_select, xattn_pass1_rows,
-xattn_pass2, sample_gumbel_p1, argmax_p2, sample_topkp_stats,
+xattn_pass2, sample_gumbel_p1, argmax_p2, sample_topkp_stats (including
+the shared row-mass reduction now in topk_mass.h),
 sample_topkp_collect, markov_sample_p1, markov_sample_p2, accept_len, and their
 shared headers under kernels/include/) are extracted via
 tools/extract_apxinf_inkling2.py from ApxInf PR #270 (commit a4a60e53) and
@@ -177,7 +181,7 @@ screen_final, prefill_residual_rms, prefill_residual_out) and the general-lane
 files (f16_gate_swiglu, f16_gemm_bf16 and variants, pad_rows_f16,
 q4_row_decode_f16, q4_transpose_decode_{bf16,f16}, interleaved_qk_norm_rope,
 swiglu_down_m1_packed, swiglu_gate_up_m2, mpp_f16_gemm_bf16 variants, and
-kernels/include/steel_gate_swiglu.h) are byte-identical to ApxInf PR #271
+kernels/include/steel_gate_swiglu.h) were originally extracted from ApxInf PR #271
 head 627cf094's crates/apxinf-mlx/native/ sources and consts. Their Steel and
 SwiGLU epilogue structure derives from Apple MLX 0.32.3/0.32.4
 (Copyright (c) 2023-2024 Apple Inc., MIT License); the EngineTailor
@@ -215,6 +219,12 @@ h3_shaders.metal (vendored in EngineTailor-internal at
 enginetailor/models/minimax_h3/vendor/h3c/h3_shaders.metal).
 Copyright (c) 2026 Salvatore Sanfilippo. MIT License.
 
+The shared h3_adaln.h and h3_quantize.h headers retain the h3-metal
+normalization and dynamic quantization formulas.
+kernels/gpu/h3_qkv_rope_bf16_simd.metal uses the same h3-metal QKV
+and rotary layouts, with a new SIMD reduction and BF16 norm boundaries.
+Copyright (c) 2026 Salvatore Sanfilippo. MIT License.
+
 Additional DiT and quantization kernels extracted/completed on 2026-12-05:
 - kernels/gpu/layer_norm_modulate_4096.metal (completed) and
   kernels/gpu/gated_residual_layer_norm_modulate_4096.metal from EngineTailor
@@ -223,3 +233,57 @@ Additional DiT and quantization kernels extracted/completed on 2026-12-05:
   kernels/gpu/h3_quantize_bf16_int8_rows.metal from h3-metal's h3_shaders.metal
   (Copyright (c) 2026 Salvatore Sanfilippo, MIT; dynamic symmetric INT8 design
   also credits ccv Metal FlashAttention, Copyright (c) 2010 Liu Liu, BSD-3-Clause).
+
+The BF16 and block FP8 projections in kernels/include/expert_gemv.h reuse the
+sigmoid in bf16_math.h. The scalar and four-code E4M3 implementations
+follow the decoder in moe_slot_m4_lut.h under
+the MIT notices for ApxInf and MLX below.
+
+The affine Q4 path in kernels/include/moe_slot_m4.h and the
+moe_affine_q4_swiglu.metal and moe_affine_q4_down.metal projections
+use the group dot and input sum convention of Apple MLX 0.32.5
+quantized.h, Copyright (c) 2023-2024 Apple Inc., MIT License.
+
+The M=4 shared projection implementation (kernels/include/moe_slot_m4.h)
+consolidates the above ApxInf quantized MoE kernels. The paired E2M1 unpack
+and scale handling adapt the bit representation in Apple MLX 0.32.5
+fp_quantized.h, Copyright (c) 2023-2025 Apple Inc., MIT License.
+
+The shared multi-row GEMV implementation (kernels/include/multirow_gemv.h)
+consolidates the above ApxInf row, routed projection, and screen variants.
+It also backs gdn_input_gemv.metal. The reduction structure derives from
+Apple MLX 0.32.4 gemv.h, MIT License.
+
+The MLX mode in kernels/gpu/gdn_decode_step.metal, gated_delta_prefill.metal,
+gdn_prefill_inputs.metal, gdn_output.metal, swiglu_gemv.metal and the shared bf16_math.h
+and gdn_mlx.h helpers
+adapt the numerical conventions of Apple MLX 0.32.5 (logaddexp/log1p) and
+MLX-LM 0.32.2 (gated_delta.py, normalization and packed reduction order).
+Copyright (c) 2023-2025 Apple Inc. MIT License.
+
+The hyper-connection GEMV and normalization kernels in kernels/gpu/hyper_*.metal
+use MLX's GEMV and RMSNorm reduction orders and the shared bf16_math.h helper.
+The selected-logit normalization in kernels/gpu/moe_router_softmax_topk.metal
+follows softmax.h from MLX 0.32.5. The sigmoid and column reduction in
+kernels/gpu/moe_router_sigmoid_topk.metal and moe_combine_shared.metal
+follow the numerical conventions in MLX 0.32.5 unary and reduce_col.h.
+Copyright (c) 2023-2025 Apple Inc.
+MIT License.
+
+The corrected expert ranking and normalization follow the MiniCPM5 MoE
+architecture described in Transformers 5.27.1 modeling_minicpm5_moe.py.
+
+The affine Q4 gate projection in kernels/include/affine_q4.h and
+kernels/gpu/gdn_decode_step.metal adapts the reduction and
+quantization conventions of Apple MLX 0.32.5 quantized.h.
+Copyright (c) 2023-2025 Apple Inc. MIT License.
+
+The tensor layouts in kernels/gpu/qsa_indexer_scores_mpp.metal and
+kernels/gpu/hyper_up_mix_mpp.metal use the BF16 matmul pattern from
+EngineTailor. Copyright 2026 Haiyan Qin. MIT.
+
+The QSA preparation and attention operators in kernels/include/qsa_rope.h,
+kernels/include/qsa_sdpa.h and kernels/gpu/qsa_*sdpa*.metal follow the
+normalization and vector attention conventions of Apple MLX 0.32.5
+(rms_norm.h and sdpa_vector.h). Copyright (c) 2023-2025 Apple Inc.
+MIT License.

@@ -272,6 +272,53 @@ class TestMetalInferOps(unittest.TestCase):
         self.assertEqual(int(a.item()), 3)
 
 
+    def test_topkp_sparse_dense_and_small_vocab(self):
+        self.assertEqual(mi.sample_topkp(mx.array([0., 3., 1.]), 10, top_k=1), [1])
+        self.assertEqual(mi.sample_topkp(mx.array([-mx.inf, -mx.inf]), 10, top_p=0.9), [0])
+        # Equal scores straddle the top-k boundary. Lower token IDs win ties.
+        rows = [[1., 2., 3.] + [-100.] * 1021, [0.] * 1024, [0.] + [-14.1] * 1023]
+        logits = mx.array(rows).T
+        mx.eval(logits)
+        for k, p in ((7, 0.9), (None, 0.9999), (1, 1.0), (7, 1.0)):
+            expected = []
+            for r, row in enumerate(rows):
+                ids = sorted(range(len(row)), key=lambda i: -row[i])
+                total = math.fsum(math.exp(v) for v in row)
+                eligible = []
+                mass = 0.0
+                for i in ids[:k]:
+                    eligible.append(i)
+                    mass += math.exp(row[i])
+                    if mass >= p * total:
+                        break
+                expected.append(max(eligible, key=lambda i: row[i] + mi.gumbel_noise_f32(42, 11 + r, i)))
+            self.assertEqual(mi.sample_topkp(logits.T, seed=42, base_pos=11, top_k=k, top_p=p), expected)
+
+    def test_low_precision_inputs_match_explicit_promotion(self):
+        mx.random.seed(312)
+        x = mx.random.normal((1, 9, 64)).astype(mx.bfloat16)
+        for dtype in (mx.float16, mx.bfloat16):
+            w = mx.random.normal((64, 3)).astype(dtype)
+            logits = mx.random.normal((3, 4097)).astype(dtype)
+            self.assertTrue(mx.array_equal(
+                mi.causal_depthwise_conv(x, w), mi.causal_depthwise_conv(x, w.astype(mx.float32))
+            ).item())
+            self.assertTrue(mx.array_equal(
+                mi.sample_gumbel(logits, 42), mi.sample_gumbel(logits.astype(mx.float32), 42)
+            ).item())
+
+    def test_invalid_sampling_and_cache_metadata(self):
+        x = mx.ones((2, 3))
+        for kwargs in ({"temperature": 0}, {"top_k": 0}, {"top_p": 1.2}):
+            with self.assertRaises(ValueError):
+                mi.sample_topkp(x, 42, **kwargs)
+        q = mx.ones((1, 2, 32))
+        cache = mx.ones((1, 16, 1, 32))
+        with self.assertRaisesRegex(ValueError, "block_tables"):
+            mi.paged_attention_decode(q, cache, cache, mx.array([0]), mx.array([1]))
+        with self.assertRaisesRegex(ValueError, "context_lens"):
+            mi.paged_attention_decode(q, cache, cache, mx.array([[0]]), mx.array([1, 2]))
+
     def test_causal_depthwise_conv_parity(self) -> None:
         mx.random.seed(101)
         length, channels, k = 32, 128, 4

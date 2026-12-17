@@ -1,14 +1,24 @@
+// 512 threads per value head. The MLX variant selects Q/K precision
+// and output activation. Standalone hybrid-MoE keeps its sigmoid gate.
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint hv = threadgroup_position_in_grid.z;
     const uint hk = hv / uint(HV / HK);
 
-    threadgroup T tq[DK];
-    threadgroup T tk[DK];
+#ifdef MI_GDN_MLX
+    using Key = QK;
+#else
+    using Key = T;
+#endif
+    threadgroup Key tq[DK];
+    threadgroup Key tk[DK];
     threadgroup T tv[DV];
     threadgroup T ty[DV];
     threadgroup float tg_g[1];
     threadgroup T tg_beta[1];
+#ifdef MI_GDN_BF16_GATES
+    threadgroup float2 gate_parts[8];
+#endif
 
     // Stage 1: conv1d + SiLU + L2 Q/K norm + q_scale + conv state shift + beta + g.
     if (sg < 3) {
@@ -20,8 +30,12 @@
                                    : 2 * uint(HK) * uint(DK) + head * uint(DV));
         const bool write_conv = !(is_q || is_k) || (hv % uint(HV / HK)) == 0;
 
-        T activated[4];
+        Key activated[4];
+#ifdef MI_GDN_MLX
+        float l2acc = 0.0f;
+#else
         T l2acc = T(0);
+#endif
         for (uint i = 0; i < 4; ++i) {
             uint channel = channel_base + lane * 4 + i;
             float acc = 0.0f;
@@ -31,11 +45,19 @@
             }
             acc += float(qkv[channel]) * float(conv_w[channel * 4 + 3]);
             const T conv = T(acc);
-            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(conv)));
+#ifdef MI_GDN_MLX
+            const T act = conv * mi_bf16_sigmoid(conv);
+#else
+            const auto sy = 1 / (1 + T(metal::precise::exp(metal::abs(float(conv)))));
             const T act = conv * T((conv < T(0)) ? sy : 1 - sy);
-            activated[i] = act;
+#endif
+            activated[i] = Key(act);
+#ifdef MI_GDN_MLX
+            l2acc += float(act) * float(act);
+#else
             const T sqv = T(float(act) * float(act));
             l2acc = T(float(l2acc) + float(sqv));
+#endif
             if (write_conv) {
                 conv_out[channel] = conv_state[uint(C) + channel];
                 conv_out[uint(C) + channel] = conv_state[2 * uint(C) + channel];
@@ -44,6 +66,13 @@
         }
 
         if (is_q || is_k) {
+#ifdef MI_GDN_MLX
+            mi_gdn_normalize(activated, l2acc, is_q);
+            for (uint i = 0; i < 4; ++i) {
+                if (is_q) tq[lane * 4 + i] = activated[i];
+                else tk[lane * 4 + i] = activated[i];
+            }
+#else
             float tv_sum = apxinf_gdn_l2_row_sum(l2acc);
             const T eps_l2 = T(float(T(tv_sum)) + float(T(1e-6f)));
             const T inv = T(metal::precise::rsqrt(float(eps_l2)));
@@ -55,21 +84,68 @@
                     tk[lane * 4 + i] = l2;
                 }
             }
+#endif
         } else {
             for (uint i = 0; i < 4; ++i) {
-                tv[lane * 4 + i] = activated[i];
+                tv[lane * 4 + i] = T(activated[i]);
             }
         }
+#if defined(MI_GDN_BF16_GATES)
+    } else if (sg < 11) {
+        // Use the idle groups beside the convolution. Match the eight
+        // split-K partials and reduction tree of the two small MLX GEMVs.
+        const uint part = sg - 3;
+        float2 partial = 0.0f;
+        for (uint col = (part * 32 + lane) * 4; col < IN; col += 1024) {
+            for (uint i = 0; i < 4; ++i) {
+                const uint index = hv * IN + col + i;
+                partial += float2(a_in[index], b_in[index]) * float(gate_x[col + i]);
+            }
+        }
+        for (ushort d = 16; d; d >>= 1) partial += simd_shuffle_down(partial, d);
+        if (lane == 0) gate_parts[part] = partial;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane == 0) {
+        float2 pair = gate_parts[0];
+        for (uint part = 1; part < 8; ++part) pair += gate_parts[part];
+        tg_beta[0] = mi_bf16_sigmoid(bfloat(pair.y));
+        tg_g[0] = mi_gdn_decay<QK>(bfloat(pair.x), dt_bias[hv], float(A_log[hv]));
+#elif defined(MI_GDN_Q4_GATES)
+    } else if (sg == 3 || sg == 4) {
+        // Each affine projection owns a single SIMD group per value head.
+        const bool is_a = sg == 3;
+        const device uint* w = is_a ? a_in : b_in;
+        const device bfloat* scales = is_a ? a_scale : b_scale;
+        const device bfloat* biases = is_a ? a_bias : b_bias;
+        float partial = 0.0f;
+        for (uint col = lane * 16; col < IN; col += 512) {
+            const MIAffineVector vec(gate_x + col);
+            const uint offset = hv * IN + col;
+            partial += vec.project(w + offset / 8, scales[offset / 64], biases[offset / 64]);
+        }
+        const bfloat value = bfloat(simd_sum(partial));
+        if (lane == 0) {
+            if (is_a) tg_g[0] = mi_gdn_decay<QK>(value, dt_bias[hv], float(A_log[hv]));
+            else tg_beta[0] = mi_bf16_sigmoid(value);
+        }
+#else
     } else if (sg == 3 && lane == 0) {
         const uint head = hv;
+#ifdef MI_GDN_MLX
+        tg_beta[0] = mi_bf16_sigmoid(b_in[head]);
+        tg_g[0] = mi_gdn_decay<QK>(a_in[head], dt_bias[head], float(A_log[head]));
+#else
         const T bv = b_in[head];
-        const auto by = 1 / (1 + metal::precise::exp(metal::abs(bv)));
+        const auto by = 1 / (1 + T(metal::precise::exp(metal::abs(float(bv)))));
         tg_beta[0] = T((bv < T(0)) ? by : 1 - by);
 
         const T apd = T(float(a_in[head]) + float(dt_bias[head]));
         const T sp = apxinf_gdn_softplus(apd);
         float ea = metal::precise::exp(float(A_log[head]));
         tg_g[0] = metal::precise::exp(-(ea * float(sp)));
+#endif
+#endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -106,7 +182,11 @@
                 s[i] = s[i] * decay;
                 kv += s[i] * k_lane[i];
             }
+#ifdef MI_GDN_MLX
+            kv = mi_gdn_sum(kv);
+#else
             kv = simd_sum(kv);
+#endif
             float4 value = float4(tv[dv], tv[dv + 1], tv[dv + 2], tv[dv + 3]);
             float4 delta = (value - kv) * beta_v;
             float4 out_v = 0.0f;
@@ -115,7 +195,11 @@
                 s[i] = s[i] + k_lane[i] * delta;
                 out_v += s[i] * q_lane[i];
             }
+#ifdef MI_GDN_MLX
+            out_v = mi_gdn_sum(out_v);
+#else
             out_v = simd_sum(out_v);
+#endif
             if (lane == 0) {
                 ty[dv]     = T(out_v.x);
                 ty[dv + 1] = T(out_v.y);
@@ -134,9 +218,12 @@
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Stage 3: RMSNorm + FP32 sigmoid(z) gate.
+    // Stage 3: RMSNorm and output gate.
     if (sg == 0) {
         uint base = hv * uint(DV) + lane * 4;
+#ifdef MI_GDN_MLX
+        mi_gdn_output<W>(ty + lane * 4, z + base, norm_w + lane * 4, params_f[0], SIGMOID, out + base);
+#else
         float xs[4];
         float sumsq = 0.0f;
         for (uint i = 0; i < 4; ++i) {
@@ -146,10 +233,11 @@
         sumsq = simd_sum(sumsq);
         float inv = metal::precise::rsqrt(sumsq / float(DV) + float(eps));
         for (uint i = 0; i < 4; ++i) {
-            const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
             float zv = float(z[base + i]);
             float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(zv)));
             float sig = zv < 0.0f ? sy : 1.0f - sy;
+            const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
             out[base + i] = T(float(normed) * sig);
         }
+#endif
     }

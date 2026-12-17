@@ -26,6 +26,7 @@ dependencies = []
 
 [project.optional-dependencies]
 mlx = ["mlx>=0.26.0"]
+mlx-lm = ["mlx==0.32.5", "mlx-lm==0.32.2; python_version >= '3.11'"]
 torch = ["torch>=2.6.0"]
 all = ["mlx>=0.26.0", "torch>=2.6.0"]
 
@@ -37,6 +38,7 @@ Homepage = "https://github.com/qhy991/metalinfer"
 Repository = "https://github.com/qhy991/metalinfer"
 
 [project.scripts]
+metalinfer = "metalinfer.__main__:main"
 metalinfer-bench-py = "metalinfer.bench:main"
 metalinfer-bench-torch = "metalinfer.bench_torch:main"
 

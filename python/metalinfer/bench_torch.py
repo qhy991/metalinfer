@@ -15,109 +15,19 @@ Follows the measurement contract in `doc/measure.md`:
 
 from __future__ import annotations
 
-import argparse
-import contextlib
-import fcntl
-import json
-import math
-import platform
-import statistics
-import time
-from pathlib import Path
-from typing import Callable, Iterator
+from functools import partial
+from typing import Callable
 
 import torch
 import torch.nn.functional as F
 
-import metalinfer.device as mi_dev
 import metalinfer.torch as mit
+from ._measurement import benchmark_main, paired_abba
 
 
-def _paired_abba_torch(
-    name: str,
-    shape: str,
-    candidate_desc: str,
-    baseline_desc: str,
-    candidate_fn: Callable[[], object],
-    baseline_fn: Callable[[], object],
-    parity_fn: Callable[[], str],
-    *,
-    blocks: int = 40,
-    inner: int = 16,
-    warmup: int = 6,
-) -> dict:
-    # 1. Warmup & compile both arms
-    for _ in range(warmup):
-        candidate_fn()
-        baseline_fn()
-    torch.mps.synchronize()
-
-    # 2. Mandatory correctness gate before timing
-    parity_msg = parity_fn()
-    torch.mps.synchronize()
-
-    # 3. Alternating AB / BA timed blocks with explicit MPS sync boundary
-    cand_us: list[float] = []
-    base_us: list[float] = []
-    for blk in range(blocks):
-        arms = (True, False) if (blk % 2 == 0) else (False, True)
-        for is_cand in arms:
-            fn = candidate_fn if is_cand else baseline_fn
-            torch.mps.synchronize()
-            t0 = time.perf_counter()
-            for _ in range(inner):
-                fn()
-            torch.mps.synchronize()
-            t1 = time.perf_counter()
-            per_launch_us = (t1 - t0) * 1e6 / inner
-            if is_cand:
-                cand_us.append(per_launch_us)
-            else:
-                base_us.append(per_launch_us)
-
-    def _stats(xs: list[float]) -> dict[str, float]:
-        return {
-            "mean_us": round(statistics.mean(xs), 3),
-            "median_us": round(statistics.median(xs), 3),
-            "stdev_us": round(statistics.stdev(xs), 3),
-            "min_us": round(min(xs), 3),
-            "max_us": round(max(xs), 3),
-        }
-
-    sc, sb = _stats(cand_us), _stats(base_us)
-    diffs = [a - b for a, b in zip(cand_us, base_us)]
-    wins = sum(1 for a, b in zip(cand_us, base_us) if a < b)
-    sd = statistics.stdev(diffs)
-    t_stat = -statistics.mean(diffs) / (sd / math.sqrt(len(diffs))) if sd > 0 else float("inf")
-    mean_delta_pct = (sc["mean_us"] - sb["mean_us"]) / sb["mean_us"] * 100.0
-    median_delta_pct = (sc["median_us"] - sb["median_us"]) / sb["median_us"] * 100.0
-
-    return {
-        "kernel": name,
-        "backend": "torch_mps",
-        "device": mi_dev.device_name(),
-        "architecture": mi_dev.architecture(),
-        "os": f"{platform.system()} {platform.mac_ver()[0]}",
-        "torch_version": torch.__version__,
-        "boundary": (
-            f"Host wall time around torch.mps.synchronize() over {inner} queued launches, "
-            f"amortized per launch (us); warmup excluded"
-        ),
-        "shape": shape,
-        "candidate": candidate_desc,
-        "baseline": baseline_desc,
-        "parity": parity_msg,
-        "blocks": blocks,
-        "inner_repeats": inner,
-        "candidate_stats": sc,
-        "baseline_stats": sb,
-        "wins": wins,
-        "mean_delta_pct": round(mean_delta_pct, 2),
-        "median_delta_pct": round(median_delta_pct, 2),
-        "paired_t": round(t_stat, 2),
-        "candidate_us": [round(x, 4) for x in cand_us],
-        "baseline_us": [round(x, 4) for x in base_us],
-    }
+_paired_abba_torch = partial(
+    paired_abba, backend="torch_mps", version=torch.__version__, evaluate=torch.mps.synchronize,
+)
 
 
 def bench_paged_kv_write(blocks: int) -> dict:
@@ -488,92 +398,8 @@ BENCHMARKS: dict[str, Callable[[int], dict]] = {
 }
 
 
-@contextlib.contextmanager
-def _exclusive_lock(lock_path: Path | None) -> Iterator[None]:
-    if lock_path is None:
-        yield
-        return
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a+") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
-
-def _render_md(r: dict) -> str:
-    sc, sb = r["candidate_stats"], r["baseline_stats"]
-    speedup = sb["median_us"] / sc["median_us"] if sc["median_us"] > 0 else 0.0
-    return "\n".join(
-        [
-            f"# {r['kernel']} paired receipt",
-            "",
-            f"{r['candidate']} against {r['baseline']}.",
-            "",
-            f"- Device: `{r['architecture']}` ({r['device']}), {r['os']}, PyTorch `{r['torch_version']}` (MPS)",
-            f"- Shape: `{r['shape']}`",
-            f"- Boundary: {r['boundary']}",
-            f"- Blocks: {r['blocks']}, alternating AB and BA order",
-            f"- Parity: {r['parity']}",
-            "",
-            f"Raw samples: `evidence/receipts/{r['kernel']}.json`.",
-            "",
-            "## Result",
-            "",
-            "| arm | mean (us) | median (us) | stdev (us) | min (us) | max (us) |",
-            "| --- | ---: | ---: | ---: | ---: | ---: |",
-            f"| candidate (`metalinfer.torch`) | {sc['mean_us']:.2f} | {sc['median_us']:.2f} | {sc['stdev_us']:.2f} | {sc['min_us']:.2f} | {sc['max_us']:.2f} |",
-            f"| baseline (PyTorch MPS stock) | {sb['mean_us']:.2f} | {sb['median_us']:.2f} | {sb['stdev_us']:.2f} | {sb['min_us']:.2f} | {sb['max_us']:.2f} |",
-            "",
-            f"Candidate wins `{r['wins']}/{r['blocks']}` paired blocks. "
-            f"Mean delta is `{r['mean_delta_pct']:+.2f}%`. "
-            f"Median delta is `{r['median_delta_pct']:+.2f}%` (`{speedup:.2f}x`). "
-            f"Paired `t` is `{r['paired_t']:.2f}` on {r['blocks'] - 1} degrees of freedom.",
-            "",
-        ]
-    )
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Paired ABBA benchmarks: MetalInfer vs stock PyTorch MPS")
-    parser.add_argument(
-        "--op",
-        default="all",
-        choices=["all", *BENCHMARKS.keys()],
-        help="Benchmark to run (default: all)",
-    )
-    parser.add_argument("--blocks", type=int, default=40, help="Paired AB/BA blocks (default: 40)")
-    parser.add_argument("--save-dir", type=Path, default=None, help="Directory to write JSON/MD receipts")
-    parser.add_argument(
-        "--lock",
-        type=Path,
-        default=None,
-        help="Optional POSIX lock file to acquire exclusively before timing",
-    )
-    args = parser.parse_args()
-
-    names = list(BENCHMARKS.keys()) if args.op == "all" else [args.op]
-    with _exclusive_lock(args.lock):
-        print(f"MetalInfer vs PyTorch MPS {torch.__version__} on {mi_dev.device_name()} ({mi_dev.architecture()})")
-        print("-" * 92)
-        for name in names:
-            res = BENCHMARKS[name](args.blocks)
-            sc, sb = res["candidate_stats"], res["baseline_stats"]
-            speedup = sb["median_us"] / sc["median_us"] if sc["median_us"] > 0 else 0.0
-            print(
-                f"{res['kernel']:40s} cand={sc['median_us']:7.2f}us  mps={sb['median_us']:7.2f}us  "
-                f"med={res['median_delta_pct']:+6.2f}% ({speedup:.2f}x)  wins={res['wins']}/{res['blocks']}"
-            )
-            if args.save_dir is not None:
-                args.save_dir.mkdir(parents=True, exist_ok=True)
-                (args.save_dir / f"{res['kernel']}.json").write_text(
-                    json.dumps(res, indent=2) + "\n", encoding="utf-8"
-                )
-                (args.save_dir / f"{res['kernel']}.md").write_text(
-                    _render_md(res), encoding="utf-8"
-                )
-    return 0
+    return benchmark_main(BENCHMARKS, f"PyTorch MPS {torch.__version__}")
 
 
 if __name__ == "__main__":

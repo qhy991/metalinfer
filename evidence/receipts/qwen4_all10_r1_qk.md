@@ -1,0 +1,22 @@
+# qwen4_all10_r1_qk paired receipt
+
+compiled MetalInfer qk against compiled MLX primitives.
+
+- Apple M5 Ultra (`applegpu_g17d`), Darwin 27.2.1, MLX `0.32.5`
+- Shape `10 independent layers, R=1, input width=2048, BF16, Q/K RMSNorm, 64-channel partial RoPE and contiguous head-major outputs, excluding projections`
+- Host wall time including dispatch, temporary allocations and mx.eval over 3 queued calls, amortized per call (us). Compilation and warmup excluded.
+- 40 pairs, alternating AB and BA order
+- All outputs equal stock MLX elementwise
+
+[Raw paired samples](qwen4_all10_r1_qk.json) · source SHA-256 `f447c8c49d8e5d71b1ae50f78e49f02432ac6b66699f6e7e8e4fb9be7400996c`.
+
+| Arm | Mean (µs) | Median (µs) | Std dev (µs) | Min (µs) | Max (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Candidate | 107.46 | 106.55 | 5.44 | 98.07 | 127.36 |
+| Baseline | 603.85 | 603.40 | 17.65 | 574.62 | 650.24 |
+
+Candidate wins `40/40` pairs. Median change `-82.34%`. Recommendation `candidate`.
+
+One sweep of Q/K RMSNorm, 64-channel partial RoPE and contiguous head-major outputs, excluding projections. The same synthetic input is used at each layer.
+
+The JSON includes the harness and checkpoint digests.

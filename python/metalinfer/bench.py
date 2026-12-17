@@ -15,102 +15,17 @@ Follows the measurement contract in `doc/measure.md`:
 
 from __future__ import annotations
 
-import argparse
-import contextlib
-import fcntl
-import json
+from functools import partial
+from typing import Callable
 import math
-import platform
-import statistics
-import time
-from pathlib import Path
-from typing import Callable, Iterator
 
 import mlx.core as mx
 
 import metalinfer as mi
+from ._measurement import benchmark_main, paired_abba
 
 
-def _paired_abba(
-    name: str,
-    shape: str,
-    candidate_desc: str,
-    baseline_desc: str,
-    candidate_fn: Callable[[], object],
-    baseline_fn: Callable[[], object],
-    parity_fn: Callable[[], str],
-    *,
-    blocks: int = 40,
-    inner: int = 16,
-    warmup: int = 6,
-) -> dict:
-    # 1. Warmup & compile both arms
-    for _ in range(warmup):
-        c = candidate_fn()
-        b = baseline_fn()
-        mx.eval(c)
-        mx.eval(b)
-
-    # 2. Mandatory correctness gate before timing
-    parity_msg = parity_fn()
-
-    # 3. Alternating AB / BA timed blocks (batched `inner` ops per mx.eval to
-    #    amortize Python dispatch overhead while keeping identical boundary)
-    cand_us: list[float] = []
-    base_us: list[float] = []
-    for blk in range(blocks):
-        arms = (True, False) if (blk % 2 == 0) else (False, True)
-        for is_cand in arms:
-            fn = candidate_fn if is_cand else baseline_fn
-            t0 = time.perf_counter()
-            outs = [fn() for _ in range(inner)]
-            mx.eval(*outs)
-            t1 = time.perf_counter()
-            per_launch_us = (t1 - t0) * 1e6 / inner
-            if is_cand:
-                cand_us.append(per_launch_us)
-            else:
-                base_us.append(per_launch_us)
-
-    def _stats(xs: list[float]) -> dict[str, float]:
-        return {
-            "mean_us": round(statistics.mean(xs), 3),
-            "median_us": round(statistics.median(xs), 3),
-            "stdev_us": round(statistics.stdev(xs), 3),
-            "min_us": round(min(xs), 3),
-            "max_us": round(max(xs), 3),
-        }
-
-    sc, sb = _stats(cand_us), _stats(base_us)
-    diffs = [a - b for a, b in zip(cand_us, base_us)]
-    wins = sum(1 for a, b in zip(cand_us, base_us) if a < b)
-    sd = statistics.stdev(diffs)
-    t_stat = -statistics.mean(diffs) / (sd / math.sqrt(len(diffs))) if sd > 0 else float("inf")
-    mean_delta_pct = (sc["mean_us"] - sb["mean_us"]) / sb["mean_us"] * 100.0
-    median_delta_pct = (sc["median_us"] - sb["median_us"]) / sb["median_us"] * 100.0
-
-    return {
-        "kernel": name,
-        "device": mi.device_name(),
-        "architecture": mi.architecture(),
-        "os": f"{platform.system()} {platform.mac_ver()[0]}",
-        "mlx_version": mx.__version__,
-        "boundary": f"Host wall time around mx.eval of {inner} queued launches, amortized per launch (us); warmup excluded",
-        "shape": shape,
-        "candidate": candidate_desc,
-        "baseline": baseline_desc,
-        "parity": parity_msg,
-        "blocks": blocks,
-        "inner_repeats": inner,
-        "candidate_stats": sc,
-        "baseline_stats": sb,
-        "wins": wins,
-        "mean_delta_pct": round(mean_delta_pct, 2),
-        "median_delta_pct": round(median_delta_pct, 2),
-        "paired_t": round(t_stat, 2),
-        "candidate_us": [round(x, 4) for x in cand_us],
-        "baseline_us": [round(x, 4) for x in base_us],
-    }
+_paired_abba = partial(paired_abba, backend="mlx", version=mx.__version__, evaluate=mx.eval)
 
 
 def bench_packed_residual_rmsnorm(blocks: int) -> dict:
@@ -324,63 +239,14 @@ def bench_sample_topkp_sparse(blocks: int) -> dict:
         assert toks == cand(), "non-deterministic sample_topkp"
         return f"R={rows}, V={vocab}, T={temp}, top_p={top_p}, deterministic exact sparse nucleus"
 
-    # sample_topkp already synchronizes internally, so run inner=1 directly.
-    for _ in range(4):
-        cand()
-        mx.eval(base())
-    parity_msg = parity()
-    cand_us: list[float] = []
-    base_us: list[float] = []
-    for blk in range(blocks):
-        arms = (True, False) if (blk % 2 == 0) else (False, True)
-        for is_cand in arms:
-            t0 = time.perf_counter()
-            if is_cand:
-                cand()
-            else:
-                out = base()
-                mx.eval(out)
-                _ = out.tolist()
-            t1 = time.perf_counter()
-            us = (t1 - t0) * 1e6
-            (cand_us if is_cand else base_us).append(us)
-
-    def _stats(xs: list[float]) -> dict[str, float]:
-        return {
-            "mean_us": round(statistics.mean(xs), 3),
-            "median_us": round(statistics.median(xs), 3),
-            "stdev_us": round(statistics.stdev(xs), 3),
-            "min_us": round(min(xs), 3),
-            "max_us": round(max(xs), 3),
-        }
-
-    sc, sb = _stats(cand_us), _stats(base_us)
-    diffs = [a - b for a, b in zip(cand_us, base_us)]
-    wins = sum(1 for a, b in zip(cand_us, base_us) if a < b)
-    sd = statistics.stdev(diffs)
-    t_stat = -statistics.mean(diffs) / (sd / math.sqrt(len(diffs))) if sd > 0 else float("inf")
-    return {
-        "kernel": "sample_topkp_vs_mlx",
-        "device": mi.device_name(),
-        "architecture": mi.architecture(),
-        "os": f"{platform.system()} {platform.mac_ver()[0]}",
-        "mlx_version": mx.__version__,
-        "boundary": "End-to-end sampling wall time per call returning host token IDs (us); warmup excluded",
-        "shape": f"R={rows}, V={vocab}, T={temp}, top_p={top_p}, F32",
-        "candidate": "metalinfer.sample_topkp (2-pass GPU sparse compaction + exact SplitMix64 Gumbel-Max)",
-        "baseline": "MLX stock (full-vocab argsort + softmax + cumsum + categorical)",
-        "parity": parity_msg,
-        "blocks": blocks,
-        "inner_repeats": 1,
-        "candidate_stats": sc,
-        "baseline_stats": sb,
-        "wins": wins,
-        "mean_delta_pct": round((sc["mean_us"] - sb["mean_us"]) / sb["mean_us"] * 100.0, 2),
-        "median_delta_pct": round((sc["median_us"] - sb["median_us"]) / sb["median_us"] * 100.0, 2),
-        "paired_t": round(t_stat, 2),
-        "candidate_us": [round(x, 4) for x in cand_us],
-        "baseline_us": [round(x, 4) for x in base_us],
-    }
+    return _paired_abba(
+        name="sample_topkp_vs_mlx",
+        shape=f"R={rows}, V={vocab}, T={temp}, top_p={top_p}, F32",
+        candidate_desc="metalinfer.sample_topkp (2-pass GPU sparse compaction + exact SplitMix64 Gumbel-Max)",
+        baseline_desc="MLX stock (full-vocab argsort + softmax + cumsum + categorical)",
+        candidate_fn=cand, baseline_fn=lambda: base().tolist(), parity_fn=parity,
+        blocks=blocks, inner=1, warmup=4, host_results=True,
+    )
 
 
 def bench_sample_gumbel(blocks: int) -> dict:
@@ -1023,10 +889,14 @@ def bench_h3_gate_adaln_quantize_int8(blocks: int) -> dict:
     )
 
 
-def bench_paged_attention_decode(blocks: int) -> dict:
+def bench_paged_attention_decode(
+    blocks: int, *, case: tuple[int, ...] | None = None, single: bool = False,
+) -> dict:
+    """Time already resident pages against stock gathered SDPA or a single dispatch."""
     mx.random.seed(29)
-    bsz, hq, hkv, d, blk_sz, max_blks = 4, 32, 4, 128, 16, 128
-    ctx = max_blks * blk_sz  # 2048 tokens per sequence
+    bsz, hq, hkv, d, ctx, splits = case or (4, 32, 4, 128, 2048, 1)
+    blk_sz = 16
+    max_blks = ctx // blk_sz
     num_phys = bsz * max_blks + 64
     scale = d ** -0.5
 
@@ -1034,45 +904,56 @@ def bench_paged_attention_decode(blocks: int) -> dict:
     k_cache = mx.random.normal((num_phys, blk_sz, hkv, d), dtype=mx.bfloat16) * 0.2
     v_cache = mx.random.normal((num_phys, blk_sz, hkv, d), dtype=mx.bfloat16) * 0.2
     # Deterministic non-contiguous block table across the physical pool
-    perm = [(i * 37 + 13) % num_phys for i in range(bsz * max_blks)]
+    stride = 37 if num_phys % 37 else 1
+    perm = [(i * stride + 13) % num_phys for i in range(bsz * max_blks)]
     block_table = mx.array(perm, dtype=mx.int32).reshape(bsz, max_blks)
-    context_lens = mx.array([ctx, ctx - 37, ctx - 113, ctx - 5], dtype=mx.int32)
+    offsets = (0, 37, 113, 5)
+    lengths = [max(1, ctx - offsets[i % 4]) for i in range(bsz)]
+    context_lens = mx.array(lengths, dtype=mx.int32)
     pos = mx.arange(ctx, dtype=mx.int32)[None, None, None, :]
     valid_mask = pos < context_lens[:, None, None, None]
     mx.eval(q, k_cache, v_cache, block_table, context_lens, valid_mask)
 
-    def cand():
+    def cand(parts=splits):
         return mi.paged_attention_decode(
-            q, k_cache, v_cache, block_table, context_lens, scale=scale
+            q, k_cache, v_cache, block_table, context_lens, scale=scale, splits=parts
         )
 
-    def base():
+    def stock():
         # Strongest stock MLX baseline: gather paged blocks into contiguous KV + mx.fast.sdpa (native GQA)
         kg = k_cache[block_table].reshape(bsz, ctx, hkv, d).transpose(0, 2, 1, 3)
         vg = v_cache[block_table].reshape(bsz, ctx, hkv, d).transpose(0, 2, 1, 3)
         return mx.fast.scaled_dot_product_attention(
-            q[:, :, None, :], kg, vg, scale=scale, mask=valid_mask
+            q[:, :, None, :], kg, vg, scale=scale, mask=valid_mask if bsz > 1 else None
         ).squeeze(2)
 
     def parity() -> str:
-        c = cand()
-        b = base()
-        mx.eval(c, b)
-        diff = mx.max(mx.abs(c.astype(mx.float32) - b.astype(mx.float32))).item()
-        assert diff <= 2e-2, f"paged_attention_decode parity failed: max_abs={diff}"
-        return f"PASS (max_abs={diff:.6f})"
+        ref = stock().astype(mx.float32)
+        diffs = [mx.max(mx.abs(cand(p).astype(mx.float32) - ref)).item()
+                 for p in dict.fromkeys((splits, 1))]
+        if not all(diff <= 2e-2 for diff in diffs):
+            raise ValueError(f"paged_attention_decode parity failed: max_abs={diffs}")
+        return f"PASS vs gathered MLX SDPA (max_abs={max(diffs):.6f})"
 
-    return _paired_abba(
-        name="paged_attention_decode_vs_mlx",
-        shape=f"B={bsz}, Hq={hq}, Hkv={hkv}, D={d}, block_size={blk_sz}, ctx={ctx}, BF16",
-        candidate_desc="metalinfer.paged_attention_decode (zero-copy direct block-table online-softmax GQA)",
-        baseline_desc="MLX stock (block_table KV gather + transpose + mx.fast.scaled_dot_product_attention)",
+    baseline = (lambda: cand(1)) if single else stock
+    name = "paged_attention_decode_vs_mlx"
+    if case:
+        name = f"paged_b{bsz}_h{hq}_kv{hkv}_d{d}_l{ctx}_s{splits}_vs_{'single' if single else 'stock'}"
+    result = _paired_abba(
+        name=name,
+        shape=f"B={bsz}, Hq={hq}, Hkv={hkv}, D={d}, block_size={blk_sz}, lengths={lengths}, BF16",
+        candidate_desc=f"metalinfer.paged_attention_decode (splits={splits})",
+        baseline_desc=("metalinfer.paged_attention_decode (splits=1)" if single else
+                       "MLX stock (block-table KV gather + transpose + mx.fast.scaled_dot_product_attention)"),
         candidate_fn=cand,
-        baseline_fn=base,
+        baseline_fn=baseline,
         parity_fn=parity,
         blocks=blocks,
         inner=12,
     )
+    result["scratch_bytes"] = 4 * bsz * hq * splits * (d + 2) if splits > 1 else 0
+    return result
+
 
 BENCHMARKS: dict[str, Callable[[int], dict]] = {
     "packed_residual_rmsnorm": bench_packed_residual_rmsnorm,
@@ -1099,92 +980,8 @@ BENCHMARKS: dict[str, Callable[[int], dict]] = {
 }
 
 
-@contextlib.contextmanager
-def _exclusive_lock(lock_path: Path | None) -> Iterator[None]:
-    if lock_path is None:
-        yield
-        return
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a+") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
-
-def _render_md(r: dict) -> str:
-    sc, sb = r["candidate_stats"], r["baseline_stats"]
-    speedup = sb["median_us"] / sc["median_us"] if sc["median_us"] > 0 else 0.0
-    return "\n".join(
-        [
-            f"# {r['kernel']} paired receipt",
-            "",
-            f"{r['candidate']} against {r['baseline']}.",
-            "",
-            f"- Device: `{r['architecture']}` ({r['device']}), {r['os']}, MLX `{r['mlx_version']}`",
-            f"- Shape: `{r['shape']}`",
-            f"- Boundary: {r['boundary']}",
-            f"- Blocks: {r['blocks']}, alternating AB and BA order",
-            f"- Parity: {r['parity']}",
-            "",
-            f"Raw samples: `evidence/receipts/{r['kernel']}.json`.",
-            "",
-            "## Result",
-            "",
-            "| arm | mean (us) | median (us) | stdev (us) | min (us) | max (us) |",
-            "| --- | ---: | ---: | ---: | ---: | ---: |",
-            f"| candidate (`metalinfer`) | {sc['mean_us']:.2f} | {sc['median_us']:.2f} | {sc['stdev_us']:.2f} | {sc['min_us']:.2f} | {sc['max_us']:.2f} |",
-            f"| baseline (MLX stock) | {sb['mean_us']:.2f} | {sb['median_us']:.2f} | {sb['stdev_us']:.2f} | {sb['min_us']:.2f} | {sb['max_us']:.2f} |",
-            "",
-            f"Candidate wins `{r['wins']}/{r['blocks']}` paired blocks. "
-            f"Mean delta is `{r['mean_delta_pct']:+.2f}%`. "
-            f"Median delta is `{r['median_delta_pct']:+.2f}%` (`{speedup:.2f}x`). "
-            f"Paired `t` is `{r['paired_t']:.2f}` on {r['blocks'] - 1} degrees of freedom.",
-            "",
-        ]
-    )
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Paired ABBA benchmarks: MetalInfer vs stock MLX")
-    parser.add_argument(
-        "--op",
-        default="all",
-        choices=["all", *BENCHMARKS.keys()],
-        help="Benchmark to run (default: all)",
-    )
-    parser.add_argument("--blocks", type=int, default=40, help="Paired AB/BA blocks (default: 40)")
-    parser.add_argument("--save-dir", type=Path, default=None, help="Directory to write JSON/MD receipts")
-    parser.add_argument(
-        "--lock",
-        type=Path,
-        default=None,
-        help="Optional POSIX lock file to acquire exclusively before timing (e.g. /tmp/enginetailor-metal.lock)",
-    )
-    args = parser.parse_args()
-
-    names = list(BENCHMARKS.keys()) if args.op == "all" else [args.op]
-    with _exclusive_lock(args.lock):
-        print(f"MetalInfer vs MLX {mx.__version__} on {mi.device_name()} ({mi.architecture()})")
-        print("-" * 88)
-        for name in names:
-            res = BENCHMARKS[name](args.blocks)
-            sc, sb = res["candidate_stats"], res["baseline_stats"]
-            speedup = sb["median_us"] / sc["median_us"] if sc["median_us"] > 0 else 0.0
-            print(
-                f"{res['kernel']:34s} cand={sc['median_us']:7.2f}us  mlx={sb['median_us']:7.2f}us  "
-                f"med={res['median_delta_pct']:+6.2f}% ({speedup:.2f}x)  wins={res['wins']}/{res['blocks']}"
-            )
-            if args.save_dir is not None:
-                args.save_dir.mkdir(parents=True, exist_ok=True)
-                (args.save_dir / f"{res['kernel']}.json").write_text(
-                    json.dumps(res, indent=2) + "\n", encoding="utf-8"
-                )
-                (args.save_dir / f"{res['kernel']}.md").write_text(
-                    _render_md(res), encoding="utf-8"
-                )
-    return 0
+    return benchmark_main(BENCHMARKS, f"MLX {mx.__version__}")
 
 
 if __name__ == "__main__":

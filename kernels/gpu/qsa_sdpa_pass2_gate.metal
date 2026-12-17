@@ -1,57 +1,39 @@
-    constexpr int BN = 32;
-    constexpr int BD = 32;
-    constexpr int elem_per_thread = D / BD;
-    typedef float U;
+// Merge 32-way tiles of partial softmax states. Vector transposes need
+// two rounds of threadgroup storage for a 256-wide head.
+    const uint head = threadgroup_position_in_grid.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const size_t first = size_t(head) * BLOCKS;
+    threadgroup float4 tile[32][32];
 
-    thread U o[elem_per_thread] = {0};
-    threadgroup U outputs[BN * BD];
+    float maximum = Limits<float>::finite_min;
+    for (uint i = lane; i < BLOCKS; i += 32) maximum = max(maximum, maxs[first + i]);
+    maximum = simd_max(maximum);
 
-    const uint simd_gid = simdgroup_index_in_threadgroup;
-    const uint simd_lid = thread_index_in_simdgroup;
-    const int q_offset = threadgroup_position_in_grid.x;
-    const device T* pp = partials + q_offset * BLOCKS * D + simd_gid * D
-        + simd_lid * elem_per_thread;
-    const device float* sp = sums + q_offset * BLOCKS;
-    const device float* mp = maxs + q_offset * BLOCKS;
-
-    U sum_exp_score = 0.0;
-    U max_score = Limits<U>::finite_min;
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        max_score = max(max_score, mp[simd_lid + BN * b]);
+    float total = 0.0f;
+    float4 result[2] = {};
+    for (uint b = 0; b < BLOCKS; b += 32) {
+        const size_t index = first + b + lane;
+        const float weight = fast::exp(maxs[index] - maximum);
+        total += weight * sums[index];
+        const float factor = simd_shuffle(weight, sg);
+        const size_t at = (first + b + sg) * 256 + lane * 8;
+        for (uint j = 0; j < 8; ++j)
+            result[j / 4][j % 4] += factor * float(partials[at + j]);
     }
-    max_score = simd_max(max_score);
+    total = simd_sum(total);
 
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        U factor = fast::exp(mp[simd_lid + BN * b] - max_score);
-        sum_exp_score += factor * sp[simd_lid + BN * b];
-    }
-    sum_exp_score = simd_sum(sum_exp_score);
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        U factor = fast::exp(mp[simd_gid] - max_score);
-        #pragma unroll
-        for (int i = 0; i < elem_per_thread; i++) {
-            o[i] += factor * static_cast<U>(pp[i]);
-        }
-        mp += BN;
-        sp += BN;
-        pp += BN * D;
-    }
-
-    for (int i = 0; i < elem_per_thread; i++) {
-        outputs[simd_lid * BD + simd_gid] = o[i];
+    for (uint i = 0; i < 2; ++i) {
+        tile[lane][sg] = result[i];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
-        o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        result[i] = simd_sum(tile[sg][lane]);
+        if (i == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    if (simd_lid == 0) {
-        const device bfloat16_t* gp = q_proj + q_offset * (2 * D) + D + simd_gid * elem_per_thread;
-        const size_t base = (size_t)q_offset * D + simd_gid * elem_per_thread;
-        #pragma unroll
-        for (int i = 0; i < elem_per_thread; i++) {
-            out[base + i] = static_cast<T>(o[i]) * apxinf_qsa_exact_sigmoid_bf16(gp[i]);
+    if (lane == 0) {
+        const size_t dst = size_t(head) * 256 + sg * 8;
+        const size_t gate = size_t(head) * 512 + 256 + sg * 8;
+        for (uint j = 0; j < 8; ++j) {
+            const bfloat y = total == 0.0f ? bfloat(0) : bfloat(result[j / 4][j % 4] / total);
+            out[dst + j] = y * mi_bf16_sigmoid(q_proj[gate + j]);
         }
     }

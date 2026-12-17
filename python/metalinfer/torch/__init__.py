@@ -1,5 +1,6 @@
 """MetalInfer PyTorch MPS backend (zero-build Metal shaders via `torch.mps.compile_shader`)."""
 
+from ._lossless import LosslessBF16
 from .ops import (
     attn_res,
     causal_depthwise_conv,
@@ -15,6 +16,7 @@ from .ops import (
 )
 
 __all__ = [
+    "LosslessBF16",
     "attn_res",
     "causal_depthwise_conv",
     "gdn_fused_prep",

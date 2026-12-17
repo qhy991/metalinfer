@@ -1,3 +1,5 @@
+// Tail-safe BF16 score tile. Two queries, four heads and eight keys.
+// q [4, M, 128], k [N, 128], params [M, N, compression, first_query].
     uint M = uint(params[0]);
     uint N = uint(params[1]);
     uint ratio = uint(params[2]);
@@ -12,6 +14,12 @@
 
     uint row0 = sg_y * 2;
     uint col0 = sg_x * 8;
+
+    if (col0 >= (q_offset + min(M, row0 + 2)) / ratio) {
+        const uint r = row0 + lane / 8, c = col0 + lane % 8;
+        if (lane < 16 && r < M && c < N) out[size_t(r) * N + c] = -FLT_MAX;
+        return;
+    }
 
     for (uint idx = lane; idx < 8 * 128; idx += 32) {
         uint r = idx / 128;
@@ -46,9 +54,9 @@
                         + max(so[(dr * 4 + 1) * 8 + dc], 0.0f)
                         + max(so[(dr * 4 + 2) * 8 + dc], 0.0f)
                         + max(so[(dr * 4 + 3) * 8 + dc], 0.0f);
-                out[r * N + c] = s / sqrt(128.0f);
+                out[size_t(r) * N + c] = s / sqrt(128.0f);
             } else {
-                out[r * N + c] = -FLT_MAX;
+                out[size_t(r) * N + c] = -FLT_MAX;
             }
         }
     }
