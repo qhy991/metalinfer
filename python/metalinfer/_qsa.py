@@ -103,6 +103,22 @@ def _rotation_params(positions, inv_freq, eps, rows):
     return positions, inv_freq, mx.array([eps], mx.float32)
 
 
+def _fused_rotation_available():
+    # Small differences in the rotary coefficients can change BF16 rounding
+    # and the ranking of compressed keys. Qualify both stages together.
+    return mx.default_device() == mx.gpu and mx.__version__ == "0.32.5" and architecture() == "applegpu_g17d"
+
+
+def _mlx_rotate(x, scale, positions, inv_freq, eps):
+    norm = mx.fast.rms_norm(x.astype(mx.float32), scale, eps).astype(mx.bfloat16)
+    left, right, tail = mx.split(norm, [32, 64], axis=-1)
+    angle = positions.astype(mx.float32)[:, None, None] * inv_freq
+    c, s = mx.cos(angle), mx.sin(angle)
+    left, right = left.astype(mx.float32), right.astype(mx.float32)
+    rotated = mx.concatenate((left * c - right * s, left * s + right * c), axis=-1)
+    return mx.concatenate((rotated.astype(mx.bfloat16), tail), axis=-1)
+
+
 def qsa_prep_qk(q_proj: mx.array, k_proj: mx.array, q_scale: mx.array, k_scale: mx.array,
                 positions: mx.array, inv_freq: mx.array, *, eps: float = 1e-6
                 ) -> tuple[mx.array, mx.array]:
@@ -124,6 +140,10 @@ def qsa_prep_qk(q_proj: mx.array, k_proj: mx.array, q_scale: mx.array, k_scale: 
     rows, hq, _ = q_proj.shape
     hk = k_proj.shape[1]
     params = _rotation_params(positions, inv_freq, eps, rows)
+    if not _fused_rotation_available():
+        q = _mlx_rotate(q_proj[..., :256], q_scale, positions, inv_freq, eps)
+        k = _mlx_rotate(k_proj, k_scale, positions, inv_freq, eps)
+        return mx.contiguous(q.swapaxes(0, 1)[None]), mx.contiguous(k.swapaxes(0, 1)[None])
     kernel = compile_kernel(
         "metalinfer_qsa_prep_qk",
         ("q_proj", "k_proj", "q_scale", "k_scale", "positions", "inv_freq", "eps"),
@@ -150,6 +170,10 @@ def qsa_decode_scores(q: mx.array, pooled_keys: mx.array, q_scale: mx.array,
     if q_scale.shape != (128,) or q_scale.dtype != mx.float32:
         raise ValueError("expected FP32 RMSNorm scale [128]")
     params = _rotation_params(positions, inv_freq, eps, 1)
+    if not _fused_rotation_available():
+        rotated = _mlx_rotate(q[None], q_scale, positions, inv_freq, eps)[0]
+        dots = rotated.astype(mx.float32) @ pooled_keys.astype(mx.float32).T
+        return mx.sum(mx.maximum(dots, 0), axis=0, keepdims=True) / math.sqrt(128)
     blocks = pooled_keys.shape[0]
     kernel = compile_kernel(
         "metalinfer_qsa_decode_scores", ("q_raw", "pooled_keys", "q_scale", "positions", "inv_freq", "eps"),

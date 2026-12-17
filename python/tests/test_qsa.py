@@ -1,6 +1,7 @@
 """Independent MLX checks for partial rotation and compressed decode scores."""
 import math
 import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
 import metalinfer as mi
@@ -50,6 +51,21 @@ class TestPreparation(unittest.TestCase):
             self.assertTrue(mx.allclose(y, ref, atol=2e-5, rtol=1e-5).item())
             count = min(8, n)
             self.assertTrue(mx.array_equal(mi.qsa_block_mask(y, count), mi.qsa_block_mask(ref, count)).item())
+
+    @patch("metalinfer._qsa.architecture", return_value="other")
+    def test_portable_rotation(self, _architecture):
+        pos = mx.array([0, 127, 32768], mx.uint32)
+        q, k, w = _bf(3, 4, 512), _bf(3, 2, 256), mx.random.normal((256,))
+        out_q, out_k = mi.qsa_prep_qk(q, k, w, w, pos, self.freq)
+        for x, y in [(q[..., :256], out_q), (k, out_k)]:
+            ref = _rotated(x, w, pos, self.freq, 1e-6).swapaxes(0, 1)[None]
+            self.assertTrue(mx.array_equal(y, ref).item())
+        raw, keys = q[-1, :, :128], _bf(33, 128)
+        scores = mi.qsa_decode_scores(raw, keys, w[:128], pos[-1:], self.freq)
+        rotated = _rotated(raw[None], w[:128], pos[-1:], self.freq, 1e-6)[0]
+        dots = rotated.astype(mx.float32) @ keys.astype(mx.float32).T
+        ref = mx.sum(mx.maximum(dots, 0), axis=0, keepdims=True) / math.sqrt(128)
+        self.assertTrue(mx.array_equal(scores, ref).item())
 
     def test_invalid_metadata(self):
         pos = mx.array([2026], mx.uint32)

@@ -1003,6 +1003,9 @@ For Q/K preparation, `mi.qsa_prep_qk` takes a BF16 projection
 and 32 FP32 inverse frequencies. The probe uses one-dimensional
 positions. Supply scales with the checkpoint's offset already applied.
 Normalization rounds to BF16 before rotating the first 64 channels.
+The fused rotation in `qsa_prep_qk` and `qsa_decode_scores` requires
+MLX 0.32.5 on the `applegpu_g17d` GPU. Other configurations use MLX
+operations to preserve the reference rounding and block ranking.
 
 For one decode step with a populated cache, use
 
