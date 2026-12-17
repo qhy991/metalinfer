@@ -21,8 +21,9 @@ struct MIRadixRank {
 
 // Read long QSA rows on demand instead of spilling a per-lane key array.
 // Zero sorts below every finite score and never survives the output filter.
+template <typename Pointer>
 struct MIBlockKeys {
-    const device float *scores;
+    Pointer scores;
 
     uint operator[](uint i) const thread {
         const float value = scores[i];

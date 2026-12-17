@@ -12,7 +12,8 @@
         // A small threadgroup can cover the full row without a 32-bit lane mask.
         const uint begin = min(first, n);
         const uint length = min(uint(ITEMS), n - begin);
-        const MIBlockKeys keys{scores + size_t(row) * n + begin};
+        // MLX can bind small arrays in the constant address space.
+        const MIBlockKeys<decltype(scores + begin)> keys{scores + size_t(row) * n + begin};
         const auto rank = mi_topk_rank(keys, length, K, sg, lane, scratch);
         uint equal = 0;
         for (uint j = 0; j < length; ++j) {
