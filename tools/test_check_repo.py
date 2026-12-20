@@ -56,7 +56,9 @@ class TestCheckpointChecks(unittest.TestCase):
         receipts = self.root / "evidence" / "receipts"
         receipts.mkdir(parents=True)
         published = check_repo.ROOT / "evidence"
-        source = next((published / "receipts").glob("*_prefix_*.json"))
+        # Tests below replace the workload and weights. Use a plain BF16 receipt
+        # without a quantization contract or a weight digest in the filename.
+        source = published / "receipts" / "qwen3_prefix_p2080_n32_shared2048.json"
         self.path = receipts / source.name
         self.path.write_bytes(source.read_bytes())
         self.result = json.loads(source.read_bytes())
@@ -79,7 +81,8 @@ class TestCheckpointChecks(unittest.TestCase):
             check_repo.check_checkpoint(self.path, self.result)
 
     def test_text_request_identity_and_clocks(self):
-        path = next((check_repo.ROOT / "evidence/receipts").glob("*_sampled_*_text????????????_w*.json"))
+        path = (check_repo.ROOT / "evidence/receipts"
+                / "qwen3_g16g_sampled_optimized_p23_n32_textc845fcc14dc7_w010ee864aad3.json")
         row = json.loads(path.read_bytes())
         check_repo.check_checkpoint(path, row)
         for changes in ({"prompt_sha256": "0" * 64}, {"tokenizers_version": ""},
