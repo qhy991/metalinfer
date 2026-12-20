@@ -42,10 +42,18 @@ uv run --locked --extra mlx-lm --python 3.12 metalinfer doctor --backend mlx-lm
 ```
 
 For an existing environment, install `pip install '.[mlx-lm]'`. The inference
-view is qualified on Apple M5 Ultra (`applegpu_g17d`) with MLX 0.32.5 and
+view supports Apple M5 Ultra (`applegpu_g17d`) and an opt-in packed
+Qwen3-0.6B layout on Apple M4 (`applegpu_g16g`) with MLX 0.32.5 and
 MLX-LM 0.32.2. The doctor command runs a Metal smoke test and reports the
 runtime checks. It does not load a model. The core package, MLX operators,
 PyTorch MPS and native Metal can be used independently of MLX-LM.
+
+On the same pinned versions, `sampled`, `prefix` and `prefix_extend`
+can also compare two requests on the original model when no layer
+substitution qualifies. For example, on Apple M4 the sampler can change
+while all transformer layers stay on MLX-LM. The `sampled` command
+requires an automatic path distinct from full sorting. Cases measuring
+layer substitutions still require a qualified inference view.
 
 ## Share a loaded model
 
@@ -137,7 +145,15 @@ fast = optimize(model, pack=True)
 print(plan.pack, packed_nbytes(fast) / 2**20, "MiB extra")
 ```
 
-The qualified layouts are the 24-layer Qwen3.5 text backbones with
+On Apple M4, use `pack=True` with the frozen BF16 Qwen3-0.6B model.
+It packs all 28 gate/up pairs (1024 to 3072) and the tied 151936 × 1024
+vocabulary matrix. The [Mac mini run](../evidence/checkpoints.md#mac-mini-m4-text-generation)
+used 488.76 MiB of extra storage. Check `pack_eligible` in `metalinfer inspect`.
+The default view, `pack="shared"`, disabled SwiGLU, partial matches and
+M4 Pro or Max chips keep the original model. Only single-token decode
+uses the new buffers. Reuse the prepared view across requests.
+
+On M5 Ultra the qualified layouts are the 24-layer Qwen3.5 text backbones with
 width 1024 and vocabulary 248320 or 248100, the 42-layer MiniCPM5
 Llama layout with width 2048 and vocabulary 130560, and the 28-layer
 Qwen3 ASR backbone with width 2048 and vocabulary 151936. Other layouts
@@ -325,7 +341,7 @@ change floating-point results. MLX-LM sees only suffix tokens in a
 forked call. Logits processors that need the entire token history must
 also be given the prefix history by the caller.
 
-Measure warm reuse against the same view processing the complete prompt.
+Measure warm reuse against the same model processing the complete prompt.
 
 ```bash
 uv run --locked --no-dev --extra mlx-lm --python 3.12 python tools/bench_mlx_lm.py \
@@ -538,7 +554,7 @@ tensors separately from temporary preparation memory.
 Run `./scripts/verify.sh` first. Check for other Metal work and use an idle
 GPU. Set `MODEL` to a local directory containing `config.json` and
 `model*.safetensors`. This probe uses MLX-LM's strict weight loader with
-remote code disabled and takes integer token IDs, so it needs no tokenizer.
+remote code disabled. The default input is a sequence of integer token IDs.
 
 ```bash
 export MODEL=/path/to/local/checkpoint
@@ -557,17 +573,43 @@ Use `--only gdn` or `--only mlp` for single-substitution controls. The default
 uses all matching layers.
 When benchmarking multiple checkpoints of one model type, add `--weight-id`
 to the MLX-LM measurement. Its receipt name includes the first 12 hex
-digits of a SHA-256 digest over the sorted config and weight file hashes.
+digits of a SHA-256 digest over the sorted config and weight file hashes,
+including the tokenizer file for raw text runs.
 Choose distinct output directories for repeated runs on the same weights.
 
 To isolate sampling, use `--case sampled --prompt 128 --tokens 32`.
-Both arms use the same inference view and MetalInfer sampling settings
+Both arms use the same model and MetalInfer sampling settings
 (seed 42, initial position L, temperature 0.6, k=20 and p=0.95).
 The comparison changes only the selection method, from `full` to `auto`.
 To exercise the wider merge, add `--top-k 64 --top-p 0.95`. Both
 `sampled` and `sampled_optimized` accept k in {20, 40, 50, 64} and p
 in {0.9, 0.95, 1}. The second case also includes model-level changes.
 Nondefault settings appear in the receipt filename.
+
+### Measure raw text through decoded output
+
+Pass `--prompt-text` instead of `--prompt` for a local model with
+`tokenizer.json`. The benchmark uses the checkpoint tokenizer directly,
+without a chat template or automatic special tokens. Each timed request
+encodes the input, creates a fresh cache, generates a fixed number of IDs,
+synchronizes and decodes the output including special tokens. It keeps the
+model and tokenizer loaded. The command hashes the text in the receipt.
+Use a public prompt because command arguments can appear in process listings.
+
+```bash
+uv run --locked --no-dev --extra mlx-lm --python 3.12 python tools/bench_mlx_lm.py \
+  --model "$MODEL" --case sampled --weight-id --tokens 32 \
+  --prompt-text '请用简短的中文解释，为什么大语言模型在生成文本时要使用 KV 缓存？' \
+  --lock /tmp/enginetailor-metal.lock --save-dir target/receipts
+```
+
+Use `--case sampled_optimized` for Qwen3-0.6B on M4 to compare stock
+layers and full sorting with the prepared view and automatic sampling.
+The two sides start with empty caches. Use at least two output tokens.
+The receipt reports time to the first
+returned ID and the subsequent emission rate separately. The same text
+input works with `generate` on devices with qualified layer substitutions.
+See the [clock boundaries](measure.md#local-weights-and-repeated-prompts).
 
 ### Text backbones of multimodal checkpoints
 
@@ -694,8 +736,8 @@ projection, capped activation and down projection are timed.
 
 For NVFP4, `--compare-dot` compares the FP4 inner product with and without
 fused multiply-add. The default selects FMA on MLX 0.32.5 and
-`applegpu_g17d` for shared BF16 inputs with 6, 8, 12 or 16 rows, top 8,
-output width 4608, and input width 4608 or 2304. Both versions round the
+`applegpu_g17d` for shared BF16 inputs with 384 experts, 6, 8, 12 or 16 rows,
+top 8, output width 4608 and input width 4608 or 2304. Both versions round the
 scaled product to FP32 before accumulation. Independent rows share fewer
 weights, so compare against your own routing distribution.
 
@@ -970,8 +1012,10 @@ It returns FP32 `[M, N]` scores. `first_query` is the absolute position of
 row 0. A key is visible only once its full block has arrived. A masked
 score is the most negative finite FP32 value. `implementation="simd"`
 supports tails. The Metal 4 implementation requires multiples of 32
-queries and 64 keys. The auto path selects it for full tiles on
-`applegpu_g17d` with MLX 0.32.5.
+queries and 64 keys. On `applegpu_g17d` with MLX 0.32.5, the auto path
+selects Metal 4 for 512, 2048, 4096 or 8192 queries starting at zero
+with `compression=4` and `N=M/4`. Other layouts use SIMD. To request
+Metal 4 explicitly for a full tile, set `implementation="mpp"`.
 
 ```python
 scores = mi.qsa_indexer_scores(q, pooled_keys, first_query=0)

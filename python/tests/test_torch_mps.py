@@ -116,6 +116,27 @@ class TestMetalInferTorchMPS(unittest.TestCase):
             mit.paged_attention_decode(q, cache, cache.half(), slots[None], slots)
         with self.assertRaisesRegex(ValueError, "temperature"):
             mit.sample_gumbel(q[0], 42, temperature=float("nan"))
+        with self.assertRaisesRegex(ValueError, "nonempty"):
+            mit.causal_depthwise_conv(q[:, :0], q[0].T)
+        with self.assertRaisesRegex(ValueError, "nonempty"):
+            mit.attn_res(q[0], q[0], q[0], q[0, :0], 1.0)
+
+    def test_moe_swiglu_scaled_row_contract(self):
+        y = torch.arange(24, device="mps", dtype=torch.float32).reshape(2, 3, 4)
+        ids = torch.zeros((2, 3), device="mps", dtype=torch.int32)
+        scales = torch.ones(1, device="mps")
+        for bad in (y[..., :3], y[:0], y[..., :0]):
+            with self.assertRaisesRegex(ValueError, "nonempty"):
+                mit.moe_swiglu_scaled(bad)
+        for options in (dict(expert_indices=ids), dict(global_scales=scales)):
+            with self.assertRaisesRegex(ValueError, "together"):
+                mit.moe_swiglu_scaled(y, **options)
+        for idx, gs in ((ids[:1], scales), (ids, scales[:0])):
+            with self.assertRaisesRegex(ValueError, "per row"):
+                mit.moe_swiglu_scaled(y, expert_indices=idx, global_scales=gs)
+        actual = mit.moe_swiglu_scaled(y, expert_indices=ids, global_scales=scales)
+        expected = mit.moe_swiglu_scaled(y.reshape(6, 4)).reshape(2, 3, 2)
+        self.assertTrue(torch.equal(actual, expected))
 
     def test_paged_attention_decode_parity(self) -> None:
         torch.manual_seed(2)

@@ -1,14 +1,93 @@
 # Local checkpoint measurements
 
 Each link opens the raw 40-pair AB/BA receipt for that row. Values are
-warm median wall time on Apple M5 Ultra (`applegpu_g17d`), macOS 27.2.1,
+warm median wall time. Except for the Mac mini section, runs use Apple
+M5 Ultra (`applegpu_g17d`), macOS 27.2.1,
 MLX 0.32.5 and MLX-LM 0.32.2 for the MLX probes or PyTorch 2.15.0
 for the MPS probes. Each comparison uses the
-same local weights in both arms. Inputs are synthetic. A negative change
+same local weights in both arms. Inputs are synthetic unless a text
+prompt is specified. A negative change
 means less time. **†** marks an inconclusive comparison under the rule of
 at least 30 wins and a 5% lower median. All changes use the two arms of
 one receipt. See [reproduction steps](../doc/local-models.md) and the
 [measurement contract](../doc/measure.md).
+
+## Mac mini M4 text generation
+
+These measurements use Apple M4 (`applegpu_g16g`), macOS 27.0.1, MLX
+0.32.5 and MLX-LM 0.32.2. Both arms run all language layers using the
+same frozen checkpoint. Batch size is one. Model and tokenizer loading
+are outside timing. Each request runs
+`generate_step` through a fixed number of outputs, including lookahead
+and final synchronization. Generated IDs, per-step log probabilities
+and final cache tensors matched exactly.
+
+The packed Qwen3 comparisons used source `a0cd25803563` and harness
+`73a13a04253c`. The sampling-only and prefix tables used the earlier
+source `1524c1e34825` and harness `71e3bc03496f`. Each percentage uses
+only the two arms of its own receipt. All rows used guard `878c2047d8df`.
+
+### Qwen3-0.6B with lossless BF16 weights
+
+On this M4, [`optimize(model, pack=True)`](../doc/local-models.md#pack-frozen-bf16-projections)
+prepares the gate and up projections of all 28 layers and the tied
+vocabulary matrix. The original weights remain available for prefill.
+Storage shows retained bytes and the peak increase in active MLX memory
+above the loaded model. Each arm starts with an empty cache.
+
+The first row compares stock MLX-LM with MetalInfer full sorting against
+the prepared view with automatic sampling. It includes encoding the
+[Chinese question](../doc/local-models.md#measure-raw-text-through-decoded-output)
+and decoding all 32 output IDs. The [phase measurements](receipts/qwen3_g16g_sampled_optimized_p23_n32_textc845fcc14dc7_w010ee864aad3.md)
+show a median first ID at 47.50 ms versus 45.09 ms. Subsequent output
+rose from 73.94 to 88.57 tokens/s. The greedy controls isolate the model
+change on 128 synthetic IDs. Only the last row includes packing in each
+timed request.
+
+| Request · prompt → outputs · retained / peak | Baseline ms | Candidate ms | Change | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| [Text, prepared weights and auto sampling · 23 → 32 · 488.76 MiB / 508.77 MiB](receipts/qwen3_g16g_sampled_optimized_p23_n32_textc845fcc14dc7_w010ee864aad3.json) | 476.84 | 405.10 | -15.04% | 40/40 |
+| [Greedy, prepared weights · 128 → 32 · 488.76 MiB / 508.77 MiB](receipts/qwen3_g16g_packed_stock_p128_n32_w67fe922338ff.json) | 492.99 | 431.38 | -12.50% | 40/40 |
+| [Greedy, prepare per request · 128 → 32 · 488.76 MiB / 508.77 MiB](receipts/qwen3_g16g_packed_once_p128_n32_w67fe922338ff.json) | 491.36 | 449.46 | -8.53% | 40/40 |
+
+### Sampling alone on the original model
+
+Both arms encode the [same Chinese question](../doc/local-models.md#measure-raw-text-through-decoded-output)
+and decode the generated IDs. The benchmark uses the checkpoint tokenizer
+without a chat template, extra special tokens or EOS stopping. It compares
+MetalInfer full sorting with automatic bounded selection at k=20, p=0.95,
+temperature 0.6 and seed 42. Each JSON includes raw first-ID and subsequent
+emission times. The Markdown beside it reports their medians and ranges.
+
+| Model · prompt → outputs | Baseline ms | Candidate ms | Change | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| [Qwen3-0.6B BF16 · 23 → 32](receipts/qwen3_stock_g16g_sampled_p23_n32_textc845fcc14dc7_w010ee864aad3.json) † | 490.31 | 477.73 | -2.57% | 38/40 |
+| [Clef Flash 4-bit · 19 → 32](receipts/qwen3_5_q4g64_stock_g16g_sampled_p19_n32_textc845fcc14dc7_w284cc16dfbcf.json) † | 1794.00 | 1777.63 | -0.91% | 36/40 |
+| [Clef Flash 4-bit · 19 → 16](receipts/qwen3_5_q4g64_stock_g16g_sampled_p19_n16_textc845fcc14dc7_w284cc16dfbcf.json) † | 1007.93 | 999.58 | -0.83% | 29/40 |
+
+### Fixed input length
+
+This repeats the sampler comparison with 128 consecutive synthetic IDs
+from zero. Encoding and decoding text are excluded.
+
+| Model · prompt → outputs | Baseline ms | Candidate ms | Change | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| [Qwen3-0.6B BF16 · 128 → 32](receipts/qwen3_stock_g16g_sampled_p128_n32_w67fe922338ff.json) † | 519.72 | 508.25 | -2.21% | 37/40 |
+| [Clef Flash 4-bit · 128 → 16](receipts/qwen3_5_q4g64_stock_g16g_sampled_p128_n16_we3d50960af12.json) † | 1404.94 | 1395.11 | -0.70% | 30/40 |
+
+### Repeated prefix
+
+Both arms return greedy IDs for the same 513 synthetic prompt IDs.
+The baseline starts empty. The candidate forks a snapshot of the first
+512 IDs and processes the one remaining ID. This avoids repeating the
+512-token prefill. The table includes the fork and lists retained cache
+storage. It excludes the initial snapshot build and applies only to
+requests sharing that prefix.
+
+| Model · prompt → outputs · cache | Baseline ms | Candidate ms | Change | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| [Qwen3-0.6B BF16 · 513 → 32 · 56.00 MiB](receipts/qwen3_stock_g16g_prefix_p513_n32_shared512_w67fe922338ff.json) | 624.70 | 470.88 | -24.62% | 40/40 |
+| [Clef Flash 4-bit · 513 → 16 · 65.12 MiB](receipts/qwen3_5_q4g64_stock_g16g_prefix_p513_n16_shared512_we3d50960af12.json) | 3121.97 | 839.26 | -73.12% | 40/40 |
 
 ## Warm text requests
 
@@ -119,7 +198,7 @@ dispatch and evaluation. Each sample queues 32 calls on the last precomputed
 hidden row for 128 synthetic prompt IDs. The reference uses an ordinary
 MLX BF16 matrix-vector product. All logits match at the first, middle and
 last prompt positions. The Qwen3-0.6B projection is available as an operator.
-Its complete request has no automatic packing substitution.
+The M5 Ultra keeps the original output projection for complete Qwen3-0.6B requests.
 
 | Full logits · retained / peak | Baseline µs | Candidate µs | Change | Wins |
 | --- | ---: | ---: | ---: | ---: |

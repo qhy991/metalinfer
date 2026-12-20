@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from functools import partial
+from itertools import cycle
 import json
 import math
 from pathlib import Path
 import mlx.core as mx
 
-from . import _sampling as sampling, bench, ops
+from . import _sampling as sampling, bench, device, ops
 from ._measurement import checked_run, metal_locks, source_digest
 
 
@@ -40,6 +41,40 @@ def _sampling(blocks: int, *, sparse: bool) -> dict:
         f"sampling_{mode}", f"{mode}, R={rows}, V={vocab}, T=0.7, top_k={k}, top_p=0.95, F32",
         "sample_topkp_gpu + tolist", "sample_topkp", gpu, host, parity,
         blocks=blocks, inner=1, host_results=True,
+    )
+
+
+def _auto_head(blocks: int, *, vocab: int, k: int, p: float, temperature: float, mode: str) -> dict:
+    mx.random.seed(142)
+    width, depth = 1024, 4
+    weight = mx.random.normal((vocab, width), dtype=mx.bfloat16) * (width ** -0.5)
+    hidden = mx.random.normal((depth, width), dtype=mx.bfloat16)
+    mx.eval(hidden, weight)
+
+    def project(i):
+        return (hidden[i:i + 1] @ weight.T).astype(mx.float32)
+
+    def sample(i, selection):
+        return ops.sample_topkp_gpu(project(i), 42, 100 + i, temperature, k, p, selection=selection)
+
+    def arm(selection):
+        indices = cycle(range(depth))
+        return lambda: sample(next(indices), selection)
+
+    def parity():
+        tokens = []
+        for i in range(depth):
+            token = ops.sample_topkp(project(i), 42, 100 + i, temperature, k, p)[0]
+            if any(sample(i, s).item() != token for s in ("auto", mode, "full")):
+                raise ValueError(f"sampling disagrees with reference at position {100 + i}")
+            tokens.append(token)
+        return f"Exact IDs against sample_topkp, full and {mode}, seed 42, positions 100..103, {tokens}"
+
+    return bench._paired_abba(
+        "auto_projection_sampling",
+        f"Synthetic BF16, seed 142, V={vocab}, H={width}, four input rows, FP32 logits, k={k}, p={p}, T={temperature}",
+        f"MLX BF16 GEMV + sample_topkp_gpu auto ({mode})", "MLX BF16 GEMV + sample_topkp_gpu full",
+        arm("auto"), arm("full"), parity, blocks=blocks, inner=depth, warmup=2 * depth,
     )
 
 
@@ -194,7 +229,7 @@ def run(op: str, lock: str, save_dir: str, *, case=None) -> int:
           for p in (0.95, 1.0) for r, v in ((4, 16384), (1, 131072), (4, 131072))
           if group != "mass" or p < 1),
         *((group, partial(_topk, rows=1, vocab=v, k=20, p=0.95, group=group))
-          for group in ("topk", "merge", "mass") for v in sampling._PARALLEL_VOCABS),
+          for group in ("topk", "merge", "mass") for v in device._PARALLEL_VOCABS),
         *((group, partial(bench.bench_paged_attention_decode, case=values, single=group == "paged"))
           for group in ("paged", "paged-mlx")
           for values in ((1, 8, 2, 256, 8192, 32), (1, 16, 8, 128, 8192, 16),
@@ -207,6 +242,19 @@ def run(op: str, lock: str, save_dir: str, *, case=None) -> int:
         ("packed", bench.bench_packed_residual_rmsnorm),
         ("prefill", bench.bench_prefill_residual_rms),
     ]
+    if case is None and op in ("all", "auto"):
+        head = dict(vocab=151936, k=40, p=0.95, temperature=0.7)
+        mode = sampling._topk_selection(rows=1, dtype=mx.float32, **head)
+        if mode != "full":
+            cases.append(("auto", partial(_auto_head, mode=mode, **head)))
+        b, hq, hkv, d, length = 1, 48, 8, 128, 8192
+        splits = device.paged_splits((b, hq, d), (1, 16, hkv, d), length // 16, mx.__version__)
+        if splits > 1:
+            layout = b, hq, hkv, d, length, splits
+            cases.append(("auto", partial(bench.bench_paged_attention_decode, case=layout, single=True, auto=True)))
+        if op == "auto" and mode == "full" and splits == 1:
+            print("No distinct automatic path for these shapes on this device and MLX version")
+            return 1
     results = []
     try:
         if case is not None:

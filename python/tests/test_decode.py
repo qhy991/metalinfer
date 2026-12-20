@@ -57,7 +57,7 @@ class TestDecode(unittest.TestCase):
         from unittest.mock import patch
 
         x = mx.random.normal((4, 16384))
-        with patch.object(sampling, "architecture", return_value="applegpu_g17d"), \
+        with patch("metalinfer.device.architecture", return_value="applegpu_g17d"), \
                 patch.object(sampling, "_topk_candidates", wraps=sampling._topk_candidates) as select, \
                 patch.object(sampling, "_block_topk", side_effect=AssertionError("unexpected sort")):
             args = (x, 42, 100, 0.7, 40, 0.95)
@@ -68,7 +68,7 @@ class TestDecode(unittest.TestCase):
             mi.sample_topkp_gpu(x[0], 42, top_k=40)
             mi.sample_topkp_gpu(x.astype(mx.float16), 42, top_k=40)
             select.assert_called_once()
-        with patch.object(sampling, "architecture", return_value="applegpu_g17d"), \
+        with patch("metalinfer.device.architecture", return_value="applegpu_g17d"), \
                 patch.object(sampling, "_block_topk", side_effect=AssertionError("unexpected sort")):
             self.assertEqual(sampling._topk_selection(4, 16384, 40, 1., mx.float32), "fused")
             self.assertEqual(sampling._topk_selection(4, 16384, 40, .95, mx.float32), "fused")
@@ -85,16 +85,37 @@ class TestDecode(unittest.TestCase):
                 args = (logits, 9, 71, .6, 20, .95)
                 self.assertEqual(mi.sample_topkp_gpu(*args).item(),
                                  mi.sample_topkp_gpu(*args, selection="full").item())
-        with patch.object(sampling, "architecture", return_value="unknown"), \
+        with patch("metalinfer.device.architecture", return_value="unknown"), \
                 patch.object(sampling, "_topk_candidates") as select:
             mi.sample_topkp_gpu(*args)
             select.assert_not_called()
+
+    def test_m4_auto_matches_full_for_live_inputs(self):
+        from unittest.mock import patch
+        from metalinfer import device, _sampling as sampling
+
+        mx.random.seed(142)
+        with patch.object(device, "architecture", return_value=device.G16G), \
+                patch.object(device, "device_name", return_value="Apple M4"), \
+                patch.object(mx, "__version__", device.MLX_VERSION), \
+                patch.object(sampling, "_topk_candidates", wraps=sampling._topk_candidates) as candidates:
+            for vocab in device._M4_TOPK_VOCABS:
+                x = mx.random.normal((vocab,)).astype(mx.bfloat16).astype(mx.float32)
+                peaked = x.at[:4].add(mx.array([24., 23., 22., 21.]))
+                for k, p in device._M4_TOPK_MODES:
+                    for logits, seed, pos, temp in ((x, 42, 100, 0.7), (peaked[None], 37, 111, 1.0)):
+                        args = (logits, seed, pos, temp, k, p)
+                        expected = mi.sample_topkp_gpu(*args, selection="full")
+                        candidates.reset_mock()
+                        actual = mi.sample_topkp_gpu(*args)
+                        self.assertEqual(candidates.call_count, 1)
+                        self.assertTrue(mx.array_equal(actual, expected).item(), (vocab, k, p, seed))
 
     def test_bounded_dispatch_scope(self):
         from unittest.mock import patch
         from metalinfer import _sampling as sampling
 
-        with patch.object(sampling, "architecture", return_value="applegpu_g17d"), \
+        with patch("metalinfer.device.architecture", return_value="applegpu_g17d"), \
                 patch.object(mx, "__version__", "0.32.5"):
             for vocab in (130560, 151936, 201024, 248100, 248320):
                 for k in (20, 40, 50, 64):

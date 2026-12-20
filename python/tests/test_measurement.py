@@ -10,6 +10,17 @@ from metalinfer import _measurement as m
 
 
 class TestMeasurement(unittest.TestCase):
+    def test_request_phases_share_the_total_clock(self):
+        phases = {key: {arm: [4., 4.] for arm in ("baseline", "candidate")}
+                  for key in ("first_id_us", "emission_us")}
+        row = dict(generated_ids=3, phases=phases, blocks=2, candidate_us=[9., 9.], baseline_us=[10., 10.])
+        m.check_request_phases(row)
+        with self.assertRaisesRegex(ValueError, "exceed total"):
+            m.check_request_phases(dict(row, candidate_us=[7., 9.]))
+        phases["emission_us"]["baseline"].pop()
+        with self.assertRaisesRegex(RuntimeError, "missing samples"):
+            m.check_request_phases(row)
+
     def test_relative_benchmark_workload(self):
         commands = " 81 ./after\n 182 ../before\n  91 /path/to/editor with spaces"
         with patch.object(m.subprocess, "check_output", return_value=commands), \

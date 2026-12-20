@@ -58,6 +58,13 @@ extra memory. With frozen resident weights, [`pack="shared"`](doc/local-models.m
 can prepare the same projections in one pass. The default `optimize(model)`
 shares weights without creating a second layout.
 
+On a [Mac mini with Apple M4](evidence/checkpoints.md#mac-mini-m4-text-generation),
+use `pack=True` with Qwen3-0.6B BF16 and reuse the prepared view.
+For 128 input IDs and 32 greedy outputs the warm median fell from
+492.99 ms to 431.38 ms in [40 pairs](evidence/receipts/qwen3_g16g_packed_stock_p128_n32_w67fe922338ff.json).
+The view retained 488.76 MiB beyond the original weights. Plain
+`optimize(model)` and `pack="shared"` keep the original model on M4.
+
 On Apple M5 Ultra (`applegpu_g17d`), a warm Qwen3.5-0.8B request with
 2,048 synthetic prompt IDs and 32 greedy outputs took **136.31 ms**
 with the view and **158.77 ms** with MLX-LM 0.32.2, a 14.15% lower median
@@ -315,8 +322,14 @@ It computes probability mass in parallel when p < 1. A vector counts as
 one row. See also [k=20 at p=0.95](evidence/receipts/topk-mass-g17d.md)
 and the [OCR vocabulary](evidence/receipts/topk-ocr-g17d.md).
 
+On [Apple M4](evidence/receipts/topk-adaptive-g16g.md) (`applegpu_g16g`, MLX 0.32.5),
+auto handles one FP32 row of 130560, 151936 or 248320 logits with parallel
+probability sums for k in {20, 40, 64} at p=0.95 and a fused merge for
+k=20 at p=1. Other bounded M4 cases keep the full sort. Use `selection="full"`
+to force that path. These M4 choices exclude Pro and Max chips.
+
 The [earlier fused paths](evidence/receipts/topk-merge-g17d.md) on
-the same architecture remain available for other MLX versions. These
+`applegpu_g17d` remain available for other MLX versions. These
 cover one FP32 row at k=20, p=0.95 with 151936, 201024 or 248320 logits,
 and k=40 at p=0.95 or 1 with `(rows, vocab)` of `(4, 16384)`,
 `(1, 131072)` or `(4, 131072)`. MLX 0.32.5 also uses parallel sums for
@@ -382,8 +395,10 @@ MLX and PyTorch MPS accept `splits=1` (default) or 2–256 partitions in
 can change rounding. Empty contexts give zero and invalid physical page
 indices are skipped.
 
-MLX also accepts `splits="auto"` for [measured BF16 shapes](evidence/receipts/paged-g17d.md)
-with 16-token pages on `applegpu_g17d` and MLX 0.32.5. The choice uses table
+MLX 0.32.5 also accepts `splits="auto"` for measured BF16 shapes with
+16-token pages on [Apple M4](evidence/receipts/paged-g16g.md) and
+[`applegpu_g17d`](evidence/receipts/paged-g17d.md). On M4 the eight
+qualified layouts use two or four partitions. The choice uses table
 capacity to avoid synchronizing live lengths to the host. Keep `splits=1`
 for short requests with oversized tables. See the [short-context control](evidence/receipts/paged-lengths-g17d.md)
 and the [stock MLX comparison](evidence/receipts/paged-mlx-g17d.md).
@@ -405,8 +420,11 @@ For affine Q4, pass `bits=4, group_size=64` and the separate BF16 per-group
 `gate_up_biases` and `down_biases`. The native entry point is
 `specs::moe_affine_q4`. For FP4 use `fused_dot=True` to try FMA within each
 four-product sum, or `False` to keep separate multiplications. The default
-uses FMA only for measured shared NVFP4 BF16 shapes on MLX 0.32.5 and
-`applegpu_g17d`. Native callers can opt in with `specs::with_moe_fused_dot`.
+uses FMA for shared NVFP4 BF16 projections on MLX 0.32.5 and `applegpu_g17d`
+with 384 experts, top-8 routing, 6, 8, 12 or 16 rows and the Inkling-2 projection
+widths. This decision uses tensor shapes. The [correlated](evidence/receipts/inkling2_l0_r8_correlated_shared_dot.json)
+and [independent](evidence/receipts/inkling2_l0_r8_independent_shared_dot.json)
+routing results differ at eight rows. Native callers can opt in with `specs::with_moe_fused_dot`.
 See the [mixed-format example](doc/local-models.md#inspect-inkling-2-expert-weights).
 
 ### Use routed expert projections independently
@@ -441,7 +459,10 @@ normalization and sigmoid output gate. Between preparation and the output
 gate, `mi.gated_delta_prefill` selects eight lanes for the measured
 FP32 Q/K chunk sizes on M5 Ultra. For descending top-k and
 renormalization over the selected logits use `mi.moe_router_softmax_topk`.
-`mi.qsa_indexer_scores` handles causal compressed-key scores.
+`mi.qsa_indexer_scores` handles causal compressed-key scores. Automatic MPP
+selection requires `applegpu_g17d`, MLX 0.32.5, a first query at zero and
+512, 2048, 4096 or 8192 rows with one key per four rows. Other inputs use
+SIMD. Explicit `implementation="mpp"` requires multiples of 32 rows and 64 keys.
 For decode, combine `mi.qsa_decode_scores`, `mi.qsa_block_mask` and
 `mi.qsa_gated_attention`. See
 [operator inputs and local measurements](doc/local-models.md#measure-qwen4-operators).
@@ -455,7 +476,16 @@ After `./scripts/verify.sh`, run on an idle GPU with exclusive access.
 uv run metalinfer tune --op all --lock /tmp/enginetailor-metal.lock
 ```
 
-Use `--op sampling`, `topk`, `merge`, `mass`, `adaptive`, `moe`, `packed`, `prefill`, `paged` or `paged-mlx` to narrow the run.
+Use `--op auto` to test the public dispatch choices for BF16 vocabulary
+projection plus sampling and for paged attention at 8192 tokens.
+It times only cases where auto selects a different path from the baseline.
+See the [Mac mini measurements](evidence/receipts/auto-g16g.md).
+
+For a complete text request, use the [local MLX-LM benchmark](doc/local-models.md#measure-raw-text-through-decoded-output).
+The [Mac mini results](evidence/checkpoints.md#mac-mini-m4-text-generation)
+separate fresh-cache sampling from reuse of an already prepared prefix.
+
+Use `--op sampling`, `topk`, `merge`, `mass`, `adaptive`, `nucleus`, `moe`, `packed`, `prefill`, `paged` or `paged-mlx` to narrow the run.
 Sampling compares both APIs through host token IDs on dense and peaked inputs.
 Top-k compares blocked and full selection inside `sample_topkp_gpu`. Merge
 compares fused and blocked selection. Mass compares parallel and separate
@@ -570,19 +600,46 @@ four pairs of 3584 × 1024 BF16 matrices on Apple M5 Ultra.
 ./scripts/verify.sh
 ```
 
-Runs repository integrity and power math checks, Rust tests with warnings denied, every registered Rust GPU gate, Python MLX and PyTorch MPS parity tests, synthetic MLX-LM integration tests and all three quickstart examples. The final step builds a wheel and compares its Python modules, shaders, headers and NOTICE with this checkout.
+Runs repository integrity and power math checks, Rust tests with warnings denied, every registered Rust GPU gate, Python MLX and PyTorch MPS parity tests, synthetic MLX-LM integration tests and all three quickstart examples. The final step builds a wheel and compares its Python modules, projection settings, shaders, headers and NOTICE with this checkout.
 
 ---
 
 ## Design
 
-The kernels are MSL source files (`kernels/gpu/*.metal`, `kernels/ane/*.metal`, `kernels/include/*.h`). They are **never duplicated** in Rust or Python and compile at run time into `MTLLibrary` / `MTLComputePipelineState` objects.
+All three hosts read the same Metal bodies and headers from [kernels](kernels).
+The host chooses a launch from tensor metadata, then binds live tensors on each call.
 
-- **Rust (`crates/metalinfer`)**: a kernel declares a `KernelSpec` (name, source, argument layout, output shapes, template args) and workload dimensions live in one module (`metalinfer::shapes`). `wrapper::build` generates the `[[kernel]]` signature preserving indexed strided/atomic `Binding` invariants, and `Launcher` compiles &amp; encodes onto a Metal command stream.
-- **Python / PyTorch MPS (`python/metalinfer/torch`)**: `_mps_loader.py` reads the exact same `.metal` bodies via `_paths.py`, wraps them with `const` / mutable `inout` buffer parameters, caches scalar MPS buffers (`scalar_f32` / `scalar_i32`) to avoid per-call CPU→MPS sync stalls, and compiles via `torch.mps.compile_shader`.
-- **Python / MLX (`python/metalinfer`)**: `_loader.py` reads the exact same `.metal` bodies (bundled into the wheel under `metalinfer/_kernels/`) and compiles them through `mx.fast.metal_kernel` with zero C++ build step.
+| Responsibility | Implementation |
+| --- | --- |
+| Shared Python launch plans | [`Dispatch`](python/metalinfer/_contracts.py) describes ordered inputs, outputs, types, templates, dispatch sizes and shape bindings. [Projection plans](python/metalinfer/_projections.py) cover GEMV, SwiGLU and lossless BF16 packing and execution. |
+| MLX | [`_loader.py`](python/metalinfer/_loader.py) passes the plan to `mx.fast.metal_kernel`. MLX injects shape buffers and allocates outputs. |
+| PyTorch MPS | [`_mps_loader.py`](python/metalinfer/torch/_mps_loader.py) generates the Metal signature, binds explicit metadata and maps signed storage to unsigned Metal words where required. `paged_kv_write` binds the caller's mutable buffers directly. |
+| Native Metal | [`KernelSpec`](crates/metalinfer/src/spec.rs) declares the native bindings. [`wrapper::build`](crates/metalinfer/src/wrapper.rs) preserves tensor indices when adding shape or stride buffers. `Launcher` encodes the command stream. |
 
-This separation keeps kernels engine-independent and benchmark receipts decoupled from any single model graph.
+[Projection geometry](kernels/projections.json) supplies both hosts with GEMV
+tiles in `BM, BN, SM, SN, TM, TN` order, the MPP tile in `BM, BN, BK, SG`
+order and the device-specific choices. Rust embeds the file at compile time.
+Python reads it from the checkout or wheel. The `mlx_tm4` entries apply only
+to MLX. [The contract tests](python/tests/test_contracts.py) compare the native
+descriptors with Python plans, including intermediate buffers and numerical contracts.
+
+### Numerical behavior and dispatch
+
+`BitExactMlx` identifies paths that preserve the reference rounding order.
+The GEMV reference computes each row separately. `ReorderedFp32` uses each
+operator's tested tolerance. `Quantized` marks an explicit quantization or
+decision-changing path. `Unspecified` makes no equivalence claim.
+The native `fp_contract_off` flag can describe a local rounding constraint,
+such as the rotary step in QSA. Only `exactness` describes the result.
+Lossless BF16 preserves the weight bits on both Python backends. MPS fuses
+the SiLU calculation and can round the result differently.
+
+[Device policy](python/metalinfer/device.py) separates geometry choices from
+version-sensitive automatic paths. For example, an unqualified automatic
+paged decode runs one pass, QSA decode uses stock attention and greedy
+screening uses the full projection. [Policy tests](python/tests/test_device_policy.py)
+check the eligible shapes against stored measurements and exercise fallbacks.
+The runtime never reads benchmark receipts.
 
 ---
 
@@ -597,6 +654,7 @@ python/metalinfer/          Zero-build Python package: MLX backend, PyTorch MPS 
                             paired vs-MLX and vs-PyTorch-MPS bench CLIs
 python/tests/               Numerical parity, optional MLX-LM, package and measurement tests
 examples/                   Minimal runnable MLX and PyTorch MPS quickstarts
+kernels/projections.json    Shared projection geometry and architecture-specific layouts
 kernels/gpu/                133 GPU MSL kernel bodies (single source of truth)
 kernels/ane/                2 GPU↔ANE tile-exchange MSL kernels
 kernels/include/            Shared MSL headers (limits, Steel/NAX attention, Metal 4 MPP)

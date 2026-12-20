@@ -24,15 +24,16 @@ pub struct Architecture {
     pub core_count: usize,
 }
 
+pub(crate) const G17D: &str = "applegpu_g17d";
+
 /// Shape-only spec builders target the same system device as Launcher.
 /// Avoid creating a queue and querying Metal on every projection.
-pub(crate) fn system_architecture() -> &'static str {
-    static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| {
+pub(crate) fn system_is_g17d() -> bool {
+    static IS_G17D: OnceLock<bool> = OnceLock::new();
+    *IS_G17D.get_or_init(|| {
         metal::Device::system_default()
             .as_ref()
-            .map(architecture_string)
-            .unwrap_or_default()
+            .is_some_and(|device| architecture_string(device) == G17D)
     })
 }
 

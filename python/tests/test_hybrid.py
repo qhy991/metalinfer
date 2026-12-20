@@ -163,7 +163,7 @@ class TestHybrid(unittest.TestCase):
                 if tail:
                     self.assertTrue(mx.all(result[:, -tail:]).item())
 
-    @patch("metalinfer._qsa.architecture", return_value="other")
+    @patch("metalinfer.device.architecture", return_value="other")
     def test_portable_long_mask(self, _architecture):
         for n in (8192, 8193, 32768):
             with self.subTest(n=n):

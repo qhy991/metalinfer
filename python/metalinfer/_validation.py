@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from .device import architecture
+from . import _projections
 
 
 def lossless_geometry(weight, up, bf16):
@@ -15,11 +15,7 @@ def lossless_geometry(weight, up, bf16):
     n, k = weight.shape
     if n * k * (1 if up is None else 2) > 2**31 - 1:
         raise ValueError("projection exceeds the 32-bit index range")
-    split = up is not None and (n, k) == (512, 2048) and architecture() == "applegpu_g17d"
-    if up is not None:
-        tm = 2 if k >= 2048 and not split else 1
-    else:
-        tm = 8 if n >= 65536 else 1
+    tm, split = _projections.lossless_geometry(n, k, up is not None)
     return n, k, tm, split
 
 
@@ -28,16 +24,6 @@ def check_sampling(logits, temperature: float) -> None:
         raise ValueError(f"expected nonempty logits [V] or [R, V], got {logits.shape}")
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("temperature must be finite and positive")
-
-
-def paged_heads_per_tile(hq, hkv, dim, splits):
-    """Cap the partial reduction at eight groups of 512 floats."""
-    if splits == 1:
-        return 1
-    for tile in (4, 2):
-        if hq % (tile * hkv) == 0 and dim * tile <= 512:
-            return tile
-    return 1
 
 
 def check_paged_decode(query, k_cache, v_cache, block_tables, context_lens, scale, splits) -> float:
@@ -113,3 +99,32 @@ def h3_adaln_config(residual, branch, gate, row_map, weight, modulation, gate_sl
         raise ValueError("expected finite positive eps")
     return (("ROWS", rows), ("WIDTH", width), ("SLOTS", slots),
             ("GATE_SLOT", gate_slot), ("SHIFT_SLOT", shift_slot), ("SCALE_SLOT", scale_slot))
+
+
+def check_causal_conv(x, weight) -> None:
+    if x.ndim != 3 or x.shape[0] != 1 or min(x.shape) < 1:
+        raise ValueError(f"causal_depthwise_conv expects nonempty x [1, L, C], got {x.shape}")
+    if weight.ndim != 2 or weight.shape[0] != x.shape[2] or weight.shape[1] < 1:
+        raise ValueError(f"expected weight [{x.shape[2]}, K] with at least one tap, got {weight.shape}")
+
+
+def check_attn_res(streams, query) -> None:
+    if not 2 <= len(streams) <= 5:
+        raise ValueError("attn_res expects two to five residual streams")
+    shape = streams[0].shape
+    if len(shape) not in (2, 3) or min(shape) == 0 or any(source.shape != shape for source in streams):
+        raise ValueError("attn_res requires matching nonempty 2D or 3D streams")
+    if query.ndim != 2 or not query.shape[0] or query.shape[1] != shape[-1]:
+        raise ValueError(f"attn_res expects nonempty queries with width {shape[-1]}")
+
+
+def check_moe_swiglu_scaled(y, expert_indices, global_scales) -> bool:
+    if y.ndim < 2 or min(y.shape) == 0 or y.shape[-1] % 2:
+        raise ValueError(f"moe_swiglu_scaled expects nonempty [..., 2*I], got {y.shape}")
+    if (expert_indices is None) != (global_scales is None):
+        raise ValueError("expert_indices and global_scales must be supplied together")
+    if expert_indices is None:
+        return False
+    if math.prod(expert_indices.shape) != math.prod(y.shape[:-1]) or not math.prod(global_scales.shape):
+        raise ValueError("expected one expert index per row and nonempty global_scales")
+    return True

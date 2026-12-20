@@ -9,13 +9,11 @@ from typing import Optional
 
 import mlx.core as mx
 
-from ._loader import compile_kernel, read_gpu_source, read_include
+from . import _contracts, device
+from ._loader import compile_kernel, dispatch, read_gpu_source, read_include
 from ._nucleus import _radix_order, _sample_nucleus
 from ._validation import check_sampling
-from .device import architecture
 
-_ARGMAX_TG = 256
-_ARGMAX_CH = 2048
 _TOPKP_CAP = 512
 _TOPKP_TG = 256
 
@@ -55,44 +53,12 @@ def sample_gumbel(
     l2 = logits.reshape(1, -1) if squeeze else logits
     if l2.dtype not in (mx.float32, mx.float16, mx.bfloat16):
         l2 = l2.astype(mx.float32)
-    rows, vocab = int(l2.shape[0]), int(l2.shape[1])
-    nc = (vocab + _ARGMAX_CH - 1) // _ARGMAX_CH
-
+    first, reduce = _contracts.sample_gumbel(*l2.shape, mx.float32, mx.uint32)
     meta_u = mx.array([seed & 0xFFFFFFFF, (seed >> 32) & 0xFFFFFFFF, base_pos & 0xFFFFFFFF], dtype=mx.uint32)
     inv_t = mx.array([1.0 / float(temperature)], dtype=mx.float32)
-    hdr = read_include("gumbel_splitmix64.h")
-
-    p1 = compile_kernel(
-        name="metalinfer_sample_gumbel_p1",
-        input_names=("x", "meta_u", "inv_t"),
-        output_names=("pv", "pi"),
-        source=read_gpu_source("sample_gumbel_p1.metal"),
-        header=hdr,
-    )
-    p2 = compile_kernel(
-        name="metalinfer_argmax_p2",
-        input_names=("pv", "pi"),
-        output_names=("out",),
-        source=read_gpu_source("argmax_p2.metal"),
-        header=hdr,
-    )
-    pv, pi = p1(
-        inputs=[l2, meta_u, inv_t],
-        template=[("N", vocab), ("NC", nc), ("CH", _ARGMAX_CH), ("TG", _ARGMAX_TG)],
-        grid=(nc * _ARGMAX_TG, rows, 1),
-        threadgroup=(_ARGMAX_TG, 1, 1),
-        output_shapes=[(rows, nc), (rows, nc)],
-        output_dtypes=[mx.float32, mx.uint32],
-    )
-    out = p2(
-        inputs=[pv, pi],
-        template=[("NC", nc), ("TG", _ARGMAX_TG)],
-        grid=(_ARGMAX_TG, rows, 1),
-        threadgroup=(_ARGMAX_TG, 1, 1),
-        output_shapes=[(rows,)],
-        output_dtypes=[mx.uint32],
-    )[0].astype(mx.int32)
-    return out[0] if squeeze else out
+    pv, pi = dispatch(first, x=l2, meta_u=meta_u, inv_t=inv_t)
+    out, = dispatch(reduce, pv=pv, pi=pi)
+    return (out[0] if squeeze else out).astype(mx.int32)
 
 
 def _check_topkp(logits, temperature, top_k, top_p):
@@ -122,32 +88,12 @@ def _topkp_stats(l2, params_f):
     )[0]
 
 
-# See topk-{mass,ocr,adaptive}-g17d.json and nucleus-g17d.json.
-_PARALLEL_VOCABS = (130560, 151936, 201024, 248100, 248320)
-_RADIX_SETTINGS = ((0.95, 1.0), (0.95, 0.6), (0.9, 0.7))
-
-
 def _topk_selection(rows: int, vocab: int, k: Optional[int], p: float, dtype,
                     *, temperature: float = 1.0) -> str:
-    if architecture() != "applegpu_g17d":
+    if dtype not in (mx.bfloat16, mx.float16, mx.float32):
         return "full"
-    if (k is None and rows == 1 and vocab in _PARALLEL_VOCABS
-            and (p, temperature) in _RADIX_SETTINGS
-            and dtype in (mx.bfloat16, mx.float16, mx.float32) and mx.__version__ == "0.32.5"):
-        return "radix"
-    # See evidence/receipts/topk{,-merge,-mass}-g17d.json.
-    if dtype != mx.float32:
-        return "full"
-    if k == 40 and p in (0.95, 1.0) and (rows, vocab) in ((4, 16384), (1, 131072), (4, 131072)):
-        if p == 0.95 and vocab == 131072 and mx.__version__ == "0.32.5":
-            return "parallel"
-        return "fused"
-    if (rows == 1 and vocab in _PARALLEL_VOCABS and mx.__version__ == "0.32.5"
-            and k in (20, 40, 50, 64) and p in (0.9, 0.95, 1.0)):
-        return "parallel" if p < 1.0 else "fused"
-    if rows == 1 and k == 20 and p == 0.95 and vocab in (151936, 201024, 248320):
-        return "fused"
-    return "full"
+    return device.topk_selection(rows, vocab, k, p, mx.__version__, fp32=dtype == mx.float32,
+                                 temperature=temperature)
 
 
 def _can_merge_topk(vocab: int, k: int) -> bool:

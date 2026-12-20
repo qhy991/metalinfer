@@ -11,7 +11,7 @@ import mlx.nn as nn
 
 import metalinfer as mi
 from metalinfer import bench
-from metalinfer._qsa import _qsa_splits
+from metalinfer.device import qsa_splits
 import checkpoint_bench
 
 
@@ -218,7 +218,7 @@ def _attention(text, rows, *, top_k=None, include_index=False):
     if (hq, hk, text["head_dim"]) != (16, 2, 256) or not 1024 <= rows <= 131075:
         raise ValueError("attention requires 16:2 heads of width 256 and 1024..131075 keys")
     eps = text["rms_norm_eps"]
-    splits = _qsa_splits(rows)
+    splits = qsa_splits(rows)
     if top_k is not None:
         prepare, select, reference, _ = _decode(text, rows, top_k=top_k)
 

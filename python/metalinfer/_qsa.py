@@ -6,26 +6,13 @@ import math
 
 import mlx.core as mx
 
-from .device import architecture
-from ._loader import compile_kernel, read_gpu_source, read_include
+from . import _contracts, device
+from ._loader import dispatch
 
 
 @lru_cache(maxsize=32)
 def _score_params(rows, keys, compression, first_query):
     return mx.array([rows, keys, compression, first_query], mx.uint32)
-
-
-def _indexer_mpp(q, k, params, bm, bn, bk, sg):
-    rows, keys = q.shape[1], k.shape[0]
-    kernel = compile_kernel(
-        "metalinfer_qsa_indexer_scores_mpp", ("q", "k", "params"), ("out",),
-        read_gpu_source("qsa_indexer_scores_mpp.metal"), header=read_include("metal_tensor_mpp.h"),
-    )
-    return kernel(
-        inputs=[q, k, params], template=[("BM", bm), ("BN", bn), ("BK", bk), ("SG", sg)],
-        grid=(sg * 32 * (keys // bn), rows // bm, 1), threadgroup=(sg * 32, 1, 1),
-        output_shapes=[(rows, keys)], output_dtypes=[mx.float32],
-    )[0]
 
 
 def qsa_indexer_scores(q: mx.array, k: mx.array, *, compression: int = 4, first_query: int = 0,
@@ -44,22 +31,14 @@ def qsa_indexer_scores(q: mx.array, k: mx.array, *, compression: int = 4, first_
         raise ValueError("invalid compression or first query position")
     if implementation not in ("auto", "simd", "mpp"):
         raise ValueError("expected auto, simd or mpp")
-    full = rows % 32 == 0 and keys % 64 == 0
-    if implementation == "mpp" and not full:
+    mpp = device.qsa_indexer_mpp(rows, keys, implementation, mx.__version__,
+                                  compression=compression, first_query=first_query)
+    if implementation == "mpp" and not mpp:
         raise ValueError("MPP requires multiples of 32 rows and 64 keys")
     params = _score_params(rows, keys, compression, first_query)
-    if implementation == "mpp" or (implementation == "auto" and full and architecture() == "applegpu_g17d"
-                                   and mx.__version__ == "0.32.5"):
-        return _indexer_mpp(q, k, params, 32, 64, 64, 4)
-    kernel = compile_kernel(
-        "metalinfer_qsa_indexer_scores", ("q", "k", "params"), ("out",),
-        read_gpu_source("qsa_indexer_scores.metal"),
-    )
-    return kernel(
-        inputs=[q, k, params], grid=(32 * ((keys + 7) // 8), (rows + 1) // 2, 1),
-        threadgroup=(32, 1, 1),
-        output_shapes=[(rows, keys)], output_dtypes=[mx.float32],
-    )[0]
+    spec = _contracts.qsa_indexer(rows, keys, mpp, mx.float32)
+    scores, = dispatch(spec, q=q, k=k, params=params)
+    return scores[0]
 
 
 def qsa_block_mask(scores: mx.array, top_k: int, *, tail: int = 0) -> mx.array:
@@ -76,37 +55,17 @@ def qsa_block_mask(scores: mx.array, top_k: int, *, tail: int = 0) -> mx.array:
     if (type(top_k) is not int or not 1 <= top_k <= n
             or type(tail) is not int or not 0 <= tail < 4):
         raise ValueError("expected 1 <= top_k <= blocks and 0 <= tail < 4")
-    # The 1024-thread schedule is qualified only on g17d. Smaller groups
-    # stream long runs directly from the score row.
-    max_groups = 32 if n > 2048 and architecture() == "applegpu_g17d" else 8
-    groups = min(max_groups, (n + 255) // 256)
-    threads = 32 * groups
-    items = (n + threads - 1) // threads
-    kernel = compile_kernel(
-        "metalinfer_qsa_block_mask", ("scores",), ("mask",),
-        read_gpu_source("qsa_decode_select_mask.metal"), header=read_include("topk_radix.h"),
-    )
-    return kernel(
-        inputs=[scores], template=[("GROUPS", groups), ("ITEMS", items), ("K", top_k), ("TAIL", tail)],
-        grid=(threads, rows, 1), threadgroup=(threads, 1, 1),
-        output_shapes=[(rows, 4 * n + tail)], output_dtypes=[mx.bool_],
-    )[0]
+    spec = _contracts.qsa_mask(rows, n, top_k, tail, device.qsa_mask_groups(n), mx.bool_)
+    return dispatch(spec, scores=scores)[0]
 
 
-def _rotation_params(positions, inv_freq, eps, rows):
+def _check_rotation(positions, inv_freq, eps, rows):
     if positions.shape != (rows,) or positions.dtype != mx.uint32:
         raise ValueError("expected one uint32 position per query row")
     if inv_freq.shape != (32,) or inv_freq.dtype != mx.float32:
         raise ValueError("expected FP32 inverse rotary frequencies [32]")
     if not math.isfinite(eps) or eps <= 0:
         raise ValueError("eps must be positive and finite")
-    return positions, inv_freq, mx.array([eps], mx.float32)
-
-
-def _fused_rotation_available():
-    # Small differences in the rotary coefficients can change BF16 rounding
-    # and the ranking of compressed keys. Qualify both stages together.
-    return mx.default_device() == mx.gpu and mx.__version__ == "0.32.5" and architecture() == "applegpu_g17d"
 
 
 def _mlx_rotate(x, scale, positions, inv_freq, eps):
@@ -139,21 +98,14 @@ def qsa_prep_qk(q_proj: mx.array, k_proj: mx.array, q_scale: mx.array, k_scale: 
         raise ValueError("expected FP32 RMSNorm scales [256]")
     rows, hq, _ = q_proj.shape
     hk = k_proj.shape[1]
-    params = _rotation_params(positions, inv_freq, eps, rows)
-    if not _fused_rotation_available():
+    _check_rotation(positions, inv_freq, eps, rows)
+    if not device.qsa_fused_rotation(mx.__version__, on_gpu=mx.default_device() == mx.gpu):
         q = _mlx_rotate(q_proj[..., :256], q_scale, positions, inv_freq, eps)
         k = _mlx_rotate(k_proj, k_scale, positions, inv_freq, eps)
         return mx.contiguous(q.swapaxes(0, 1)[None]), mx.contiguous(k.swapaxes(0, 1)[None])
-    kernel = compile_kernel(
-        "metalinfer_qsa_prep_qk",
-        ("q_proj", "k_proj", "q_scale", "k_scale", "positions", "inv_freq", "eps"),
-        ("queries", "keys"), read_gpu_source("qsa_prep_qk.metal"), header=read_include("qsa_rope.h"),
-    )
-    return tuple(kernel(
-        inputs=[q_proj, k_proj, q_scale, k_scale, *params], template=[("QH", hq), ("KH", hk)],
-        grid=(32, hq + hk, rows), threadgroup=(32, 4, 1),
-        output_shapes=[(1, h, rows, 256) for h in (hq, hk)], output_dtypes=[mx.bfloat16] * 2,
-    ))
+    spec = _contracts.qsa_prep(rows, hq, hk, mx.bfloat16)
+    return tuple(dispatch(spec, q_proj=q_proj, k_proj=k_proj, q_scale=q_scale, k_scale=k_scale,
+                          positions=positions, inv_freq=inv_freq, eps=mx.array([eps], mx.float32)))
 
 
 def qsa_decode_scores(q: mx.array, pooled_keys: mx.array, q_scale: mx.array,
@@ -169,28 +121,14 @@ def qsa_decode_scores(q: mx.array, pooled_keys: mx.array, q_scale: mx.array,
         raise ValueError("expected BF16 query [4,128] and keys [N,128]")
     if q_scale.shape != (128,) or q_scale.dtype != mx.float32:
         raise ValueError("expected FP32 RMSNorm scale [128]")
-    params = _rotation_params(positions, inv_freq, eps, 1)
-    if not _fused_rotation_available():
+    _check_rotation(positions, inv_freq, eps, 1)
+    if not device.qsa_fused_rotation(mx.__version__, on_gpu=mx.default_device() == mx.gpu):
         rotated = _mlx_rotate(q[None], q_scale, positions, inv_freq, eps)[0]
         dots = rotated.astype(mx.float32) @ pooled_keys.astype(mx.float32).T
         return mx.sum(mx.maximum(dots, 0), axis=0, keepdims=True) / math.sqrt(128)
-    blocks = pooled_keys.shape[0]
-    kernel = compile_kernel(
-        "metalinfer_qsa_decode_scores", ("q_raw", "pooled_keys", "q_scale", "positions", "inv_freq", "eps"),
-        ("scores",), read_gpu_source("qsa_decode_index_score.metal"), header=read_include("qsa_rope.h"),
-    )
-    return kernel(
-        inputs=[q, pooled_keys, q_scale, *params], grid=(128 * ((blocks + 3) // 4), 1, 1),
-        threadgroup=(128, 1, 1), output_shapes=[(1, blocks)], output_dtypes=[mx.float32],
-    )[0]
-
-
-def _qsa_splits(length):
-    # Partition count affects rounding of BF16 partials. This schedule
-    # was checked against MLX on 16:2 attention, including both boundaries.
-    if length >= 65536:
-        return 1024
-    return 512 if length >= 16384 else 128
+    spec = _contracts.qsa_decode_scores(pooled_keys.shape[0], mx.float32)
+    return dispatch(spec, q_raw=q, pooled_keys=pooled_keys, q_scale=q_scale,
+                    positions=positions, inv_freq=inv_freq, eps=mx.array([eps], mx.float32))[0]
 
 
 def qsa_gated_attention(q: mx.array, k: mx.array, v: mx.array, q_proj: mx.array,
@@ -223,47 +161,20 @@ def qsa_gated_attention(q: mx.array, k: mx.array, v: mx.array, q_proj: mx.array,
         mask = mask.reshape(-1)
     if splits is None:
         n = k.shape[2]
-        eligible = 1024 <= n < 16384 if mask is None else 2048 <= n <= 131072
-        if (not eligible or (q.shape[1], k.shape[1]) != (16, 2) or mx.default_device() != mx.gpu
-                or scale != 0.0625 or mx.__version__ != "0.32.5" or architecture() != "applegpu_g17d"):
+        splits = device.qsa_attention_splits(n, q.shape[1], k.shape[1], scale, mx.__version__,
+                                             masked=mask is not None, on_gpu=mx.default_device() == mx.gpu)
+        if splits is None:
             visible = None if mask is None else mask.reshape(1, 1, 1, n)
             y = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=visible)
             return (y.reshape(1, -1, 256) * mx.sigmoid(q_proj[..., 256:])).reshape(1, 1, -1)
-        splits = _qsa_splits(n)
-    # Dense GQA reuses each KV load across heads. The masked path
-    # benefits more from keeping the full set of independent SIMD groups.
-    hpt = 1
-    if mask is None and q.shape[1] // k.shape[1] == 8:
-        hpt = {128: 2, 512: 4, 1024: 4}.get(splits, 1)
-    return _gated_attention(q, k, v, q_proj, mask, scale, splits, hpt)
+    return _gated_attention(q, k, v, q_proj, mask, scale, splits)
 
 
 @mx.compile
-def _gated_attention(q, k, v, q_proj, mask, scale, splits, hpt):
-    hq, hk = q.shape[1], k.shape[1]
-    gqa = hq // hk // hpt
-    name = "qsa_dense_sdpa_pass1" if mask is None else "qsa_masked_sdpa_pass1"
-    names = ("queries", "keys", "values", "scale")
-    inputs = [q, k, v, mx.array([scale], mx.float32)]
-    if mask is not None:
-        names += ("mask",)
-        inputs.append(mask)
-    first = compile_kernel(
-        "metalinfer_" + name, names, ("partials", "sums", "maxs"),
-        read_gpu_source(name + ".metal"), header=read_include("qsa_sdpa.h"), ensure_row_contiguous=False,
-    )
-    partials = first(
-        inputs=inputs, template=[("BLOCKS", splits), ("HPT", hpt)],
-        grid=(32 * hk, gqa, splits), threadgroup=(32, gqa, 1),
-        output_shapes=[(hq, splits, 256), (hq, splits), (hq, splits)],
-        output_dtypes=[mx.bfloat16, mx.float32, mx.float32],
-    )
-    merge = compile_kernel(
-        "metalinfer_qsa_sdpa_pass2_gate", ("partials", "sums", "maxs", "q_proj"), ("out",),
-        read_gpu_source("qsa_sdpa_pass2_gate.metal"), header=read_include("bf16_math.h"),
-    )
-    return merge(
-        inputs=[*partials, q_proj], template=[("BLOCKS", splits)],
-        grid=(1024 * hq, 1, 1), threadgroup=(1024, 1, 1),
-        output_shapes=[(1, 1, hq * 256)], output_dtypes=[mx.bfloat16],
-    )[0]
+def _gated_attention(q, k, v, q_proj, mask, scale, splits):
+    first, merge = _contracts.qsa_attention(q.shape[1], k.shape[1], splits, mask is not None,
+                                            mx.bfloat16, mx.float32)
+    optional = {} if mask is None else {"mask": mask}
+    partials, sums, maxs = dispatch(first, queries=q, keys=k, values=v,
+                                    scale=mx.array([scale], mx.float32), **optional)
+    return dispatch(merge, partials=partials, sums=sums, maxs=maxs, q_proj=q_proj)[0]

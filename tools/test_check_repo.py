@@ -78,6 +78,18 @@ class TestCheckpointChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Markdown"):
             check_repo.check_checkpoint(self.path, self.result)
 
+    def test_text_request_identity_and_clocks(self):
+        path = next((check_repo.ROOT / "evidence/receipts").glob("*_sampled_*_text????????????_w*.json"))
+        row = json.loads(path.read_bytes())
+        check_repo.check_checkpoint(path, row)
+        for changes in ({"prompt_sha256": "0" * 64}, {"tokenizers_version": ""},
+                        {"checkpoint_sha256": {"config.json": row["checkpoint_sha256"]["config.json"]}}):
+            with self.assertRaisesRegex(ValueError, "text request identity"):
+                check_repo.check_checkpoint(path, {**row, **changes})
+        row["phases"]["first_id_us"]["candidate"] = row["candidate_us"]
+        with self.assertRaisesRegex(ValueError, "exceed total"):
+            check_repo.check_checkpoint(path, row)
+
     def test_shared_projection_control_and_workload(self):
         directory = check_repo.ROOT / "evidence/receipts"
         for workload in ("shared_prepare", "shared_warm_p32_n32", "shared_once_p32_n32"):

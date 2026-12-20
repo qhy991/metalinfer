@@ -1,15 +1,18 @@
 """Drop-in PyTorch MPS Metal kernel wrappers backed by MetalInfer's MSL library.
 
 Supports both functional (allocating output tensors) and true zero-copy in-place
-(`inout`) operations such as `paged_kv_write`.\n"""
+(`inout`) operations such as `paged_kv_write`.
+"""
 from __future__ import annotations
 
 from typing import Optional
 
 import torch
 
-from .._validation import check_h3_qkv, check_gdn_prep, check_paged_decode, check_sampling, h3_adaln_config, paged_heads_per_tile
-from ._mps_loader import compile_mps_kernel, dtype_to_msl, ensure_mps_contiguous, scalar_f32, scalar_i32, read_include
+from .. import _contracts
+from .._validation import (check_attn_res, check_causal_conv, check_gdn_prep, check_h3_qkv,
+                           check_moe_swiglu_scaled, check_paged_decode, check_sampling, h3_adaln_config)
+from ._mps_loader import compile_mps_kernel, dispatch, dtype_to_msl, ensure_mps_contiguous, scalar_f32, scalar_i32, read_include
 
 
 def paged_kv_write(
@@ -92,63 +95,23 @@ def paged_attention_decode(
     Page IDs outside the physical pool are ignored.
     """
     sc = check_paged_decode(query, k_cache, v_cache, block_tables, context_lens, scale, splits)
-    batch, hq, head_dim = query.shape
-    _, block_size, hkv, _ = k_cache.shape
-    max_blocks = block_tables.shape[1]
-    tile = paged_heads_per_tile(hq, hkv, head_dim, splits)
-
     if query.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("expected BF16, F16 or F32 query dtype")
-    q_in = ensure_mps_contiguous(query, "query")
-    kc = ensure_mps_contiguous(k_cache, "k_cache")
-    vc = ensure_mps_contiguous(v_cache, "v_cache")
-    bt = ensure_mps_contiguous(block_tables.to(torch.int32), "block_tables")
-    cl = ensure_mps_contiguous(context_lens.to(torch.int32), "context_lens")
-    sc_t = scalar_f32(sc)
-    out = torch.empty((batch, hq, head_dim), dtype=q_in.dtype, device="mps")
-    msl_t = dtype_to_msl(q_in.dtype)
-
-    dest = out if splits == 1 else torch.empty(
-        (batch, hq, splits * (head_dim + 2)), device="mps", dtype=torch.float32,
+    batch, hq, dim = query.shape
+    _, block_size, hkv, _ = k_cache.shape
+    passes = _contracts.paged_decode(batch, hq, hkv, dim, block_size, block_tables.shape[1],
+                                     splits, query.dtype, torch.float32)
+    result, = dispatch(
+        passes[0], query=ensure_mps_contiguous(query, "query"),
+        k_cache=ensure_mps_contiguous(k_cache, "k_cache"),
+        v_cache=ensure_mps_contiguous(v_cache, "v_cache"),
+        block_tables=ensure_mps_contiguous(block_tables.to(torch.int32), "block_tables"),
+        context_lens=ensure_mps_contiguous(context_lens.to(torch.int32), "context_lens"),
+        scale=scalar_f32(sc),
     )
-    fn = compile_mps_kernel(
-        "metalinfer_paged_attention_decode",
-        "paged_attention_decode.metal",
-        input_specs=(
-            ("query", msl_t),
-            ("k_cache", msl_t),
-            ("k_cache_shape", "int"),
-            ("v_cache", msl_t),
-            ("block_tables", "int"),
-            ("context_lens", "int"),
-            ("scale", "float"),
-        ),
-        mutable_specs=(("out", dtype_to_msl(dest.dtype)),),
-        templates=(
-            ("T", "dtype", msl_t),
-            ("PARTS", "int", splits),
-            ("Q_TILE", "int", tile),
-            ("HQ", "int", hq),
-            ("HKV", "int", hkv),
-            ("HEAD_DIM", "int", head_dim),
-            ("BLOCK_SIZE", "int", block_size),
-            ("MAX_BLOCKS_PER_SEQ", "int", max_blocks),
-        ),
-    )
-    fn(
-        q_in, kc, scalar_i32(kc.shape[0]), vc, bt, cl, sc_t, dest,
-        threads=(256 * (hq // tile), batch, splits),
-        group_size=(256, 1, 1),
-    )
-    if splits > 1:
-        reduce = compile_mps_kernel(
-            "metalinfer_paged_attention_reduce", "paged_attention_reduce.metal",
-            input_specs=(("partials", "float"),), mutable_specs=(("out", msl_t),),
-            templates=(("T", "dtype", msl_t), ("HQ", "int", hq),
-                       ("HEAD_DIM", "int", head_dim), ("PARTS", "int", splits)),
-        )
-        reduce(dest, out, threads=(32 * hq, batch, 1), group_size=(32, 1, 1))
-    return out
+    if len(passes) == 2:
+        result, = dispatch(passes[1], partials=result)
+    return result
 
 
 def h3_quantize_bf16_int8_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -158,21 +121,8 @@ def h3_quantize_bf16_int8_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     """
     if x.ndim != 2 or min(x.shape) < 1:
         raise ValueError(f"expected 2D [ROWS, WIDTH], got {x.shape}")
-    rows, width = x.shape
-    x_in = ensure_mps_contiguous(x.to(torch.bfloat16), "x")
-    out_q = torch.empty((rows, width), dtype=torch.int8, device="mps")
-    out_s = torch.empty((rows,), dtype=torch.float32, device="mps")
-
-    fn = compile_mps_kernel(
-        "metalinfer_h3_quantize_bf16_int8_rows",
-        "h3_quantize_bf16_int8_rows.metal",
-        header=read_include("h3_quantize.h"),
-        input_specs=(("input", "bfloat"),),
-        mutable_specs=(("output", "int8_t"), ("scales", "float")),
-        templates=(("ROWS", "int", rows), ("WIDTH", "int", width)),
-    )
-    fn(x_in, out_q, out_s, threads=(rows * 256, 1, 1), group_size=(256, 1, 1))
-    return out_q, out_s
+    spec = _contracts.h3_quantize(*x.shape, torch.int8, torch.float32)
+    return dispatch(spec, input=ensure_mps_contiguous(x.to(torch.bfloat16), "x"))
 
 
 def h3_qkv_rope_bf16(
@@ -194,76 +144,31 @@ def h3_qkv_rope_bf16(
     the norm weight. It requires a rotary half width divisible by four.
     """
     name = check_h3_qkv(qkv, q_weight, k_weight, rope_cos, rope_sin, num_heads, grouped, eps, norm_mode)
-    seq = qkv.shape[0]
-    rope_half = rope_cos.shape[1]
-    qkv_in = ensure_mps_contiguous(qkv.to(torch.bfloat16), "qkv")
-    qw = ensure_mps_contiguous(q_weight.to(torch.bfloat16), "q_weight")
-    kw = ensure_mps_contiguous(k_weight.to(torch.bfloat16), "k_weight")
-    rc = ensure_mps_contiguous(rope_cos.to(torch.bfloat16), "rope_cos")
-    rs = ensure_mps_contiguous(rope_sin.to(torch.bfloat16), "rope_sin")
-    eps_t = scalar_f32(eps)
-    q_out = torch.empty((seq, num_heads, 128), dtype=torch.bfloat16, device="mps")
-    k_out = torch.empty((seq, num_heads, 128), dtype=torch.bfloat16, device="mps")
-    v_out = torch.empty((seq, num_heads, 128), dtype=torch.bfloat16, device="mps")
-
-    head_groups = (num_heads + 3) // 4
-    fn = compile_mps_kernel(
-        f"metalinfer_{name}",
-        f"{name}.metal",
-        input_specs=(
-            ("qkv", "bfloat"),
-            ("q_weight", "bfloat"),
-            ("k_weight", "bfloat"),
-            ("rope_cos", "bfloat"),
-            ("rope_sin", "bfloat"),
-            ("eps", "float"),
-        ),
-        mutable_specs=(("query", "bfloat"), ("key", "bfloat"), ("value", "bfloat")),
-        templates=(
-            ("SEQ", "int", seq),
-            ("HEADS", "int", num_heads),
-            ("ROPE_HALF", "int", rope_half),
-            ("GROUPED", "bool", grouped),
-        ),
+    spec = _contracts.h3_qkv(name, qkv.shape[0], num_heads, rope_cos.shape[1], grouped, torch.bfloat16)
+    return dispatch(
+        spec, qkv=ensure_mps_contiguous(qkv.to(torch.bfloat16), "qkv"),
+        q_weight=ensure_mps_contiguous(q_weight.to(torch.bfloat16), "q_weight"),
+        k_weight=ensure_mps_contiguous(k_weight.to(torch.bfloat16), "k_weight"),
+        rope_cos=ensure_mps_contiguous(rope_cos.to(torch.bfloat16), "rope_cos"),
+        rope_sin=ensure_mps_contiguous(rope_sin.to(torch.bfloat16), "rope_sin"), eps=scalar_f32(eps),
     )
-    fn(
-        qkv_in, qw, kw, rc, rs, eps_t, q_out, k_out, v_out,
-        threads=(head_groups * 128, seq, 1),
-        group_size=(128, 1, 1),
-    )
-    return q_out, k_out, v_out
 
 
 def _h3_adaln(residual, branch, gate, row_map, weight, modulation,
               gate_slot, shift_slot, scale_slot, eps, *, quantize):
     config = h3_adaln_config(residual, branch, gate, row_map, weight, modulation,
                              gate_slot, shift_slot, scale_slot, eps)
-    rows, width = residual.shape
-    body = "h3_gate_adaln_quantize_int8" if quantize else "h3_gate_adaln_bf16_exact_simd"
-    header = read_include("h3_adaln.h")
-    if quantize:
-        header += "\n" + read_include("h3_quantize.h")
-    inputs = (
-        ("residual", "bfloat"), ("branch", "bfloat"), ("gate_modulation", "bfloat"),
-        ("row_map", "uint"), ("weight", "bfloat"), ("norm_modulation", "bfloat"), ("eps", "float"),
+    spec = _contracts.h3_adaln(config, quantize, torch.bfloat16, torch.int8, torch.float32)
+    return dispatch(
+        spec, uint_buffers=("row_map",),
+        residual=ensure_mps_contiguous(residual.to(torch.bfloat16), "residual"),
+        branch=ensure_mps_contiguous(branch.to(torch.bfloat16), "branch"),
+        gate_modulation=ensure_mps_contiguous(gate.to(torch.bfloat16), "gate_modulation"),
+        row_map=ensure_mps_contiguous(row_map.to(torch.int32), "row_map"),
+        weight=ensure_mps_contiguous(weight.to(torch.bfloat16), "weight"),
+        norm_modulation=ensure_mps_contiguous(modulation.to(torch.bfloat16), "norm_modulation"),
+        eps=scalar_f32(eps),
     )
-    mutable = (("gated_residual", "bfloat"), ("quantized", "int8_t"), ("quantized_scales", "float")) if quantize else (
-        ("gated_residual", "bfloat"), ("output", "bfloat"),
-    )
-    fn = compile_mps_kernel(
-        f"metalinfer_{body}", f"{body}.metal", header=header, input_specs=inputs, mutable_specs=mutable,
-        templates=tuple((k, "int", v) for k, v in config),
-    )
-    args = [ensure_mps_contiguous(x.to(torch.int32 if t == "uint" else torch.bfloat16), name)
-            for x, (name, t) in zip((residual, branch, gate, row_map, weight, modulation), inputs[:-1])]
-    outputs = (
-        torch.empty((rows, width), dtype=torch.bfloat16, device="mps"),
-        torch.empty((rows, width), dtype=torch.int8 if quantize else torch.bfloat16, device="mps"),
-    )
-    if quantize:
-        outputs += (torch.empty((rows,), dtype=torch.float32, device="mps"),)
-    fn(*args, scalar_f32(eps), *outputs, threads=(rows * 256, 1, 1), group_size=(256, 1, 1))
-    return outputs
 
 
 def h3_gate_adaln_bf16(
@@ -327,51 +232,10 @@ def gdn_fused_prep(
     Uses ``kernels/gpu/gdn_fused_prep.metal``.
     """
     check_gdn_prep(x, weight, num_k_heads, num_v_heads, head_k_dim, head_v_dim, eps, q_scale, k_scale)
-    squeeze = x.ndim == 2
-    x2 = x if squeeze else x.reshape(x.shape[1], x.shape[2])
-    length, channels = x2.shape
-    s_taps = weight.shape[1]
-    qs = (head_k_dim ** -0.5) if q_scale is None else q_scale
-    x_in = ensure_mps_contiguous(x2, "x")
-    w_in = ensure_mps_contiguous(weight, "weight")
-    l_t = scalar_i32(length)
-    msl_t = dtype_to_msl(x_in.dtype)
-    w_msl_t = dtype_to_msl(w_in.dtype)
-
-    q_out = torch.empty((length, num_k_heads, head_k_dim), dtype=x_in.dtype, device="mps")
-    k_out = torch.empty((length, num_k_heads, head_k_dim), dtype=x_in.dtype, device="mps")
-    v_out = torch.empty((length, num_v_heads, head_v_dim), dtype=x_in.dtype, device="mps")
-
-    header = (
-        f"constant constexpr float EPSILON = {eps:.9e}f;\n"
-        f"constant constexpr float QSCALE = {qs:.9e}f;\n"
-        f"constant constexpr float KSCALE = {k_scale:.9e}f;\n"
-        "#define length (length_buf[0])\n"
-    )
-    fn = compile_mps_kernel(
-        "metalinfer_gdn_fused_prep",
-        "gdn_fused_prep.metal",
-        input_specs=(("x", msl_t), ("weight", w_msl_t), ("length_buf", "int")),
-        mutable_specs=(("q", msl_t), ("k", msl_t), ("v", msl_t)),
-        templates=(
-            ("InT", "dtype", msl_t),
-            ("C", "int", channels),
-            ("S", "int", s_taps),
-            ("Hk", "int", num_k_heads),
-            ("Hv", "int", num_v_heads),
-            ("Dk", "int", head_k_dim),
-            ("Dv", "int", head_v_dim),
-        ),
-        header=header,
-    )
-    tt = 4
-    grid_y = ((length + tt - 1) // tt) * tt
-    fn(x_in, w_in, l_t, q_out, k_out, v_out, threads=(32, grid_y, num_v_heads), group_size=(32, tt, 1))
-    if not squeeze:
-        q_out = q_out.reshape(1, length, num_k_heads, head_k_dim)
-        k_out = k_out.reshape(1, length, num_k_heads, head_k_dim)
-        v_out = v_out.reshape(1, length, num_v_heads, head_v_dim)
-    return q_out, k_out, v_out
+    spec = _contracts.gdn_fused_prep(x.shape, weight.shape[1], num_k_heads, num_v_heads,
+                                      head_k_dim, head_v_dim, eps, q_scale, k_scale, x.dtype)
+    return dispatch(spec, x=ensure_mps_contiguous(x, "x"),
+                    weight=ensure_mps_contiguous(weight, "weight"), length=x.shape[-2])
 
 
 def causal_depthwise_conv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -379,36 +243,13 @@ def causal_depthwise_conv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
 
     Uses ``kernels/gpu/causal_depthwise_conv.metal``.
     """
-    if x.ndim != 3 or x.shape[0] != 1:
-        raise ValueError(f"expected x [1, L, C], got {x.shape}")
-    _, length, channels = x.shape
-    if weight.ndim != 2 or weight.shape[0] != channels or not weight.shape[1]:
-        raise ValueError(f"expected weight [{channels}, K] with K > 0, got {weight.shape}")
-    k_size = weight.shape[1]
-    x_in = ensure_mps_contiguous(x, "x")
+    check_causal_conv(x, weight)
     if weight.dtype not in (torch.float32, torch.float16, torch.bfloat16):
         weight = weight.to(torch.float32)
-    w_in = ensure_mps_contiguous(weight, "weight")
-    l_t = scalar_i32(length)
-    k_t = scalar_i32(k_size)
-    out = torch.empty((1, length, channels), dtype=x_in.dtype, device="mps")
-    msl_t = dtype_to_msl(x_in.dtype)
-
-    time_tg = 1
-    while time_tg * 2 <= 32 and time_tg * 2 <= length:
-        time_tg *= 2
-    chan_tg = min(1024 // time_tg, channels)
-
-    header = "#define length (length_buf[0])\n#define kernel_size (kernel_size_buf[0])\n"
-    fn = compile_mps_kernel(
-        "metalinfer_causal_depthwise_conv",
-        "causal_depthwise_conv.metal",
-        input_specs=(("x", msl_t), ("weight", dtype_to_msl(w_in.dtype)), ("length_buf", "int"), ("kernel_size_buf", "int")),
-        mutable_specs=(("out", msl_t),),
-        templates=(("InT", "dtype", msl_t), ("C", "int", channels)),
-        header=header,
-    )
-    fn(x_in, w_in, l_t, k_t, out, threads=(channels, length, 1), group_size=(chan_tg, time_tg, 1))
+    _, length, channels = x.shape
+    spec = _contracts.causal_depthwise_conv(length, channels, x.dtype)
+    out, = dispatch(spec, x=ensure_mps_contiguous(x, "x"),
+                    weight=ensure_mps_contiguous(weight, "weight"), length=length, kernel_size=weight.shape[1])
     return out
 
 
@@ -423,28 +264,14 @@ def attn_res(
 
     Uses ``kernels/gpu/attn_res.metal``.
     """
-    if b0.ndim != 2 or b1.shape != b0.shape or p.shape != b0.shape:
-        raise ValueError(f"expected matching 2D [R, H] tensors, got {b0.shape}, {b1.shape}, {p.shape}")
-    rows, h = b0.shape
-    if query.ndim != 2 or query.shape[1] != h:
-        raise ValueError(f"expected query [Q, {h}], got {query.shape}")
-    q_cnt = query.shape[0]
-    tg = 256
-    b0_in = ensure_mps_contiguous(b0.to(torch.float32), "b0")
-    b1_in = ensure_mps_contiguous(b1.to(torch.float32), "b1")
-    p_in = ensure_mps_contiguous(p.to(torch.float32), "p")
-    q_in = ensure_mps_contiguous(query.to(torch.float32), "query")
-    s_t = scalar_f32(scale)
-    out = torch.empty((rows, q_cnt, h), dtype=torch.float32, device="mps")
-
-    fn = compile_mps_kernel(
-        "metalinfer_attn_res",
-        "attn_res.metal",
-        input_specs=(("b0", "float"), ("b1", "float"), ("p", "float"), ("query", "float"), ("scale", "float")),
-        mutable_specs=(("out", "float"),),
-        templates=(("Q", "int", q_cnt), ("H", "int", h), ("TG", "int", tg)),
+    check_attn_res((b0, b1, p), query)
+    spec = _contracts.attn_res(b0.shape, 2, query.shape[0], False, torch.float32)
+    out, = dispatch(
+        spec, b0=ensure_mps_contiguous(b0.to(torch.float32), "b0"),
+        b1=ensure_mps_contiguous(b1.to(torch.float32), "b1"),
+        p=ensure_mps_contiguous(p.to(torch.float32), "p"),
+        query=ensure_mps_contiguous(query.to(torch.float32), "query"), scale=scalar_f32(scale),
     )
-    fn(b0_in, b1_in, p_in, q_in, s_t, out, threads=(rows * tg, 1, 1), group_size=(tg, 1, 1))
     return out
 
 
@@ -461,34 +288,18 @@ def moe_swiglu_scaled(
 
     Uses ``kernels/gpu/moe_swiglu_scaled.metal``.
     """
-    pairs, two_i = y.shape
-    i_dim = two_i // 2
-    has_s = expert_indices is not None and global_scales is not None
-    y_in = ensure_mps_contiguous(y, "y")
-    idx_in = ensure_mps_contiguous(expert_indices.to(torch.int32), "expert_indices") if has_s else torch.zeros((1,), dtype=torch.int32, device="mps")
-    gs_in = ensure_mps_contiguous(global_scales.to(torch.float32), "global_scales") if has_s else torch.ones((1,), dtype=torch.float32, device="mps")
-    c_t = scalar_f32(post_scale)
-    gc_t = scalar_f32(gate_cap)
-    uc_t = scalar_f32(up_cap)
-    act = torch.empty((pairs, i_dim), dtype=y_in.dtype, device="mps")
-    msl_t = dtype_to_msl(y_in.dtype)
-
-    fn = compile_mps_kernel(
-        "metalinfer_moe_swiglu_scaled",
-        "moe_swiglu_scaled.metal",
-        input_specs=(
-            ("y", msl_t),
-            ("idx", "uint"),
-            ("gs", "float"),
-            ("c", "float"),
-            ("gcap", "float"),
-            ("ucap", "float"),
-        ),
-        mutable_specs=(("act", msl_t),),
-        templates=(("T", "dtype", msl_t), ("I", "int", i_dim), ("HAS_S", "bool", has_s)),
-        header="#pragma STDC FP_CONTRACT OFF\n",
+    has_s = check_moe_swiglu_scaled(y, expert_indices, global_scales)
+    spec = _contracts.moe_swiglu_scaled(y.shape, y.dtype, has_s, vectorize=False)
+    if has_s:
+        idx = ensure_mps_contiguous(expert_indices.to(torch.int32), "expert_indices")
+        gs = ensure_mps_contiguous(global_scales.to(torch.float32), "global_scales")
+    else:
+        idx, gs = scalar_i32(0), scalar_f32(1.0)
+    act, = dispatch(
+        spec, uint_buffers=("idx",),
+        y=ensure_mps_contiguous(y, "y"), idx=idx, gs=gs, c=scalar_f32(post_scale),
+        gcap=scalar_f32(gate_cap), ucap=scalar_f32(up_cap),
     )
-    fn(y_in, idx_in, gs_in, c_t, gc_t, uc_t, act, threads=(i_dim, pairs, 1), group_size=(min(i_dim, 256), 1, 1))
     return act
 
 
@@ -509,38 +320,14 @@ def sample_gumbel(
     if l2.dtype not in (torch.float32, torch.float16, torch.bfloat16):
         l2 = l2.to(torch.float32)
     l_in = ensure_mps_contiguous(l2, "logits")
-    chunk = 2048
-    tg = 256
-    nc = (vocab + chunk - 1) // chunk
-    # Pack u64 seed into two int32 slots (same bit pattern as uint32)
-    s_lo = seed & 0xFFFFFFFF
-    s_hi = (seed >> 32) & 0xFFFFFFFF
+    first, reduce = _contracts.sample_gumbel(rows, vocab, torch.float32, torch.int32,
+                                              preamble=read_include("limits.h") + "\n")
+
     def _to_i32(u: int) -> int:
         return u - 0x100000000 if u >= 0x80000000 else u
-    meta = torch.tensor([_to_i32(s_lo), _to_i32(s_hi), _to_i32(base_pos & 0xFFFFFFFF)], dtype=torch.int32, device="mps")
-    inv_t = scalar_f32(1.0 / temperature)
-    pv = torch.empty((rows, nc), dtype=torch.float32, device="mps")
-    pi = torch.empty((rows, nc), dtype=torch.int32, device="mps")
-    out = torch.empty((rows,), dtype=torch.int32, device="mps")
 
-    limits_h = read_include("limits.h")
-    gumbel_h = limits_h + "\n" + read_include("gumbel_splitmix64.h")
-    p1 = compile_mps_kernel(
-        "metalinfer_sample_gumbel_p1",
-        "sample_gumbel_p1.metal",
-        input_specs=(("x", dtype_to_msl(l_in.dtype)), ("meta_u", "uint"), ("inv_t", "float")),
-        mutable_specs=(("pv", "float"), ("pi", "uint")),
-        templates=(("N", "int", vocab), ("NC", "int", nc), ("CH", "int", chunk), ("TG", "int", tg)),
-        header=gumbel_h,
-    )
-    p2 = compile_mps_kernel(
-        "metalinfer_argmax_p2",
-        "argmax_p2.metal",
-        input_specs=(("pv", "float"), ("pi", "uint")),
-        mutable_specs=(("out", "uint"),),
-        templates=(("NC", "int", nc), ("TG", "int", tg)),
-        header=gumbel_h,
-    )
-    p1(l_in, meta, inv_t, pv, pi, threads=(nc * tg, rows, 1), group_size=(tg, 1, 1))
-    p2(pv, pi, out, threads=(tg, rows, 1), group_size=(tg, 1, 1))
+    meta = torch.tensor([_to_i32(v & 0xFFFFFFFF) for v in (seed, seed >> 32, base_pos)],
+                        dtype=torch.int32, device="mps")
+    pv, pi = dispatch(first, uint_buffers=("meta_u", "pi"), x=l_in, meta_u=meta, inv_t=scalar_f32(1.0 / temperature))
+    out, = dispatch(reduce, uint_buffers=("pi", "out"), pv=pv, pi=pi)
     return out.reshape(()) if squeeze else out

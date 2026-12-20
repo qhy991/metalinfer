@@ -84,13 +84,37 @@ class TestPagedAttention(unittest.TestCase):
         kv = mx.ones((16, 16, 2, 256), dtype=mx.bfloat16)
         lengths = mx.array([5])
         with patch.object(mx, "__version__", "0.32.5"), \
-             patch.object(ops, "architecture", return_value="applegpu_g17d") as arch, \
+             patch("metalinfer.device.architecture", return_value="applegpu_g17d") as arch, \
              patch.object(ops, "_paged_decode", wraps=ops._paged_decode) as launch:
             for blocks, splits in ((8, 1), (128, 16), (512, 32), (513, 1)):
                 table = mx.zeros((1, blocks), mx.int32)
                 y = paged_attention_decode(q, kv, kv, table, lengths, splits="auto")
                 self.assertEqual(launch.call_args.args[-1], splits)
                 self.assertTrue(mx.all(y == 1).item())
+            table = mx.zeros((1, 128), mx.int32)
+            paged_attention_decode(q, kv, kv, table, lengths, splits=7)
+            self.assertEqual(launch.call_args.args[-1], 7)
+            half = kv.astype(mx.float16)
+            paged_attention_decode(q.astype(mx.float16), half, half, table, lengths, splits="auto")
+            self.assertEqual(launch.call_args.args[-1], 1)
             arch.return_value = "unknown"
-            paged_attention_decode(q, kv, kv, mx.zeros((1, 128), mx.int32), lengths, splits="auto")
+            paged_attention_decode(q, kv, kv, table, lengths, splits="auto")
+            self.assertEqual(launch.call_args.args[-1], 1)
+
+    def test_m4_auto_preserves_live_lengths_and_explicit_splits(self):
+        from metalinfer import device, ops
+
+        q = mx.ones((1, 8, 256), mx.bfloat16)
+        cache = mx.broadcast_to(mx.arange(16, dtype=mx.bfloat16)[None, :, None, None], (1, 16, 2, 256))
+        table = mx.zeros((1, 512), mx.int32)
+        with patch.object(device, "architecture", return_value=device.G16G), \
+                patch.object(device, "device_name", return_value="Apple M4"), \
+                patch.object(mx, "__version__", device.MLX_VERSION), \
+                patch.object(ops, "_paged_decode", wraps=ops._paged_decode) as launch:
+            for parts, n, expected, chosen in (("auto", 0, 0., 4), ("auto", 7, 3., 4), (1, 16, 7.5, 1), (3, 3, 1., 3)):
+                y = paged_attention_decode(q, cache, cache, table, mx.array([n]), scale=0.0, splits=parts)
+                self.assertEqual(launch.call_args.args[-1], chosen)
+                self.assertTrue(mx.all(y == expected).item())
+            half = cache.astype(mx.float16)
+            paged_attention_decode(q.astype(mx.float16), half, half, table, mx.array([3]), splits="auto")
             self.assertEqual(launch.call_args.args[-1], 1)

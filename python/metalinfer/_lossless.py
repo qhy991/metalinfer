@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import mlx.core as mx
 
-from ._loader import compile_kernel, read_gpu_source, read_include
+from . import _projections
+from ._loader import dispatch
 from ._validation import lossless_geometry
 
 
@@ -23,34 +24,19 @@ def _encode(w, up, share_weights):
     sources = [mx.contiguous(w)]
     if up is not None:
         sources.append(mx.contiguous(up))
-    groups = w.size // 128 * len(sources)
-    name = "lossless_bf16_pack_pair" if up is not None else "lossless_bf16_pack"
-    kernel = compile_kernel(
-        "metalinfer_" + name, ("weight", "up")[:len(sources)], ("payload", "exponent", "descriptors"),
-        read_gpu_source(name + ".metal"), header=read_include("lossless_bf16.h"),
-    )
-    low, high, index = kernel(
-        inputs=sources, template=[("G", w.shape[1] // 128)] if up is not None else [],
-        grid=(groups * 32, 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(groups * 32,), (groups * 16,), (groups,)],
-        output_dtypes=[mx.uint32, mx.uint32, mx.uint8 if share_weights else mx.uint32],
-    )
+    spec = _projections.lossless_pack(*w.shape, up is not None, mx.uint32, mx.uint8 if share_weights else None)
+    inputs = {"weight": sources[0]}
+    if up is not None:
+        inputs["up"] = sources[1]
+    low, high, index = dispatch(spec, **inputs)
     return low, high, index, sources
 
 
 def _compact(low, high, index, sources, ranks, count):
     if count:
-        kernel = compile_kernel(
-            "metalinfer_lossless_bf16_compact", ("weight", "up", "bases", "ranks"),
-            ("descriptors", "overflow"), read_gpu_source("lossless_bf16_compact.metal"),
-            header=read_include("lossless_bf16.h"),
-        )
-        index, overflow = kernel(
-            inputs=[sources[0], sources[-1], index, ranks],
-            template=[("G", sources[0].shape[1] // 128), ("SWIGLU", int(len(sources) == 2))],
-            grid=(index.size, 1, 1), threadgroup=(256, 1, 1),
-            output_shapes=[index.shape, (count, 128)], output_dtypes=[mx.uint32, mx.bfloat16],
-        )
+        spec = _projections.lossless_compact(sources[0].shape[1], index.size, len(sources) == 2,
+                                             count, mx.uint32, mx.bfloat16)
+        index, overflow = dispatch(spec, weight=sources[0], up=sources[-1], bases=index, ranks=ranks)
     else:
         overflow = mx.zeros((1, 128), dtype=mx.bfloat16)
     return low, high, index, overflow
@@ -140,29 +126,18 @@ class LosslessBF16:
     def _bind(self, geometry, paired, buffers):
         self.n, self.k, tm, split = geometry
         self.paired = paired
-        self._params = buffers
         self.share_weights = buffers[2].dtype == mx.uint8
         self.nbytes = sum(v.nbytes for v in (buffers[:3] if self.share_weights else buffers))
-        self._template = [("IN", self.k), ("OUT", self.n), ("TM", tm),
-                          ("SWIGLU", int(self.paired)), ("FUSED_SILU", False), ("SPLIT_PAIR", split)]
-        self._tiles = (self.n + tm - 1) // tm
-        self._group = (64, 1, 1) if split else (32, 4, 1)
-        raw = ("weight", "up") if self.share_weights else ("overflow",)
-        name = "metalinfer_lossless_bf16_gemv"
-        header = read_include("bf16_math.h")
+        self._tm, self._split = tm, split
+        self._bindings = dict(payload=buffers[0], exponent=buffers[1], descriptors=buffers[2])
         if self.share_weights:
-            name += "_shared"
-            header += "\n#define MI_BF16_SOURCE_FALLBACK 1\n"
-        self._kernel = compile_kernel(
-            name, ("payload", "exponent", "descriptors", *raw, "x"),
-            ("y",), read_gpu_source("lossless_bf16_gemv.metal"), header=header,
-        )
+            self._bindings.update(weight=buffers[3], up=buffers[4])
+        else:
+            self._bindings["overflow"] = buffers[3]
 
     def __call__(self, x):
         if not x.ndim or not x.size or x.shape[-1] != self.k or x.dtype != mx.bfloat16:
             raise ValueError("expected BF16 vectors with the packed width")
-        return self._kernel(
-            inputs=[*self._params, x], template=self._template,
-            grid=(self._group[0], self._tiles, x.size // self.k), threadgroup=self._group,
-            output_shapes=[(*x.shape[:-1], self.n)], output_dtypes=[x.dtype],
-        )[0]
+        spec = _projections.lossless_gemv(x.shape, self.n, x.dtype, self.paired, self._tm, self._split,
+                                           shared=self.share_weights)
+        return dispatch(spec, **self._bindings, x=x)[0]

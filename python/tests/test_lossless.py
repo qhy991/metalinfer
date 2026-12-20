@@ -10,7 +10,7 @@ from metalinfer._validation import lossless_geometry
 
 
 class TestPackedProjection(unittest.TestCase):
-    @patch("metalinfer._validation.architecture", return_value="applegpu_g17d")
+    @patch("metalinfer.device.architecture", return_value="applegpu_g17d")
     def test_shared_expert_geometry(self, arch):
         w = mx.ones((512, 2048), mx.bfloat16)
         self.assertEqual(lossless_geometry(w, w, w.dtype), (512, 2048, 1, True))
@@ -108,8 +108,10 @@ class TestPackedProjection(unittest.TestCase):
         expected = LosslessBF16(interleaved.view(mx.bfloat16))
         actual = LosslessBF16(gate.view(mx.bfloat16), up.view(mx.bfloat16))
         self.assertEqual(actual.nbytes, expected.nbytes)
-        for a, b in zip(actual._params, expected._params, strict=True):
-            self.assertTrue(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item())
+        self.assertEqual(actual._bindings.keys(), expected._bindings.keys())
+        for key, a in actual._bindings.items():
+            b = expected._bindings[key]
+            self.assertTrue(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item(), key)
 
     def test_shared_fallback_uses_interleaved_source_rows(self):
         mx.random.seed(108)
@@ -133,7 +135,7 @@ class TestPackedProjection(unittest.TestCase):
         w = mx.full((256, 128), 0x7f, dtype=mx.uint16)
         bits = (w | (mx.arange(256, dtype=mx.uint16)[:, None] << 7)).astype(mx.uint16)
         proj = LosslessBF16(bits.view(mx.bfloat16), share_weights=True)
-        self.assertEqual(proj._params[2].tolist(), list(range(256)))
+        self.assertEqual(proj._bindings["descriptors"].tolist(), list(range(256)))
         # Force every group down the original-weights path.
         mixed = mx.ones((29, 256), mx.bfloat16)
         mixed[:, ::128] = 0

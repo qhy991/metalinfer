@@ -5,18 +5,12 @@ import math
 
 import mlx.core as mx
 
+from . import device
 from ._loader import compile_kernel, read_gpu_source, read_include
-from .device import architecture
 
 
 def _can_project_qk(batch, length, width, hq, hk, rotary):
-    # MLX can split the reduction for a small output matrix. Even a single
-    # BF16 rounding difference can affect every channel of a normalized head.
-    if (batch != 1 or rotary != 128 or hk != 8 or mx.__version__ != "0.32.5"
-            or architecture() != "applegpu_g17d"):
-        return False
-    return ((length, width, hq) == (4096, 4096, 32)
-            or (length in (2048, 4096) and (width, hq) == (5120, 64)))
+    return device.project_qk_mpp(batch, length, width, hq, hk, rotary, mx.__version__)
 
 
 def project_qk_norm_rope(

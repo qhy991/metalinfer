@@ -60,7 +60,7 @@ def metal_locks(lock: Path | str):
 def source_digest() -> str:
     digest = hashlib.sha256()
     for root, patterns in ((Path(__file__).parent, ("*.py", "torch/*.py")),
-                           (kernels_root(), ("gpu/*.metal", "include/*.h"))):
+                           (kernels_root(), ("gpu/*.metal", "include/*.h", "projections.json"))):
         for pattern in patterns:
             for path in sorted(root.glob(pattern)):
                 digest.update(str(path.relative_to(root)).encode())
@@ -284,6 +284,18 @@ def paired_abba(name, shape, candidate_desc, baseline_desc, candidate_fn, baseli
     }
 
 
+def check_request_phases(result: dict) -> None:
+    """Validate per-request clocks against the corresponding complete calls."""
+    first, emission = (result["phases"][key] for key in ("first_id_us", "emission_us"))
+    if result["generated_ids"] < 2:
+        raise ValueError("emission timing needs at least two returned IDs")
+    for values in (first, emission):
+        check_samples(dict(blocks=result["blocks"], candidate_us=values["candidate"], baseline_us=values["baseline"]))
+    for arm in ("baseline", "candidate"):
+        if any(a + b > total for a, b, total in zip(first[arm], emission[arm], result[arm + "_us"], strict=True)):
+            raise ValueError(f"{arm} request phases exceed total time")
+
+
 def render_md(r: dict) -> str:
     stack = f"PyTorch MPS `{r['torch_version']}`" if "torch_version" in r else f"MLX `{r['mlx_version']}`"
     lines = [
@@ -305,6 +317,20 @@ def render_md(r: dict) -> str:
     lines.extend(["", f"Candidate wins `{r['wins']}/{r['blocks']}` pairs. "
                       f"Median change `{r['median_delta_pct']:+.2f}%`. "
                       f"Recommendation `{r['recommendation']}`.", ""])
+    if "phases" in r:
+        lines.extend([
+            "Time to first ID starts before encoding. Emission spans the remaining "
+            "IDs through iterator exhaustion. Final synchronization and text decoding "
+            "count only toward total time. Values are medians (min to max).", "",
+            "| Arm | First ID (ms) | Subsequent IDs (tokens/s) |",
+            "| --- | ---: | ---: |",
+        ])
+        for arm in ("baseline", "candidate"):
+            first = [x / 1000 for x in r["phases"]["first_id_us"][arm]]
+            rate = [(r["generated_ids"] - 1) * 1e6 / x for x in r["phases"]["emission_us"][arm]]
+            cells = [f"{statistics.median(v):.2f} ({min(v):.2f} to {max(v):.2f})" for v in (first, rate)]
+            lines.append(f"| {arm.capitalize()} | " + " | ".join(cells) + " |")
+        lines.append("")
     if r.get("scope"):
         lines.extend([r["scope"], "", "The JSON includes the harness and checkpoint digests.", ""])
     return "\n".join(lines)

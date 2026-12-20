@@ -52,7 +52,7 @@ class TestPreparation(unittest.TestCase):
             count = min(8, n)
             self.assertTrue(mx.array_equal(mi.qsa_block_mask(y, count), mi.qsa_block_mask(ref, count)).item())
 
-    @patch("metalinfer._qsa.architecture", return_value="other")
+    @patch("metalinfer.device.architecture", return_value="other")
     def test_portable_rotation(self, _architecture):
         pos = mx.array([0, 127, 32768], mx.uint32)
         q, k, w = _bf(3, 4, 512), _bf(3, 2, 256), mx.random.normal((256,))
@@ -89,7 +89,7 @@ class TestGatedAttention(unittest.TestCase):
         mx.random.seed(283)
 
     def test_decode_schedule(self):
-        from metalinfer._qsa import _qsa_splits
+        from metalinfer.device import qsa_splits
 
         for n in (1023, 1024, 8193, 16383, 16384, 65535, 65536):
             with self.subTest(length=n):
@@ -104,7 +104,7 @@ class TestGatedAttention(unittest.TestCase):
                     self.assertEqual(actual.shape, ref.shape)
                     self.assertTrue(mx.array_equal(actual, ref).item(), (n, mx.sum(actual != ref).item()))
                     if n >= 1024:
-                        direct = mi.qsa_gated_attention(q, k, v, p, visible, splits=_qsa_splits(n))
+                        direct = mi.qsa_gated_attention(q, k, v, p, visible, splits=qsa_splits(n))
                         self.assertTrue(mx.allclose(direct, ref, atol=0.003, rtol=0.02).item())
 
     def test_strides_and_empty_splits(self):

@@ -26,7 +26,7 @@ class TestGreedyHead(unittest.TestCase):
         for x in (w[:, :127], w.astype(mx.float32), w[:0]):
             with self.assertRaises(ValueError):
                 head(x)
-        with patch("metalinfer._greedy.architecture", return_value="other"):
+        with patch("metalinfer.device.architecture", return_value="other"):
             self.assertFalse(mi.GreedyHead(mx.zeros((151936, 1024), mx.bfloat16)).screened)
 
 

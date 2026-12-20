@@ -5,19 +5,20 @@ import mlx.core as mx
 import mlx.nn as nn
 
 import metalinfer as mi
+from metalinfer import _projections
 from metalinfer import ops
 from metalinfer.device import architecture
 
 
 class TestMPP(unittest.TestCase):
-    @patch("metalinfer.ops.architecture", return_value="applegpu_g17d")
+    @patch("metalinfer.device.architecture", return_value="applegpu_g17d")
     def test_encoder_tiling_applies_only_to_measured_layouts(self, arch):
-        self.assertEqual(ops._swiglu_stripe(1024, 12288, 4096), 16)
-        self.assertEqual(ops._swiglu_stripe(2048, 25600, 5120), 32)
+        self.assertEqual(_projections.swiglu_stripe(1024, 12288, 4096), 16)
+        self.assertEqual(_projections.swiglu_stripe(2048, 25600, 5120), 32)
         for dims in [(128, 25600, 5120), (1024, 6144, 2048), (320, 12288, 4096)]:
-            self.assertEqual(ops._swiglu_stripe(*dims), 1)
+            self.assertEqual(_projections.swiglu_stripe(*dims), 1)
         arch.return_value = ""
-        self.assertEqual(ops._swiglu_stripe(1024, 12288, 4096), 1)
+        self.assertEqual(_projections.swiglu_stripe(1024, 12288, 4096), 1)
 
     def test_invalid_shapes(self):
         w = mx.ones((128, 64), mx.bfloat16)
@@ -42,5 +43,5 @@ class TestMPP(unittest.TestCase):
             self.assertTrue(mx.array_equal(got, ref).item(), (shape, n, mx.sum(got != ref).item()))
             for stripe in (2, 4, 8, 16, 32):
                 if x.size // k % (64 * stripe) == 0:
-                    got = ops._mpp_swiglu_gemm(gate, up, x, 64, 64, 64, 4, stripe)
+                    got = ops._mpp_swiglu_gemm(gate, up, x, stripe)
                     self.assertTrue(mx.array_equal(got, ref).item(), (shape, n, stripe))

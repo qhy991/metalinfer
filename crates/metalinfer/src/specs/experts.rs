@@ -1,6 +1,6 @@
 //! Routed expert projection builders. The route plan is reusable across
 //! interleaved low-bit and separate gate/up matrices.
-use crate::{DType, KernelSpec, OutputSpec, TemplateArg};
+use crate::{DType, ExactnessClass, KernelSpec, OutputSpec, TemplateArg};
 
 /// The down projection consumes one activation per routed pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +62,7 @@ fn selected_experts(
             vec!["act", "ids", "down"],
         ),
     };
+    spec.exactness = if fp8 { ExactnessClass::Quantized } else { ExactnessClass::ReorderedFp32 };
     let (output, shape, tile) = match stage {
         MoeStage::SwiGLU => ("act", vec![rows * top_k, n], 2),
         MoeStage::Down => ("y", vec![rows, top_k, 1, n], 4),

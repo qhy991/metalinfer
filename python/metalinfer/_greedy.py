@@ -3,14 +3,8 @@ from __future__ import annotations
 
 import mlx.core as mx
 
-from .device import architecture
+from . import device
 from ._loader import compile_kernel, read_gpu_source, read_include
-
-# Vocabulary projections measured on local MLX-LM and Qwen4 checkpoints.
-_LAYOUTS = {
-    (248320, 1024), (248100, 1024), (151936, 1024),
-    (130560, 2048), (151936, 2048), (248320, 2048),
-}
 
 
 def _kernel(name, inputs, outputs, header=None, *, atomic=False):
@@ -138,25 +132,19 @@ class GreedyHead:
         self.bits = None
         self.screened = False
         self.grouped = False
-        if implementation == "full" or (implementation == "auto" and weight.shape not in _LAYOUTS):
-            return
-        if (self._h not in (1024, 2048) or not 4096 <= self._v <= 262144
-                or mx.default_device() != mx.gpu or mx.__version__ != "0.32.5"
-                or architecture() != "applegpu_g17d"):
+        screen = device.greedy_screen(weight.shape, implementation, mx.__version__,
+                                      on_gpu=mx.default_device() == mx.gpu)
+        if screen is None:
             if implementation == "screen":
-                raise ValueError("screen needs MLX 0.32.5 on applegpu_g17d, width 1024 or 2048 "
-                                 "and a vocabulary of 4096 to 262144")
+                raise ValueError(f"screen needs MLX {device.MLX_VERSION} on {device.G17D}, "
+                                 "width 1024 or 2048 and a vocabulary of 4096 to 262144")
             return
         if not mx.all(mx.abs(weight) <= 2.0**32).item():
             if implementation == "screen":
                 raise ValueError("screen requires finite weights of magnitude at most 2^32")
             return
-        # At width 2048 the extra bit limits expensive rechecks on
-        # diffuse logits. Only the screening copy is quantized.
-        self.bits = 4 if self._h == 1024 else 5
-        # On the ASR projection, grouping channels of similar variation
-        # tightens the L2 bound for hidden rows with strong outliers.
-        self.grouped = weight.shape == (151936, 2048) if group_columns is None else group_columns
+        self.bits, grouped = screen
+        self.grouped = grouped if group_columns is None else group_columns
         self._order = None
         if self.grouped:
             sample = weight[:16384].astype(mx.float32)

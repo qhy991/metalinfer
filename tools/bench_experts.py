@@ -93,7 +93,7 @@ def _layer(tensors, layer, x, top_k, count, fp8, routing, correlated, synthetic,
         plan = _route(ids, len(experts), top_k) if routing == "shared" else None
         expected_act, expected_down = activate().reshape(-1, hidden), stock()
         for vectorized in ((False, True) if compare_decode else (False,)):
-            act = _block_project(x, ids, g, gs, u, *((us,) if fp8 else ()), tile=2, plan=plan,
+            act = _block_project(x, ids, g, gs, u, *((us,) if fp8 else ()), plan=plan,
                                  vectorized=vectorized)
             for name, a, b in (("SwiGLU", act, expected_act), ("down", candidate(vectorized), expected_down)):
                 if not mx.array_equal(a, b).item():

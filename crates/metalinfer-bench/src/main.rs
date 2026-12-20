@@ -494,14 +494,12 @@ fn gate_causal_depthwise_conv() -> Result<(), String> {
     let out = Tensor::allocate(device, &[1, length, channels], DType::BF16)
         .map_err(|e| e.to_string())?;
 
-    let mut spec = specs::causal_depthwise_conv(channels);
-    spec.output_shapes[0].shape = vec![1, length, channels];
-    let time = 1usize << length.ilog2().min(5);
+    let (spec, grid, group) = specs::causal_depthwise_conv_launch(length, channels);
 
     let mut stream = launcher.device().stream();
     launcher
         .launch(&mut stream, &spec, &[x_t, w_t, len_s, tap_s], std::slice::from_ref(&out),
-            [channels, length, 1], [1024 / time, time, 1])
+            grid, group)
         .map_err(|e| e.to_string())?;
     stream.run();
 

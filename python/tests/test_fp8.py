@@ -35,7 +35,7 @@ class TestBlockFP8(unittest.TestCase):
             a = mx.gather_mm(x[:, None, None], gate.swapaxes(1, 2), rhs_indices=ids)
             b = mx.gather_mm(x[:, None, None], up.swapaxes(1, 2), rhs_indices=ids)
             expected_act = nn.silu(a) * b
-            act = _block_project(x, ids, g, gs, u, us, tile=2)
+            act = _block_project(x, ids, g, gs, u, us)
             self.assertTrue(mx.array_equal(act, expected_act.reshape(-1, h)).item(), (k, h))
             ref = mx.gather_mm(expected_act, down.swapaxes(1, 2), rhs_indices=ids)
             self.assertTrue(mx.array_equal(mi.bf16_swiglu_down(x, gate, up, down, ids), ref).item())
@@ -55,7 +55,7 @@ class TestBlockFP8(unittest.TestCase):
         scales = mx.array([[[0.00034], [0.00164]]])
         ids = mx.zeros((4, 1), mx.uint32)
         x = mx.eye(128, dtype=mx.bfloat16)[:4]
-        out = _block_project(x, ids, w, scales, tile=4, vectorized=True)
+        out = _block_project(x, ids, w, scales, vectorized=True)
         self.assertTrue(mx.array_equal(out[:, 0, 0], expand(w, scales)[0, :, :4].T).item())
 
     def test_automatic_bf16_routing(self):
@@ -67,7 +67,7 @@ class TestBlockFP8(unittest.TestCase):
                 ("applegpu_g17d", 1, "auto", False), ("applegpu_g17d", 8, "direct", False)):
             x = mx.zeros((rows, 2048), mx.bfloat16)
             ids = mx.zeros((rows, 16), mx.uint32)
-            with patch.object(_moe, "architecture", return_value=arch), \
+            with patch("metalinfer.device.architecture", return_value=arch), \
                  patch.object(_moe, "_route", wraps=_moe._route) as plan:
                 mi.bf16_swiglu_down(x, gate, gate, down, ids, routing=routing)
                 self.assertEqual(plan.called, grouped and mx.__version__ == "0.32.5")
@@ -87,7 +87,7 @@ class TestBlockFP8(unittest.TestCase):
                 ("other", "0.32.5", 8, 8, {}, False, False)):
             x = mx.zeros((rows, 2048), mx.bfloat16)
             ids = mx.zeros((rows, top_k), mx.uint32)
-            with patch.object(_moe, "architecture", return_value=arch), patch.object(mx, "__version__", version), \
+            with patch("metalinfer.device.architecture", return_value=arch), patch.object(mx, "__version__", version), \
                  patch.object(_moe, "_block_project") as project:
                 mi.block_fp8_swiglu_down(x, gate, scales, gate, scales, down, ds, ids, **options)
                 self.assertEqual(project.call_count, 2)

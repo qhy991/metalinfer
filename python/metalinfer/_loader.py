@@ -5,6 +5,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from ._contracts import Dispatch
 from ._paths import list_gpu_kernels, read_gpu_source, read_include
 
 
@@ -29,4 +30,16 @@ def compile_kernel(
     )
 
 
-__all__ = ["compile_kernel", "list_gpu_kernels", "read_gpu_source", "read_include"]
+def dispatch(spec: Dispatch, **inputs):
+    kernel = compile_kernel(
+        "metalinfer_" + spec.name, spec.inputs, tuple(o.name for o in spec.outputs),
+        read_gpu_source(spec.body), header=spec.header, ensure_row_contiguous=spec.row_contiguous,
+    )
+    return kernel(
+        inputs=[inputs[name] for name in spec.inputs], template=list(spec.templates),
+        grid=spec.grid, threadgroup=spec.threadgroup,
+        output_shapes=[o.shape for o in spec.outputs], output_dtypes=[o.dtype for o in spec.outputs],
+    )
+
+
+__all__ = ["compile_kernel", "dispatch", "list_gpu_kernels", "read_gpu_source", "read_include"]

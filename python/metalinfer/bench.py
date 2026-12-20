@@ -890,7 +890,7 @@ def bench_h3_gate_adaln_quantize_int8(blocks: int) -> dict:
 
 
 def bench_paged_attention_decode(
-    blocks: int, *, case: tuple[int, ...] | None = None, single: bool = False,
+    blocks: int, *, case: tuple[int, ...] | None = None, single: bool = False, auto: bool = False,
 ) -> dict:
     """Time already resident pages against stock gathered SDPA or a single dispatch."""
     mx.random.seed(29)
@@ -914,7 +914,7 @@ def bench_paged_attention_decode(
     valid_mask = pos < context_lens[:, None, None, None]
     mx.eval(q, k_cache, v_cache, block_table, context_lens, valid_mask)
 
-    def cand(parts=splits):
+    def cand(parts="auto" if auto else splits):
         return mi.paged_attention_decode(
             q, k_cache, v_cache, block_table, context_lens, scale=scale, splits=parts
         )
@@ -928,6 +928,8 @@ def bench_paged_attention_decode(
         ).squeeze(2)
 
     def parity() -> str:
+        if auto and not mx.array_equal(cand(), cand(splits)).item():
+            raise ValueError("paged auto disagrees with explicit split count")
         ref = stock().astype(mx.float32)
         diffs = [mx.max(mx.abs(cand(p).astype(mx.float32) - ref)).item()
                  for p in dict.fromkeys((splits, 1))]
@@ -940,9 +942,9 @@ def bench_paged_attention_decode(
     if case:
         name = f"paged_b{bsz}_h{hq}_kv{hkv}_d{d}_l{ctx}_s{splits}_vs_{'single' if single else 'stock'}"
     result = _paired_abba(
-        name=name,
+        name=("auto_" + name) if auto else name,
         shape=f"B={bsz}, Hq={hq}, Hkv={hkv}, D={d}, block_size={blk_sz}, lengths={lengths}, BF16",
-        candidate_desc=f"metalinfer.paged_attention_decode (splits={splits})",
+        candidate_desc=f"metalinfer.paged_attention_decode (splits={splits})" + (" via auto" if auto else ""),
         baseline_desc=("metalinfer.paged_attention_decode (splits=1)" if single else
                        "MLX stock (block-table KV gather + transpose + mx.fast.scaled_dot_product_attention)"),
         candidate_fn=cand,

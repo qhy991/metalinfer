@@ -188,6 +188,12 @@ def check_checkpoint(path: Path, data: dict) -> None:
         raise ValueError("missing checkpoint digests")
     for digest in data["checkpoint_sha256"].values():
         check_digest(digest)
+    if "phases" in data or "prompt_sha256" in data or re.search(r"_text[0-9a-f]{12}(?:_|$)", data["kernel"]):
+        check_digest(data["prompt_sha256"])
+        if (f"_text{data['prompt_sha256'][:12]}" not in data["kernel"]
+                or "tokenizer.json" not in data["checkpoint_sha256"] or not data["tokenizers_version"]):
+            raise ValueError("missing text request identity")
+        measurement.check_request_phases(data)
     suffix = re.search(r"_w([0-9a-f]{12})$", data["kernel"])
     if suffix:
         manifest = json.dumps(data["checkpoint_sha256"], sort_keys=True, separators=(",", ":")).encode()

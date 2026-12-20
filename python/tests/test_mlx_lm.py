@@ -37,7 +37,7 @@ class TestMLXLM(unittest.TestCase):
         self.gdn = self.model.layers[0].linear_attn
 
     def view(self, model=None, **options):
-        with patch.object(adapter, "architecture", return_value="applegpu_g17d"):
+        with patch("metalinfer.device.architecture", return_value="applegpu_g17d"):
             return adapter.optimize(self.model if model is None else model, **options)
 
     def test_request_gate_can_be_repeated(self):
@@ -52,6 +52,54 @@ class TestMLXLM(unittest.TestCase):
         with patch.object(bench_mlx_lm, "generate_step", return_value=[(-1, None)] * 3):
             with self.assertRaisesRegex(ValueError, "generated IDs"):
                 gate()
+
+    def test_request_probes_without_layer_substitutions(self):
+        from types import SimpleNamespace
+
+        tools = str(Path(__file__).resolve().parents[2] / "tools")
+        with patch.object(sys, "path", [tools, *sys.path]):
+            import bench_mlx_lm
+
+        args = SimpleNamespace(case="generate", model=None, text_backbone=None, only=None,
+                               prompt=4, prefix_length=3, top_k=20, top_p=0.95)
+        with patch("metalinfer.device.architecture", return_value="applegpu_g16g"), \
+                patch("metalinfer.device.device_name", return_value="Apple M4"), \
+                patch.object(bench_mlx_lm, "_fingerprint", return_value={}), \
+                patch.object(bench_mlx_lm, "_local_config", return_value=({}, None)), \
+                patch.object(bench_mlx_lm, "_load", return_value=self.model):
+            with self.assertRaisesRegex(ValueError, "applegpu_g16g"):
+                bench_mlx_lm._prepare(args)
+            args.case = "sampled"
+            with self.assertRaisesRegex(ValueError, "no qualified sampler"):
+                bench_mlx_lm._prepare(args)
+            self.model.model.embed_tokens.weight = mx.zeros((151936, 128), mx.bfloat16)
+            for args.case in ("sampled", "prefix", "prefix_extend"):
+                with self.subTest(case=args.case):
+                    self.assertTrue(callable(bench_mlx_lm._prepare(args)))
+            with patch.object(mx, "default_device", return_value=mx.cpu):
+                with self.assertRaisesRegex(ValueError, "GPU"):
+                    bench_mlx_lm._prepare(args)
+            with patch.object(mlx_lm, "__version__", "other"):
+                with self.assertRaisesRegex(ValueError, "mlx-lm=="):
+                    bench_mlx_lm._prepare(args)
+
+    def test_text_request_clocks_exclude_warmup_and_gate(self):
+        from tokenizers import Tokenizer, models
+
+        tools = str(Path(__file__).resolve().parents[2] / "tools")
+        with patch.object(sys, "path", [tools, *sys.path]):
+            import bench_mlx_lm
+
+        tokenizer = Tokenizer(models.WordLevel({"hello": 0, "world": 1}))
+        phases = {}
+        candidate, reference, gate, *_ = bench_mlx_lm._request_case(
+            self.model, self.model, mx.array([0]), 3, sampled=False, text=(tokenizer, "hello"), phases=phases)
+        self.assertEqual(candidate(), reference())
+        self.assertIn("identical decoded text", gate())
+        with patch.object(bench_mlx_lm, "perf_counter_ns", side_effect=(0, 1000, 4000, 5000, 7000, 11000)):
+            self.assertEqual(candidate(), reference())
+        self.assertEqual(phases["first_id_us"], {"candidate": [1.], "baseline": [2.]})
+        self.assertEqual(phases["emission_us"], {"candidate": [3.], "baseline": [4.]})
 
     def test_nucleus_requests(self):
         tools = str(Path(__file__).resolve().parents[2] / "tools")
@@ -82,7 +130,7 @@ class TestMLXLM(unittest.TestCase):
                 self.assertEqual((call.kwargs["top_k"], call.kwargs["top_p"]), (64, 0.9))
 
     def test_inspect_model(self):
-        with patch.object(adapter, "architecture", return_value="applegpu_g17d"):
+        with patch("metalinfer.device.architecture", return_value="applegpu_g17d"):
             with patch.object(mx, "eval", side_effect=AssertionError):
                 plan = adapter.inspect_model(self.model)
             self.assertEqual(plan, adapter.InferencePlan(2, (0,), ()))
@@ -95,7 +143,7 @@ class TestMLXLM(unittest.TestCase):
             self.model.eval()
             with patch.dict("os.environ", MLX_GDN_PACKED="0"):
                 self.assertIn("MLX_GDN_PACKED", adapter.inspect_model(self.model).reason)
-        with patch.object(adapter, "architecture", return_value="other"):
+        with patch("metalinfer.device.architecture", return_value="other"):
             self.assertIn("other", adapter.inspect_model(self.model).reason)
 
     def test_inference_view(self):
@@ -197,7 +245,7 @@ class TestMLXLM(unittest.TestCase):
 
     def test_unsupported(self):
         self.assertIs(self.view(gdn=False), self.model)
-        with patch.object(adapter, "architecture", return_value="unqualified"):
+        with patch("metalinfer.device.architecture", return_value="unqualified"):
             self.assertIs(adapter.optimize(self.model), self.model)
         with patch.dict("os.environ", MLX_GDN_PACKED="0"):
             self.assertIs(self.view(), self.model)
@@ -271,12 +319,12 @@ class TestMLXLM(unittest.TestCase):
                 self.model.eval()
             direct = self.view()
             with patch.object(adapter, "_can_pack", return_value=True):
-                with patch.object(adapter, "architecture", return_value="applegpu_g17d"), \
+                with patch("metalinfer.device.architecture", return_value="applegpu_g17d"), \
                      patch.object(mx, "eval", side_effect=AssertionError):
                     plan = adapter.inspect_model(direct, pack=True)
                 self.assertTrue(plan.pack)
                 packed = self.view(direct, pack=True)
-                with patch.object(adapter, "architecture", return_value="applegpu_g17d"), \
+                with patch("metalinfer.device.architecture", return_value="applegpu_g17d"), \
                      patch.object(mx, "eval", side_effect=AssertionError):
                     shared_plan = adapter.inspect_model(direct, pack="shared")
                 shared = self.view(direct, pack="shared")
@@ -310,6 +358,31 @@ class TestMLXLM(unittest.TestCase):
     def test_invalid_packing_mode(self):
         with self.assertRaisesRegex(ValueError, "pack must be"):
             self.view(pack="other")
+
+    def test_m4_requires_the_complete_opt_in_qwen3_layout(self):
+        args = adapter.qwen3.ModelArgs(
+            model_type="qwen3", hidden_size=1024, intermediate_size=3072, num_hidden_layers=28,
+            num_attention_heads=16, num_key_value_heads=8, head_dim=128, rms_norm_eps=1e-6,
+            vocab_size=151936, max_position_embeddings=40960, tie_word_embeddings=True, rope_theta=1e6)
+        model = adapter.qwen3.Model(args)
+        model.set_dtype(mx.bfloat16)
+        model.eval()
+        with patch("metalinfer.device.architecture", return_value="applegpu_g16g"), \
+                patch("metalinfer.device.device_name", return_value="Apple M4") as name, \
+                patch.object(mx, "eval", side_effect=AssertionError):
+            plan = adapter.inspect_model(model, pack=True)
+            self.assertTrue(plan.pack)
+            self.assertEqual(plan.swiglu_layers, tuple(range(28)))
+            self.assertGreater(plan.pack_min_nbytes, 0)
+            self.assertIs(adapter.optimize(model), model)
+            self.assertIs(adapter.optimize(model, pack="shared"), model)
+            self.assertIs(adapter.optimize(model, pack=True, swiglu=False), model)
+            self.assertIs(adapter.optimize(self.model, pack=True), self.model)
+            name.return_value = "Apple M4 Pro"
+            self.assertIs(adapter.optimize(model, pack=True), model)
+            name.return_value = "Apple M4"
+            model.layers[-1].mlp.gate_proj.set_dtype(mx.float16)
+            self.assertIs(adapter.optimize(model, pack=True), model)
 
     def test_load_local_text_and_asr(self):
         cfg = dict(model_type="qwen3", hidden_size=128, num_hidden_layers=1,
