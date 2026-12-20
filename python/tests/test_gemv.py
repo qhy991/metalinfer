@@ -19,6 +19,26 @@ class TestGemv(unittest.TestCase):
             self.assertTrue(mx.array_equal(y, expected.astype(w.dtype)).item(), (rows, n, k))
             self.assertTrue(mx.array_equal(router, expected).item(), (rows, n, k))
 
+    def test_decode_rounding_matches_individual_rows(self):
+        mx.random.seed(4413)
+        for n, k, dtype in ((5, 63, mx.float32), (13, 65, mx.float16), (16, 1024, mx.bfloat16),
+                            (19, 1043, mx.float32), (4096, 256, mx.bfloat16)):
+            with self.subTest(n=n, k=k, dtype=dtype):
+                x = mx.random.normal((3, 2, k)).astype(dtype)
+                w = mx.random.normal((n, k)).astype(dtype)
+
+                def project(rows, weights):
+                    return mx.concatenate([rows[i:i + 1] @ weights.T for i in range(len(rows))])
+
+                refs = [project(rows, w) for rows in x]
+                self.assertTrue(mx.array_equal(mi.multirow_gemv(w, x[0]), refs[0]).item())
+                a, b, c = n // 3, n // 2, 3 * n // 4
+                expected = mx.concatenate([refs[0][:, :a], refs[1][:, a:b], refs[2][:, b:c], refs[0][:, c:]], axis=1)
+                self.assertTrue(mx.array_equal(mi.multirow_gemv_qkv3(w, x, a, b, c), expected).item())
+                wb, xf = w.astype(mx.bfloat16), x[0].astype(mx.float32)
+                exact = project(xf, wb.astype(mx.float32))
+                self.assertTrue(mx.array_equal(mi.multirow_gemv_router16(wb, xf), exact).item())
+
     def test_unaligned_qkv_routes(self):
         for rows in (1, 4, 17):
             for n, k, splits in ((15, 1024, (5, 9, 13)), (13, 71, (4, 8, 12)),

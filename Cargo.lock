@@ -122,6 +122,8 @@ version = "0.1.0"
 dependencies = [
  "metal",
  "objc",
+ "serde",
+ "serde_json",
  "tap",
  "thiserror",
 ]

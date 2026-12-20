@@ -41,6 +41,7 @@ def doctor(backend: str | None) -> int:
             return 1
         try:
             import mlx_lm
+            from . import device
             from .mlx_lm import unavailable_reason
 
             version = _check_mlx()
@@ -48,7 +49,8 @@ def doctor(backend: str | None) -> int:
         except (ImportError, OSError, RuntimeError, AttributeError) as exc:
             print(f"MLX-LM check failed · {exc}")
             return 1
-        print(f"MLX {version} · MLX-LM {mlx_lm.__version__} · {reason or 'inference view available'}")
+        available = "Qwen3-0.6B BF16 with pack=True" if device.is_m4() else "inference view available"
+        print(f"MLX {version} · MLX-LM {mlx_lm.__version__} · {reason or available}")
         return int(reason is not None)
     passed = failed = 0
     for name, check in (("mlx", _check_mlx), ("torch", _check_torch)):
@@ -85,7 +87,7 @@ def main() -> int:
     inspect.add_argument("--text-backbone", choices=("d3", "minicpm-ocr", "qwen3-asr"))
     inspect.add_argument("--only", choices=("gdn", "mlp"), help="Restrict layer substitutions")
     tune = commands.add_parser("tune", help="Compare MLX implementations offline and save local profiles")
-    tune.add_argument("--op", choices=("all", "sampling", "topk", "merge", "mass", "adaptive", "nucleus",
+    tune.add_argument("--op", choices=("all", "auto", "sampling", "topk", "merge", "mass", "adaptive", "nucleus",
                                       "moe", "packed", "prefill", "paged", "paged-mlx"), default="all")
     tune.add_argument("--case", nargs="+", metavar="VALUE",
                       help="One topk/merge/mass/adaptive case (ROWS VOCAB K P), nucleus case "

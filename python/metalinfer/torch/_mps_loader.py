@@ -3,7 +3,7 @@
 Reads the exact same body-only `.metal` files from `kernels/gpu/` (single source
 of truth shared with MLX and Rust native Metal), wraps them with a complete
 `[[kernel]]` signature supporting:
-- read-only `const device T*` inputs
+- read-only `const device T*` tensors and `const device int&` scalars
 - freshly allocated `device T*` outputs
 - true zero-copy in-place mutable `device T*` (`inout`) bindings (e.g. PagedAttention KV cache)
 - compile-time dtype/int/bool template specialization
@@ -12,10 +12,11 @@ and compiles them via `torch.mps.compile_shader`.
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Any, Sequence
+from typing import Any
 
 import torch
 
+from .._contracts import Dispatch
 from .._paths import read_gpu_source, read_include
 
 _DTYPE_TO_MSL: dict[torch.dtype, str] = {
@@ -66,7 +67,8 @@ def _build_msl_source(
     params: list[str] = []
     buf_idx = 0
     for pname, msl_t in input_specs:
-        params.append(f"    device const {msl_t}* {pname} [[buffer({buf_idx})]]")
+        arg_type = msl_t if msl_t.endswith("&") else msl_t + "*"
+        params.append(f"    device const {arg_type} {pname} [[buffer({buf_idx})]]")
         buf_idx += 1
     for pname, msl_t in mutable_specs:
         params.append(f"    device {msl_t}* {pname} [[buffer({buf_idx})]]")
@@ -105,6 +107,49 @@ def compile_mps_kernel(
     return getattr(lib, fn_name)
 
 
+@lru_cache(maxsize=128)
+def _compile_dispatch(spec: Dispatch, input_specs, uint_buffers):
+    templates = tuple(
+        (name, "bool", value) if isinstance(value, bool) else
+        (name, "int", value) if isinstance(value, int) else (name, "dtype", dtype_to_msl(value))
+        for name, value in spec.templates
+    )
+    return compile_mps_kernel(
+        "metalinfer_" + spec.name, spec.body, input_specs,
+        tuple((o.name, "uint" if o.name in uint_buffers else dtype_to_msl(o.dtype)) for o in spec.outputs),
+        templates, header=spec.header,
+    )
+
+
+@lru_cache(maxsize=256)
+def _metadata(values, dtype):
+    return torch.tensor(values, dtype=dtype, device="mps")
+
+
+def dispatch(spec: Dispatch, *, uint_buffers=(), **inputs):
+    args = []
+    bindings = []
+    for name, suffix in spec.input_bindings:
+        tensor = inputs[name]
+        if suffix == "_shape":
+            value, msl = _metadata(tuple(tensor.shape), torch.int32), "int"
+        elif suffix == "_strides":
+            value, msl = _metadata(tensor.stride(), torch.int64), "int64_t"
+        elif suffix == "_ndim":
+            value, msl = scalar_i32(tensor.ndim), "int&"
+        elif isinstance(tensor, int):
+            value, msl = scalar_i32(tensor), "int&"
+        else:
+            value = tensor
+            msl = "uint" if name in uint_buffers else dtype_to_msl(tensor.dtype)
+        args.append(value)
+        bindings.append((name + suffix, msl))
+    kernel = _compile_dispatch(spec, tuple(bindings), uint_buffers)
+    outputs = tuple(torch.empty(o.shape, dtype=o.dtype, device="mps") for o in spec.outputs)
+    kernel(*args, *outputs, threads=spec.grid, group_size=spec.threadgroup)
+    return outputs
+
+
 def ensure_mps_contiguous(t: torch.Tensor, name: str) -> torch.Tensor:
     if t.device.type != "mps":
         raise ValueError(f"tensor `{name}` must be on device 'mps', got {t.device}")
@@ -113,6 +158,7 @@ def ensure_mps_contiguous(t: torch.Tensor, name: str) -> torch.Tensor:
 
 __all__ = [
     "compile_mps_kernel",
+    "dispatch",
     "dtype_to_msl",
     "ensure_mps_contiguous",
     "read_gpu_source",

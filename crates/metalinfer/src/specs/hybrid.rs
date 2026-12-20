@@ -24,7 +24,7 @@ pub fn hyper_norm_rows(rows: usize, groups: usize, width: usize) -> (KernelSpec,
     spec.inputs = ["x", "scale", "eps"].map(String::from).to_vec();
     spec.templates = vec![("T", TemplateArg::DType(DType::BF16))];
     spec.output_shapes = vec![output("normed", &[1, rows, groups * width], DType::BF16)];
-    spec.qualified_architectures = &["applegpu_g17d"];
+    spec.qualified_architectures = &[crate::device::G17D];
     (spec, [512 * groups, rows, 1], [512, 1, 1])
 }
 
@@ -63,7 +63,7 @@ pub fn hyper_down_act(
         output("a", &[1, 1, down_rows], DType::BF16),
         output("gate", &[1, 1, groups], DType::BF16),
     ];
-    spec.qualified_architectures = &["applegpu_g17d"];
+    spec.qualified_architectures = &[crate::device::G17D];
     (spec, [256 * (out_rows / 4), 1, 1], [256, 1, 1])
 }
 
@@ -87,7 +87,7 @@ pub fn hyper_up_mix(
         ("LOWRANK", TemplateArg::Int(mid_dim as i32)),
     ];
     spec.output_shapes = vec![output("mixed", &[1, 1, width], DType::BF16)];
-    spec.qualified_architectures = &["applegpu_g17d"];
+    spec.qualified_architectures = &[crate::device::G17D];
     (spec, [256 * (width / 16), 1, 1], [256, 1, 1])
 }
 
@@ -103,7 +103,7 @@ pub fn hyper_up_mix_mpp(rows: usize) -> (KernelSpec, [usize; 3], [usize; 3]) {
         .map(|(k, v)| (k, TemplateArg::Int(v as i32)))
         .to_vec();
     spec.output_shapes = vec![output("mixed", &[rows, 2048], DType::BF16)];
-    spec.qualified_architectures = &["applegpu_g17d"];
+    spec.qualified_architectures = &[crate::device::G17D];
     (spec, [sg * 32 * (2048 / bn), rows / bm, 1], [sg * 32, 1, 1])
 }
 
@@ -180,7 +180,7 @@ pub fn qsa_indexer_scores(
     head_dim: usize,
 ) -> (KernelSpec, [usize; 3], [usize; 3]) {
     assert!(q_rows > 0 && k_rows > 0 && head_dim == 128);
-    let mut spec = KernelSpec::new("qsa_indexer_scores", gpu_body!("qsa_indexer_scores.metal"));
+    let mut spec = KernelSpec::new("qsa_indexer_scores", gpu_body!("qsa_indexer_scores.metal")).with_exactness(ExactnessClass::ReorderedFp32);
     spec.inputs = ["q", "k", "params"].map(String::from).to_vec();
     spec.output_shapes = vec![output("out", &[1, q_rows, k_rows], DType::F32)];
     (
@@ -224,7 +224,7 @@ pub fn qsa_block_mask(
     assert!(rows > 0 && (1..=32768).contains(&blocks));
     assert!((1..=blocks).contains(&top_k) && tail < 4);
     // Register-heavy long rows can cap virtual GPUs below 1024 threads.
-    let max_groups = if crate::device::system_architecture() == "applegpu_g17d" { 32 } else { 8 };
+    let max_groups = if crate::device::system_is_g17d() { 32 } else { 8 };
     let groups = blocks.div_ceil(256).min(max_groups);
     let threads = 32 * groups;
     let mut spec = KernelSpec::new("qsa_block_mask", gpu_body!("qsa_decode_select_mask.metal"));
@@ -251,8 +251,9 @@ pub fn qsa_prep_qk(
     kv_heads: usize,
 ) -> (KernelSpec, [usize; 3], [usize; 3]) {
     assert!(rows > 0 && kv_heads > 0 && query_heads > 0 && query_heads % kv_heads == 0);
-    let mut spec = KernelSpec::new("qsa_prep_qk", gpu_body!("qsa_prep_qk.metal"));
-    spec.header = include_hdr!("qsa_rope.h").into();
+    let mut spec = KernelSpec::new("qsa_prep_qk", gpu_body!("qsa_prep_qk.metal"))
+        .header(include_hdr!("qsa_rope.h"))
+        .with_fp_contract_off();
     spec.inputs = [
         "q_proj",
         "k_proj",
@@ -283,8 +284,10 @@ pub fn qsa_decode_scores(blocks: usize) -> (KernelSpec, [usize; 3], [usize; 3]) 
     let mut spec = KernelSpec::new(
         "qsa_decode_scores",
         gpu_body!("qsa_decode_index_score.metal"),
-    );
-    spec.header = include_hdr!("qsa_rope.h").into();
+    )
+    .header(include_hdr!("qsa_rope.h"))
+    .with_fp_contract_off()
+    .with_exactness(ExactnessClass::ReorderedFp32);
     spec.inputs = [
         "q_raw",
         "pooled_keys",
@@ -328,7 +331,7 @@ pub fn qsa_attention_pass1(
             gpu_body!("qsa_dense_sdpa_pass1.metal"),
         )
     }
-    .strided();
+    .strided().with_exactness(ExactnessClass::ReorderedFp32);
     spec.header = [include_hdr!("limits.h"), include_hdr!("qsa_sdpa.h")].join("\n");
     spec.inputs = ["queries", "keys", "values", "scale"]
         .map(String::from)
@@ -358,7 +361,7 @@ pub fn qsa_attention_pass2(
     let mut spec = KernelSpec::new(
         "qsa_sdpa_pass2_gate",
         gpu_body!("qsa_sdpa_pass2_gate.metal"),
-    );
+    ).with_exactness(ExactnessClass::ReorderedFp32);
     spec.header = [include_hdr!("limits.h"), include_hdr!("bf16_math.h")].join("\n");
     spec.inputs = ["partials", "sums", "maxs", "q_proj"]
         .map(String::from)

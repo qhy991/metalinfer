@@ -8,6 +8,7 @@ import math
 import mlx.core as mx
 
 import metalinfer as mi
+from metalinfer import _projections
 from metalinfer import bench, ops
 from metalinfer._rope import _can_project_qk
 import checkpoint_bench
@@ -61,11 +62,11 @@ def _mlp(args, layout, weight, raw, eps):
     reference = stock
     baseline = "MLX gate and up projections with MLX-LM SwiGLU"
     if args.case == "text_mlp_tiles":
-        if ops._swiglu_stripe(args.rows, hidden, width) == 1:
+        if _projections.swiglu_stripe(args.rows, hidden, width) == 1:
             raise ValueError("no alternate tile order for this shape")
 
         def reference():
-            return ops._mpp_swiglu_gemm(gate, up, x, 64, 64, 64, 4, 1)
+            return ops._mpp_swiglu_gemm(gate, up, x, 1)
 
         baseline = "MetalInfer MPP, one input row tile per stripe"
 

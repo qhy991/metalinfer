@@ -20,7 +20,9 @@ uv run --locked --extra mlx-lm --python 3.12 metalinfer inspect "$MODEL"
 | `pack_eligible` | 该配置能否额外准备无损 BF16 权重。 |
 | `pack_min_nbytes`、`pack_max_nbytes` | 打包后额外常驻字节数的上下界。另需为原模型、缓存和临时张量留出内存。 |
 
-当前自动选择已在 Apple M5 Ultra（`applegpu_g17d`）、MLX 0.32.5、MLX-LM 0.32.2 上验证。其他设备或版本保留原有模型调用。独立算子的支持范围见[英文指南](local-models.md)。
+当前推理视图使用 MLX 0.32.5 和 MLX-LM 0.32.2。Apple M5 Ultra（`applegpu_g17d`）按层选择算子。普通 Apple M4（`applegpu_g16g`）支持下方的 Qwen3-0.6B 无损打包。其他设备或版本保留原有模型调用。独立算子的支持范围见[英文指南](local-models.md)。
+
+在 Mac mini M4 上加载 Qwen3-0.6B BF16 后，检查 `pack_eligible`。为真时，在请求循环外执行一次 `fast = optimize(model, pack=True)`，之后复用 `fast`。它会打包全部 28 层的门控和上投影，以及与输入嵌入共享的词表矩阵。[实测](../evidence/checkpoints.md#mac-mini-m4-text-generation)额外常驻 488.76 MiB。默认调用、`pack="shared"`、仅部分层符合要求或使用 M4 Pro、Max 时，均保留原模型。
 
 ## 接入现有生成代码
 
@@ -52,7 +54,7 @@ print(generate(fast, tokenizer, prompt="用两句话解释前缀缓存。", max_
 
 无损打包保留原始 BF16 权重的全部位。它会额外分配内存，适用于冻结后的模型。训练、修改适配器或更新权重后，应从原模型重新创建优化视图和缓存。
 
-`pack="shared"` 与 `pack=True` 支持同一批模型。每 128 个权重额外存储 193 字节，指数跨度过大的组直接读取原矩阵，省去扫描和复制。已打包的投影会保留原布局。要切换布局，请从原模型重新创建视图。[本机对照](../evidence/checkpoints.md#reuse-resident-weights)分别列出了准备时间、预热后的整段请求和每次重新打包的开销。
+在 M5 Ultra 上，`pack="shared"` 与 `pack=True` 支持同一批模型。每 128 个权重额外存储 193 字节，指数跨度过大的组直接读取原矩阵，省去扫描和复制。已打包的投影会保留原布局。要切换布局，请从原模型重新创建视图。[本机对照](../evidence/checkpoints.md#reuse-resident-weights)分别列出了准备时间、预热后的整段请求和每次重新打包的开销。
 
 Clef Flash 4-bit 的分组线性注意力可以直接用 `optimize(model)`。原有 4 位投影权重保持不变，优化作用在投影之间的卷积、递推和门控上。这个配置不需要额外的 BF16 权重副本。单层 128 个输入时测到过回退，建议按自己的输入长度对照[完整请求结果](../evidence/checkpoints.md#clef-flash-4-bit)。
 
@@ -131,6 +133,17 @@ print(prefix.length, chapter.length, chapter.nbytes)
 ## 在自己的机器上复测
 
 先运行 `./scripts/verify.sh`。确认没有其他 GPU 工作负载后，再选一个用例。
+
+在 Mac mini M4 上复测 Qwen3-0.6B 的[中文整模请求](../evidence/checkpoints.md#mac-mini-m4-text-generation)时，用相同的模型目录和提示词运行下面的命令。计时包含分词、全新缓存、预填充、采样、同步和最终解码。模型加载和预先打包在计时外。这里直接编码原始文本，不套聊天模板，也不遇到 EOS 提前停止。
+
+```bash
+uv run --locked --no-dev --extra mlx-lm --python 3.12 python tools/bench_mlx_lm.py \
+  --model "$MODEL" --case sampled_optimized --weight-id --tokens 32 \
+  --prompt-text '请用简短的中文解释，为什么大语言模型在生成文本时要使用 KV 缓存？' \
+  --lock /tmp/enginetailor-metal.lock --save-dir target/receipts
+```
+
+首 token 延迟从分词开始算到首次返回 ID。后续生成速度使用剩余 31 个 ID 和对应输出时间计算。改用 `--case sampled` 可以单独比较同一个模型上的两种采样实现。要测贪心生成，可用下面的合成输入。
 
 ```bash
 uv run --locked --no-dev --extra mlx-lm --python 3.12 python tools/bench_mlx_lm.py \

@@ -7,9 +7,9 @@ from typing import Optional
 
 import mlx.core as mx
 
-from ._loader import compile_kernel, read_gpu_source, read_include
+from . import _contracts, _projections, device
+from ._loader import compile_kernel, dispatch, read_gpu_source, read_include
 from ._validation import check_gdn_prep
-from .device import architecture
 
 
 def _qk_dtype(variant):
@@ -73,15 +73,6 @@ def gdn_prefill_inputs(qkv: mx.array, a: mx.array, b: mx.array, history: mx.arra
     ))
 
 
-@lru_cache(maxsize=1)
-def _gdn_prefill_kernel():
-    return compile_kernel(
-        "metalinfer_gated_delta_prefill", ("q", "k", "v", "g", "beta", "state"),
-        ("y", "next_state"), read_gpu_source("gated_delta_prefill.metal"),
-        header=read_include("gdn_mlx.h"),
-    )
-
-
 def gated_delta_prefill(q: mx.array, k: mx.array, v: mx.array, g: mx.array,
                         beta: mx.array, state: mx.array, *, lanes: Optional[int] = None
                         ) -> tuple[mx.array, mx.array]:
@@ -97,11 +88,6 @@ def gated_delta_prefill(q: mx.array, k: mx.array, v: mx.array, g: mx.array,
         raise ValueError("expected 4D Q and V and 4, 8, 16 or 32 lanes")
     batch, length, hk, dim = q.shape
     hv = v.shape[2]
-    if lanes is None:
-        tuned = ((batch, hk, hv) == (1, 16, 32) and length in (128, 1024, 2048)
-                 and q.dtype == mx.float32 and mx.__version__ == "0.32.5"
-                 and architecture() == "applegpu_g17d")
-        lanes = 8 if tuned else 4
     if (min(batch, length, hk, hv) < 1 or hv % hk or dim != 128 or q.shape != k.shape
             or v.shape != (batch, length, hv, 128) or state.shape != (batch, hv, 128, 128)
             or g.shape != (batch, length, hv) or beta.shape != g.shape):
@@ -110,12 +96,10 @@ def gated_delta_prefill(q: mx.array, k: mx.array, v: mx.array, g: mx.array,
             or v.dtype != mx.bfloat16 or beta.dtype != mx.bfloat16
             or state.dtype != mx.float32 or g.dtype != mx.float32):
         raise ValueError("expected matching BF16 or F32 Q/K, BF16 V and beta, F32 decay and state")
-    y, next_state = _gdn_prefill_kernel()(
-        inputs=[q, k, v, g, beta, state],
-        template=[("HK", hk), ("HV", hv), ("LANES", lanes)],
-        grid=(32, 4 * lanes, batch * hv), threadgroup=(32, 2, 1),
-        output_shapes=[v.shape, state.shape], output_dtypes=[mx.bfloat16, mx.float32],
-    )
+    if lanes is None:
+        lanes = device.gdn_prefill_lanes(batch, length, hk, hv, mx.__version__, fp32=q.dtype == mx.float32)
+    spec = _contracts.gated_delta_prefill(batch, length, hk, hv, lanes, mx.bfloat16, mx.float32)
+    y, next_state = dispatch(spec, q=q, k=k, v=v, g=g, beta=beta, state=state)
     return y, next_state
 
 
@@ -230,51 +214,9 @@ def gdn_fused_prep(
     (or leading batch dim ``1`` if ``x`` was 3D).
     """
     check_gdn_prep(x, weight, num_k_heads, num_v_heads, head_k_dim, head_v_dim, eps, q_scale, k_scale)
-    squeeze = x.ndim == 2
-    x2 = x if squeeze else x.reshape(x.shape[1], x.shape[2])
-    length, channels = x2.shape
-    s_taps = weight.shape[1]
-    qs = (head_k_dim ** -0.5) if q_scale is None else q_scale
-    header = (
-        f"constant constexpr float EPSILON = {eps:.9e}f;\n"
-        f"constant constexpr float QSCALE = {qs:.9e}f;\n"
-        f"constant constexpr float KSCALE = {k_scale:.9e}f;\n"
-    )
-    kernel = compile_kernel(
-        f"metalinfer_gdn_fused_prep_{eps:.3e}_{qs:.6e}_{k_scale:.6e}".replace(".", "_").replace("-", "m").replace("+", "p"),
-        ("x", "weight", "length"),
-        ("q", "k", "v"),
-        read_gpu_source("gdn_fused_prep.metal"),
-        header=header,
-    )
-    tt = 4
-    grid_y = ((length + tt - 1) // tt) * tt
-    l_arr = mx.array(length, dtype=mx.int32)
-    q, k, v = kernel(
-        inputs=[x2, weight, l_arr],
-        template=[
-            ("InT", x2.dtype),
-            ("C", channels),
-            ("S", s_taps),
-            ("Hk", num_k_heads),
-            ("Hv", num_v_heads),
-            ("Dk", head_k_dim),
-            ("Dv", head_v_dim),
-        ],
-        grid=(32, grid_y, num_v_heads),
-        threadgroup=(32, tt, 1),
-        output_shapes=[
-            (length, num_k_heads, head_k_dim),
-            (length, num_k_heads, head_k_dim),
-            (length, num_v_heads, head_v_dim),
-        ],
-        output_dtypes=[x2.dtype, x2.dtype, x2.dtype],
-    )
-    if not squeeze:
-        q = q.reshape(1, length, num_k_heads, head_k_dim)
-        k = k.reshape(1, length, num_k_heads, head_k_dim)
-        v = v.reshape(1, length, num_v_heads, head_v_dim)
-    return q, k, v
+    spec = _contracts.gdn_fused_prep(x.shape, weight.shape[1], num_k_heads, num_v_heads,
+                                      head_k_dim, head_v_dim, eps, q_scale, k_scale, x.dtype)
+    return tuple(dispatch(spec, x=x, weight=weight, length=mx.array(x.shape[-2], dtype=mx.int32)))
 
 
 def gdn_input_gemv(x: mx.array, w_qkv: mx.array, w_z: mx.array, w_a: mx.array, w_b: mx.array
@@ -296,25 +238,13 @@ def gdn_input_gemv(x: mx.array, w_qkv: mx.array, w_z: mx.array, w_a: mx.array, w
         raise ValueError("incompatible GDN projection shapes or width for split K")
     if any(t.dtype != mx.bfloat16 for t in (x, w_qkv, w_z, w_a, w_b)):
         raise ValueError("gdn_input_gemv requires BF16 input and weights")
-    return _gdn_input_gemv(x, w_qkv, w_z, w_a, w_b, hk, hv, 4)
+    return _gdn_input_gemv(x, w_qkv, w_z, w_a, w_b, hk, hv)
 
 
 @mx.compile
-def _gdn_input_gemv(x, w_qkv, w_z, w_a, w_b, hk, hv, tm):
-    kernel = compile_kernel(
-        "metalinfer_gdn_input_gemv", ("x", "w_qkv", "w_z", "w_a", "w_b"),
-        ("qkv", "z", "a_out", "b_out"), read_gpu_source("gdn_input_gemv.metal"),
-        header=read_include("multirow_gemv.h"),
-    )
-    channels = (2 * hk + hv) * 128
-    groups = (channels + hv * 128) // (8 * tm) + 2 * ((hv + 3) // 4)
-    return tuple(kernel(
-        inputs=[x, w_qkv, w_z, w_a, w_b],
-        template=[("IN", x.shape[-1]), ("HK", hk), ("HV", hv), ("TM", tm)],
-        grid=(256 * groups, 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(1, 1, channels), (1, 1, hv, 128), (1, 1, hv), (1, 1, hv)],
-        output_dtypes=[mx.bfloat16] * 4,
-    ))
+def _gdn_input_gemv(x, w_qkv, w_z, w_a, w_b, hk, hv):
+    spec = _projections.gdn_input_gemv(x.shape[-1], hk, hv, mx.bfloat16)
+    return tuple(dispatch(spec, x=x, w_qkv=w_qkv, w_z=w_z, w_a=w_a, w_b=w_b))
 
 
 def gdn_output(x: mx.array, z: mx.array, norm_weight: mx.array, *, eps: float = 1e-6,

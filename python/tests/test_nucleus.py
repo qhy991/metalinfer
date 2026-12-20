@@ -3,7 +3,7 @@ import unittest
 
 import mlx.core as mx
 
-from metalinfer import sample_topkp_gpu
+from metalinfer import device, sample_topkp_gpu
 from metalinfer._nucleus import _radix_order
 
 
@@ -137,11 +137,11 @@ class TestNucleus(unittest.TestCase):
         qualified = {r["kernel"] for r in profile["results"]
                      if r["architecture"] == "applegpu_g17d" and r["mlx_version"] == "0.32.5"
                      and r["candidate"] == "sample_topkp_gpu radix" and r["recommendation"] == "candidate"}
-        with patch.object(sampling, "architecture", return_value="applegpu_g17d"), \
+        with patch("metalinfer.device.architecture", return_value="applegpu_g17d"), \
                 patch.object(mx, "__version__", "0.32.5"):
-            for n in sampling._PARALLEL_VOCABS:
+            for n in device._PARALLEL_VOCABS:
                 for dtype, name in ((mx.bfloat16, "bf16"), (mx.float16, "f16"), (mx.float32, "f32")):
-                    for p, t in sampling._RADIX_SETTINGS:
+                    for p, t in device._RADIX_SETTINGS:
                         for dist in ("normal", "peaked"):
                             self.assertIn(f"nucleus_r1_v{n}_{name}_p{p}_t{t}_{dist}", qualified)
                         self.assertEqual(sampling._topk_selection(
@@ -155,7 +155,7 @@ class TestNucleus(unittest.TestCase):
                 self.assertEqual(sampling._topk_selection(*args), "full")
             target = (1, 130560, None, 0.95, mx.bfloat16)
             self.assertEqual(sampling._topk_selection(*target, temperature=0.8), "full")
-            with patch.object(sampling, "architecture", return_value="other"):
+            with patch("metalinfer.device.architecture", return_value="other"):
                 self.assertEqual(sampling._topk_selection(*target), "full")
             with patch.object(mx, "__version__", "other"):
                 self.assertEqual(sampling._topk_selection(*target), "full")

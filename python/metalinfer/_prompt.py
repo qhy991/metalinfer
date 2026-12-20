@@ -9,6 +9,8 @@ import mlx.nn as nn
 import mlx_lm
 from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
 
+from . import device
+
 
 class PromptPrefix:
     """Prepare a shared sequence once, then fork an independent cache per suffix.
@@ -59,8 +61,8 @@ class PromptPrefix:
             # at least one suffix token from which MLX-LM computes logits.
             mx.eval([c.state for c in cache])
         # The state tuples and from_state constructors are version-specific.
-        self._states = ([(type(c), c.state) for c in cache]
-                        if mlx_lm.__version__ == "0.32.2" and mx.__version__ == "0.32.5" else None)
+        compatible = device.mlx_lm_compatible(mx.__version__, mlx_lm.__version__)
+        self._states = [(type(c), c.state) for c in cache] if compatible else None
         self._cache = cache if self._states is None else None
         self._step = prefill_step_size
         self.length = token_ids.size + (0 if parent is None else parent.length)

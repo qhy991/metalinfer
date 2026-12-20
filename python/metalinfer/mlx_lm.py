@@ -21,11 +21,11 @@ from mlx_lm.models.cache import ArraysCache
 from mlx_lm.models.gated_delta import gated_delta_kernel
 from mlx_lm.models.qwen3_5 import GatedDeltaNet, Model, RMSNormGated, TextModel
 
+from . import device
 from ._prompt import PromptPrefix
 from ._greedy import GreedyHead
 from ._local import _load, _local_config, load_text_model
 from ._lossless import LosslessBF16, storage_bounds
-from .device import architecture
 from .ops import gdn_decode_step, gdn_output, gdn_prefill_inputs, sample_topkp_gpu, swiglu_gemv
 
 
@@ -195,14 +195,15 @@ def _dense_type(mlp):
     return implementation
 
 
-def unavailable_reason() -> str | None:
+def unavailable_reason(*, require_view: bool = True) -> str | None:
     """Explain a runtime fallback before loading any checkpoint."""
-    if mx.__version__ != "0.32.5" or mlx_lm.__version__ != "0.32.2":
-        return "the inference view requires mlx==0.32.5 and mlx-lm==0.32.2"
+    if not device.mlx_lm_compatible(mx.__version__, mlx_lm.__version__):
+        return (f"the inference view requires mlx=={device.MLX_VERSION} "
+                f"and mlx-lm=={device.MLX_LM_VERSION}")
     if mx.default_device() != mx.gpu:
         return "the default MLX device must be the GPU"
-    if architecture() != "applegpu_g17d":
-        return f"no measured inference configuration on {architecture() or 'this GPU'}"
+    if require_view and not (device.is_g17d() or device.is_m4()):
+        return f"no measured inference configuration on {device.architecture() or 'this GPU'}"
     return None
 
 
@@ -231,7 +232,6 @@ def packed_nbytes(model: nn.Module) -> int:
 
 def _can_pack(text):
     # Check the output matrix and depth as well as the module family.
-    # The 28-layer, 1024-wide Qwen3 did not qualify on complete requests.
     try:
         weight = _output_weight(text)
     except ValueError:
@@ -239,6 +239,11 @@ def _can_pack(text):
     if weight.dtype != mx.bfloat16:
         return False
     shape = (len(text.model.layers), *weight.shape)
+    if device.is_m4():
+        return (type(text) is qwen3.Model and shape == (28, 151936, 1024)
+                and text.args.tie_word_embeddings and not _packed_output(text)
+                and all(_dense_type(layer.mlp) is _Qwen3MLP
+                        and layer.mlp.gate_proj.weight.shape == (3072, 1024) for layer in text.layers))
     if isinstance(text, TextModel):
         return shape in ((24, 248320, 1024), (24, 248100, 1024))
     if isinstance(text, qwen3.Model):
@@ -294,6 +299,12 @@ def inspect_model(model: nn.Module, *, gdn: bool = True, swiglu: bool = True,
         return InferencePlan(count, reason="model sharding or pipelining is enabled")
     if reason := unavailable_reason():
         return InferencePlan(count, reason=reason)
+    if device.is_m4():
+        if not (pack is True and swiglu and _can_pack(text)):
+            return InferencePlan(count, reason="applegpu_g16g requires pack=True and the complete Qwen3-0.6B BF16 layout")
+        dense = tuple(range(count))
+        low, high = _planned_storage(text, (), dense, False)
+        return InferencePlan(count, swiglu_layers=dense, pack=True, pack_min_nbytes=low, pack_max_nbytes=high)
     share_weights = pack == "shared"
     pack = bool(pack) and _can_pack(text)
     if not gdn and not swiglu and not pack:
@@ -338,7 +349,7 @@ def inspect_local(path: str | Path, *, backbone: str | None = None, gdn: bool = 
     result = asdict(plan)
     result.pop("pack")
     result.update(model_type=model.model_type, text_backbone=backbone,
-                  architecture=architecture(), mlx_version=mx.__version__, mlx_lm_version=mlx_lm.__version__,
+                  architecture=device.architecture(), mlx_version=mx.__version__, mlx_lm_version=mlx_lm.__version__,
                   pack_eligible=packed.pack, pack_min_nbytes=packed.pack_min_nbytes,
                   pack_max_nbytes=packed.pack_max_nbytes, pack_shared_nbytes=shared.pack_min_nbytes)
     if hasattr(getattr(model, "model", None), "embed_tokens"):
@@ -358,6 +369,7 @@ def optimize(model: nn.Module, *, gdn: bool = True, swiglu: bool = True,
     and Qwen3.5 unmasked GDN calls with an ArraysCache. Both substitutions
     can be disabled independently. With pack=True, prepare extra lossless
     BF16 copies for qualified decode projections, including full logits.
+    Apple M4 requires pack=True and the tied BF16 Qwen3-0.6B layout.
     With pack="shared", reuse the original frozen matrices for the groups
     that would otherwise need separate raw storage. Both modes require
     frozen weights. Check packed_nbytes(view) after preparation.

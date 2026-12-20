@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired checks on local MLX-LM weights. No downloads or tokenizer required."""
+"""Paired checks on local MLX-LM weights. No downloads. Raw text requests use the local tokenizer.json."""
 from __future__ import annotations
 
 import argparse
@@ -7,6 +7,7 @@ from functools import partial
 import hashlib
 import json
 from pathlib import Path
+from time import perf_counter_ns
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -16,7 +17,7 @@ from mlx_lm.generate import generate_step
 from mlx_lm.models.cache import ArraysCache, make_prompt_cache
 from mlx_lm.models.gated_delta import gated_delta_kernel
 
-from metalinfer import _sampling as sampling, bench, ops
+from metalinfer import _measurement as measurement, _sampling as sampling, bench, device, ops
 from metalinfer._local import _load, _local_config
 import checkpoint_bench
 from metalinfer.mlx_lm import (PromptPrefix, _FusedGDN, _output_weight, _projection_inputs, inspect_local, inspect_model,
@@ -348,7 +349,7 @@ def _mpp_case(model, prompt):
     x = model.layers[0].post_attention_layernorm(model.model.embed_tokens(prompt[None]))
     gate_weight = mlp.gate_proj.weight
     up_weight = mlp.up_proj.weight
-    if mx.__version__ != "0.32.5" or ops.architecture() != "applegpu_g17d":
+    if not device.is_g17d_mlx(mx.__version__):
         raise ValueError("MPP benchmark requires the qualified MLX and Metal 4 device")
     mx.eval(x)
 
@@ -510,32 +511,54 @@ def _pack_case(model, *, shared=False):
 
 
 def _request_case(reference, view, prompt, tokens, sampled, prefix=None, *, pack_once=False,
-                  nucleus=False, selection="auto", top_k=20, top_p=0.95):
+                  nucleus=False, selection="auto", top_k=20, top_p=0.95, text=None, phases=None):
     stream = mx.default_stream(mx.gpu)
     verified = []
 
-    def generate(m, selection, keep=False, reuse=None):
+    def generate(m, selection, keep=False, reuse=None, arm="baseline"):
+        if text is not None:
+            tokenizer, raw = text
+            start = perf_counter_ns()
+            inputs = mx.array(tokenizer.encode(raw, add_special_tokens=False).ids)
+        else:
+            inputs = prompt
         sampler = None
         if sampled:
             sampler = make_sampler(seed=42, base_pos=prompt.size, temperature=1.0 if nucleus else 0.6,
                                    top_k=None if nucleus else top_k, top_p=top_p, selection=selection)
         cache = make_prompt_cache(m) if reuse is None else reuse.fork()
-        remaining = prompt if reuse is None else prompt[reuse.length:]
-        rows = list(generate_step(remaining, m, max_tokens=tokens, sampler=sampler,
-                                  stream=stream, prompt_cache=cache))
+        remaining = inputs if reuse is None else inputs[reuse.length:]
+        iterator = generate_step(remaining, m, max_tokens=tokens, sampler=sampler,
+                                 stream=stream, prompt_cache=cache)
+        if text is None:
+            rows = list(iterator)
+        else:
+            iterator = iter(iterator)
+            first = next(iterator, None)
+            if first is None:
+                raise ValueError("generation stopped before the first token")
+            first_id = perf_counter_ns()
+            rows = [first, *iterator]
+            last_id = perf_counter_ns()
         mx.synchronize(stream)
         ids = [token for token, _ in rows]
+        output = None
+        if text is not None:
+            output = tokenizer.decode(ids, skip_special_tokens=False)
+            if phases and not keep:
+                phases["first_id_us"][arm].append((first_id - start) / 1000)
+                phases["emission_us"][arm].append((last_id - first_id) / 1000)
         if len(ids) != tokens or (verified and ids != verified):
             raise ValueError("generated IDs differ or generation stopped early")
         if keep:
-            return ids, [scores for _, scores in rows], [entry.state for entry in cache]
+            return ids, [scores for _, scores in rows], [entry.state for entry in cache], output
         return ids
 
     mode = "sampled" if sampled else "greedy"
 
     def candidate(keep=False):
         target = optimize(view, pack=pack_once) if pack_once else view
-        return generate(target, selection, keep=keep, reuse=prefix)
+        return generate(target, selection, keep=keep, reuse=prefix, arm="candidate")
 
     def gate():
         baseline = generate(reference, "full", keep=True)
@@ -546,15 +569,20 @@ def _request_case(reference, view, prompt, tokens, sampled, prefix=None, *, pack
         if nucleus and any(row.dtype != mx.bfloat16 for row in baseline[1]):
             raise ValueError("nucleus request expects BF16 log probabilities")
         _equal(candidate(keep=True), baseline)
-        return f"All {tokens} {mode} IDs, per-step log probabilities and final cache tensors equal"
+        if phases is not None:
+            for metric in ("first_id_us", "emission_us"):
+                phases[metric] = {"baseline": [], "candidate": []}
+        parity = f"All {tokens} {mode} IDs, per-step log probabilities and final cache tensors equal"
+        return parity + (" with identical decoded text" if text else "")
 
     setup = ("fresh cache and prompt processing" if prefix is None else
              f"fork and suffix processing versus fresh prefill of all IDs, excluding preparation "
              f"of the {prefix.length}-ID prefix ({prefix.nbytes} cache bytes)")
+    io = ("Includes raw text encoding and final text decoding without special-token filtering. No EOS stop."
+          if text else "No tokenization, detokenization or EOS stop.")
     return (candidate, partial(generate, reference, "full"), gate,
             f"One complete MLX-LM generate_step iterator, {setup}, "
-            f"{tokens} {mode} IDs, MLX-LM lookahead, stream synchronization and ID check. "
-            "No tokenization, detokenization or EOS stop.", True)
+            f"{tokens} {mode} IDs, MLX-LM lookahead, stream synchronization and ID check. {io}", True)
 
 
 def _extend_case(view, prompt, prefix):
@@ -583,7 +611,7 @@ def _extend_case(view, prompt, prefix):
             "Excludes preparation of the shared parent and subsequent decoding.", True)
 
 
-def _cases(model, view, prompt, case, tokens, prefix=None, *, top_k=20, top_p=0.95):
+def _cases(model, view, prompt, case, tokens, prefix=None, *, top_k=20, top_p=0.95, text=None, phases=None):
     if case == "prefix_extend":
         return _extend_case(view, prompt, prefix)
     if case in _SAMPLING:
@@ -594,7 +622,7 @@ def _cases(model, view, prompt, case, tokens, prefix=None, *, top_k=20, top_p=0.
             return _request_case(view, view, prompt, tokens, sampled=True, nucleus=True, selection="radix")
         ref = view if case in ("sampled", "prefix") else model
         return _request_case(ref, view, prompt, tokens, sampled=case == "sampled", prefix=prefix,
-                             top_k=top_k, top_p=top_p)
+                             top_k=top_k, top_p=top_p, text=text, phases=phases)
     if case == "mpp":
         return _mpp_case(model, prompt)
     if case == "qk":
@@ -610,8 +638,9 @@ def _cases(model, view, prompt, case, tokens, prefix=None, *, top_k=20, top_p=0.
     return {"prefill": _prefill_case, "gdn": _gdn_case}[case](model, view, prompt)
 
 
-def _measure(args, model, view, prompt, files, prefix=None):
+def _measure(args, model, view, prompt, files, prefix=None, *, text=None):
     metadata = {}
+    phases = {} if text else None
     nucleus = args.case in ("nucleus", "nucleus_request", "nucleus_optimized")
     if args.case in _PREPARE:
         case, metadata = _pack_case(model, shared=args.case == "shared_prepare")
@@ -637,7 +666,7 @@ def _measure(args, model, view, prompt, files, prefix=None):
             prefix = PromptPrefix(view, prompt[:args.prefix_length])
         metadata.update(pack=pack, reuse_prefix=prefix is not None)
         case = _request_case(model, view, prompt, args.tokens, sampled=True, prefix=prefix, nucleus=nucleus,
-                             top_k=args.top_k, top_p=args.top_p)
+                             top_k=args.top_k, top_p=args.top_p, text=text, phases=phases)
     elif args.case in _PACKED:
         if not inspect_model(model, pack=True).pack:
             raise ValueError("no qualified lossless model view for this configuration")
@@ -658,7 +687,7 @@ def _measure(args, model, view, prompt, files, prefix=None):
         case, metadata = _head_case(view, prompt, args.case, args.group_columns)
     else:
         case = _cases(model, view, prompt, args.case, args.tokens, prefix,
-                      top_k=args.top_k, top_p=args.top_p)
+                      top_k=args.top_k, top_p=args.top_p, text=text, phases=phases)
     fn, stock, gate, boundary, host = case
     name = f"{args.label}_{args.case}_p{args.prompt}"
     if args.case in _REQUESTS:
@@ -668,7 +697,15 @@ def _measure(args, model, view, prompt, files, prefix=None):
     inner = 1
     if args.case in ("gdn", "mlp", "qk"):
         inner = 6 if args.prompt > 1 else (128 if args.case == "mlp" else 32)
-    shape = f"B=1, L={args.prompt}, {args.precision}, synthetic token IDs arange(L)"
+    shape = f"B=1, L={args.prompt}, {args.precision}"
+    if text:
+        import tokenizers
+        digest = hashlib.sha256(text[1].encode("utf-8")).hexdigest()
+        metadata.update(prompt_sha256=digest, tokenizers_version=tokenizers.__version__, phases=phases)
+        shape += f", raw text, tokenizers {tokenizers.__version__}, no chat template or added special tokens"
+        name += "_text" + digest[:12]
+    else:
+        shape += ", synthetic token IDs arange(L)"
     if nucleus:
         vocab = model.model.embed_tokens.weight.shape[0]
         metadata.update(seed=42, temperature=1.0, top_k=None, top_p=0.95, base_pos=prompt.size,
@@ -683,6 +720,7 @@ def _measure(args, model, view, prompt, files, prefix=None):
             name += f"_k{args.top_k}_p{round(args.top_p * 100)}"
     if args.projection_format:
         metadata.update(projection_format=args.projection_format)
+    engine = "stock MLX-LM" if model is view else "MLX-LM inference view"
     candidate, baseline = "MLX-LM with MetalInfer operators", "stock MLX-LM"
     if args.case == "gates_request":
         candidate = "MetalInfer view with inline GDN gate projections"
@@ -744,19 +782,19 @@ def _measure(args, model, view, prompt, files, prefix=None):
         name += f"_shared{prefix.length}"
         shape += f", shared prefix={prefix.length}, suffix={prompt.size-prefix.length}"
         if args.case == "prefix_extend":
-            candidate = "extend the prepared prompt prefix"
-            baseline = "rebuild the longer prefix on the same inference view"
+            candidate = f"extend the prepared prompt prefix on {engine}"
+            baseline = f"rebuild the longer prefix on the same {engine}"
             inner = 3
         else:
-            candidate = "MLX-LM inference view, forked MetalInfer prefix"
-            baseline = "same MLX-LM inference view, fresh prompt cache"
+            candidate = f"{engine}, forked MetalInfer prefix"
+            baseline = f"same {engine}, fresh prompt cache"
             shape += ", greedy"
     elif args.case == "nucleus_request":
         candidate = "MLX-LM inference view, MetalInfer radix sampling"
         baseline = "same MLX-LM inference view, MetalInfer full-sort sampling"
     elif args.case == "sampled":
-        candidate = "MLX-LM inference view, MetalInfer auto sampling"
-        baseline = "same MLX-LM inference view, MetalInfer full-sort sampling"
+        candidate = f"{engine}, MetalInfer auto sampling"
+        baseline = f"same {engine}, MetalInfer full-sort sampling"
     elif args.case == "mlp_sweep":
         inner = 4
         shape += f", {len(model.layers)} independent MLPs"
@@ -793,14 +831,17 @@ def _measure(args, model, view, prompt, files, prefix=None):
     )
     if prefix is not None:
         result.update(prefix_length=prefix.length, prefix_nbytes=prefix.nbytes)
+    if text:
+        measurement.check_request_phases(result)
     return result
 
 
 def _prepare(args):
     standalone = args.case in (*_SAMPLING, "head", "head_sweep", "packed_logits",
                                "projections", "gdn_output", "gdn_gates", "qk", "mpp")
+    require_view = args.case not in ("sampled", "prefix", "prefix_extend")
     if not standalone:
-        reason = unavailable_reason()
+        reason = unavailable_reason(require_view=require_view)
         if reason:
             raise ValueError(reason)
     files = _fingerprint(args.model)
@@ -827,25 +868,45 @@ def _prepare(args):
             raise ValueError("unsupported nucleus vocabulary")
         if args.case == "nucleus_optimized" and sampling._topk_selection(1, vocab, None, 0.95, mx.bfloat16) != "radix":
             raise ValueError("no qualified nucleus sampler for this vocabulary")
-        if (args.case == "sampled" or (args.case == "sampled_optimized" and (args.top_k, args.top_p) != (20, 0.95))):
+        if (args.case == "sampled" or (args.case == "sampled_optimized"
+                and (model is view or (args.top_k, args.top_p) != (20, 0.95)))):
             if sampling._topk_selection(1, vocab, args.top_k, args.top_p, mx.float32) == "full":
                 raise ValueError("no qualified sampler for this vocabulary and k/p combination")
         if model is view:
-            raise ValueError(inspect_model(model, gdn=args.only != "mlp", swiglu=args.only != "gdn").reason)
+            use_packed = (args.case in ("packed_stock", "packed_once", "sampled_optimized")
+                          and inspect_model(model, pack=True).pack)
+            if require_view and not use_packed:
+                raise ValueError(inspect_model(model, gdn=args.only != "mlp", swiglu=args.only != "gdn").reason)
+            args.label += ("_" if use_packed else "_stock_") + device.architecture().removeprefix("applegpu_")
+            if args.projection_format is None:
+                args.precision = f"stock embedding weights {model.model.embed_tokens.weight.dtype}"
         if (args.case == "prefill" and args.prompt > 1
                 and not any(getattr(l, "linear_attn", None) is not getattr(r, "linear_attn", None)
                             for l, r in zip(model.layers, view.layers))):
             raise ValueError("only single-token projections are optimized for this model")
-    if args.prompt > model.model.embed_tokens.weight.shape[0]:
-        raise ValueError("synthetic prompt exceeds vocabulary")
-    prompt = mx.arange(args.prompt)
+    text = None
+    if getattr(args, "prompt_text", None) is not None:
+        from tokenizers import Tokenizer
+        buf = (args.model / "tokenizer.json").read_bytes()
+        files["tokenizer.json"] = hashlib.sha256(buf).hexdigest()
+        tokenizer = Tokenizer.from_buffer(buf)
+        text = tokenizer, args.prompt_text
+        ids = tokenizer.encode(args.prompt_text, add_special_tokens=False).ids
+        if not ids or max(ids) >= model.model.embed_tokens.weight.shape[0]:
+            raise ValueError("empty prompt or token outside the vocabulary")
+        args.prompt = len(ids)
+        prompt = mx.array(ids)
+    else:
+        if args.prompt > model.model.embed_tokens.weight.shape[0]:
+            raise ValueError("synthetic prompt exceeds vocabulary")
+        prompt = mx.arange(args.prompt)
     mx.eval(prompt)
     prefix = None
     if args.case == "prefix":
         prefix = PromptPrefix(view, prompt[:args.prefix_length])
     elif args.case == "prefix_extend":
         prefix = PromptPrefix(view, prompt[:args.prefix_length], prefill_step_size=args.prefix_length)
-    return partial(_measure, args, model, view, prompt, files, prefix)
+    return partial(_measure, args, model, view, prompt, files, prefix, text=text)
 
 
 def main():
@@ -861,7 +922,9 @@ def main():
                               *_SAMPLING, *_HEADS, "packed_logits", *_PREPARE, "qk", "prefill",
                               "prefix_extend", *_REQUESTS))
     cli.add_argument("--only", choices=("gdn", "mlp"), help="Limit substitutions to one operator")
-    cli.add_argument("--prompt", type=int, default=32, help="Count of consecutive synthetic prompt IDs")
+    inputs = cli.add_mutually_exclusive_group()
+    inputs.add_argument("--prompt", type=int, default=32, help="Count of consecutive synthetic prompt IDs")
+    inputs.add_argument("--prompt-text", help="Time raw text through output for sampled, sampled_optimized or generate")
     cli.add_argument("--tokens", type=int, default=32, help="Output length for complete generation cases")
     cli.add_argument("--top-k", type=int, choices=(20, 40, 50, 64), help="Bounded sampling requests (default 20)")
     cli.add_argument("--top-p", type=float, choices=(0.9, 0.95, 1.0), help="Bounded sampling requests (default 0.95)")
@@ -875,6 +938,9 @@ def main():
         cli.error("--top-k and --top-p require --case sampled or sampled_optimized")
     args.top_k = args.top_k or 20
     args.top_p = args.top_p or 0.95
+    if args.prompt_text is not None and (args.case not in (*_BOUNDED, "generate")
+                                         or args.tokens < 2 or args.prefix_length is not None):
+        cli.error("--prompt-text requires sampled, sampled_optimized or generate, fresh cache and at least two outputs")
     if min(args.prompt, args.tokens) < 1:
         cli.error("prompt and tokens must be positive")
     if args.group_columns is not None and args.case not in _HEADS:

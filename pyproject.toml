@@ -49,6 +49,7 @@ packages = ["python/metalinfer"]
 "kernels/gpu" = "metalinfer/_kernels/gpu"
 "kernels/ane" = "metalinfer/_kernels/ane"
 "kernels/include" = "metalinfer/_kernels/include"
+"kernels/projections.json" = "metalinfer/_kernels/projections.json"
 "NOTICE" = "metalinfer/NOTICE"
 
 [tool.hatch.build.targets.sdist]
@@ -58,6 +59,7 @@ include = [
     "kernels/gpu",
     "kernels/ane",
     "kernels/include",
+    "kernels/projections.json",
     "README.md",
     "LICENSE",
     "NOTICE",

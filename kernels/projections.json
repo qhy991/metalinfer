@@ -1,0 +1,28 @@
+{
+  "gemv": {
+    "default": [4, 1, 1, 32, 4, 4],
+    "wide_output_min": 4096,
+    "wide_output_bm": 8,
+    "short_k_max": 64,
+    "short_k": [1, 1, 8, 4, 4, 4],
+    "split_k_ratio": 16,
+    "split_k": [1, 8, 1, 32, 4, 4]
+  },
+  "gdn_tm": 4,
+  "swiglu_tm": 2,
+  "mpp_tile": [64, 64, 64, 4],
+  "lossless": {
+    "paired_min_k": 2048,
+    "paired_tm": 2,
+    "wide_min_n": 65536,
+    "wide_tm": 8
+  },
+  "g17d": {
+    "split_pair": [512, 2048],
+    "mlx_tm4": [[3584, 1024], [6144, 2048]],
+    "encoder_stripes": [
+      {"n": 12288, "k": 4096, "rows": [128, 256, 512, 1024, 2048]},
+      {"n": 25600, "k": 5120, "rows": [512, 1024, 2048]}
+    ]
+  }
+}

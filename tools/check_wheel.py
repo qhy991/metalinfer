@@ -9,6 +9,7 @@ def main(wheel: Path) -> None:
     expected = {"metalinfer/NOTICE": root / "NOTICE"}
     for path in (root / "python" / "metalinfer").rglob("*.py"):
         expected[path.relative_to(root / "python").as_posix()] = path
+    expected["metalinfer/_kernels/projections.json"] = root / "kernels/projections.json"
     for lane, pattern in (("gpu", "*.metal"), ("ane", "*.metal"), ("include", "*.h")):
         for path in (root / "kernels" / lane).glob(pattern):
             expected[f"metalinfer/_kernels/{lane}/{path.name}"] = path

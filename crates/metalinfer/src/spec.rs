@@ -8,7 +8,7 @@ pub enum ExactnessClass {
     /// Bit-identical to stock MLX on its qualified architectures (same reduction
     /// order and `#pragma clang fp contract(off)` where required).
     BitExactMlx,
-    /// Numerically faithful FP32-accumulated reordering (may differ by <= 1 ULP).
+    /// FP32 accumulation or reordered rounding. Error bounds are operator-specific.
     ReorderedFp32,
     /// Quantized or decision-changing fast path (requires opt-in or certified fallback).
     Quantized,
@@ -85,8 +85,8 @@ pub struct KernelSpec {
     pub qualified_architectures: &'static [&'static str],
     /// Declared numerical equivalence contract against stock MLX.
     pub exactness: ExactnessClass,
-    /// True when the MSL enforces `#pragma clang fp contract(off)` to match
-    /// stock reduction/rounding bit-for-bit.
+    /// The MSL requires a contraction barrier, possibly local to a single
+    /// operation. Only `exactness` describes the kernel result.
     pub fp_contract_off: bool,
 }
 

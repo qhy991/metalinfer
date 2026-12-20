@@ -7,8 +7,8 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
+from . import device
 from ._loader import compile_kernel, read_gpu_source, read_include
-from .device import architecture
 
 
 @lru_cache(maxsize=1)
@@ -105,12 +105,10 @@ def _read(x, scale, down, inject, up, eps, implementation, update):
     rows = x.size // 8192
     if implementation not in ("matmul", "mpp", "auto"):
         raise ValueError("expected auto, matmul or mpp")
-    # MLX uses a different accumulation order for short matrices. A full
-    # 64-row tile alone does not establish BF16 parity with its matmul.
-    mpp = (rows in (128, 256, 512, 1024, 2048, 4096) and mx.__version__ == "0.32.5"
-           and mx.default_device() == mx.gpu and architecture() == "applegpu_g17d")
+    mpp = device.hyper_mix_mpp(rows, mx.__version__, on_gpu=mx.default_device() == mx.gpu)
     if implementation == "mpp" and not mpp:
-        raise ValueError("mpp requires MLX 0.32.5 on applegpu_g17d and 128..4096 power-of-two rows")
+        raise ValueError(f"mpp requires MLX {device.MLX_VERSION} on {device.G17D} "
+                         "and 128..4096 power-of-two rows")
     template = [("T", mx.bfloat16), ("GROUPS", 4)]
     inputs = [x, scale, _epsilon(eps)]
     if update is not None:

@@ -7,8 +7,8 @@ from typing import Optional
 
 import mlx.core as mx
 
-from .device import architecture
-from ._loader import compile_kernel, read_gpu_source, read_include
+from . import _projections, device
+from ._loader import compile_kernel, dispatch, read_gpu_source, read_include
 
 
 def _check_indices(indices, experts):
@@ -141,10 +141,8 @@ def _project(x, w, scales, route, experts, rows, top_k, bits, group_size,
     ]
     if not affine:
         if fused_dot is None:
-            fused_dot = (route.ndim == 2 and rows in (6, 8, 12, 16) and top_k == 8
-                         and x.dtype == mx.bfloat16 and (bits, group_size) == (4, 16)
-                         and (k, n_out) in ((4608, 4608), (2304, 4608))
-                         and mx.__version__ == "0.32.5" and architecture() == "applegpu_g17d")
+            fused_dot = device.moe_fused_dot(rows, top_k, bits, group_size, k, n_out, mx.__version__,
+                                             experts=experts, shared=route.ndim == 2, bf16=x.dtype == mx.bfloat16)
         if type(fused_dot) is not bool:
             raise ValueError("fused_dot must be True, False or None")
         template.extend([("T", x.dtype), ("BITS", bits), ("GS", group_size), ("XPER", x_per),
@@ -273,33 +271,18 @@ def moe_m4_swiglu_down(
     return _project(act, down, down_scales, *args, fused_dot=fused_dot, biases=down_biases)
 
 
-@lru_cache(maxsize=4)
-def _block_kernel(swiglu, fp8):
-    name = ("block_fp8" if fp8 else "bf16_moe") + ("_swiglu" if swiglu else "_down")
-    if swiglu:
-        inputs = ("x", "ids", "gate", "gate_scales", "up", "up_scales") if fp8 else ("x", "ids", "gate", "up")
-    else:
-        inputs = ("act", "ids", "down", "down_scales") if fp8 else ("act", "ids", "down")
-    return compile_kernel(
-        "metalinfer_" + name, inputs, ("act" if swiglu else "y",), read_gpu_source(name + ".metal"),
-        header="\n".join(read_include(h) for h in ("moe_slot_m4_lut.h", "bf16_math.h", "expert_gemv.h")),
-    )
-
-
-def _block_project(x, ids, w, scales, *up, tile, plan=None, vectorized=False):
-    rows, top_k = ids.shape
+def _block_project(x, ids, w, scales, *up, plan=None, vectorized=False):
     _, n, k = w.shape
-    shape = (rows * top_k, n) if up else (rows, top_k, 1, n)
-    route = ids if plan is None else plan
-    slots = ids.size if plan is None else plan.shape[0]
-    inputs = [x, route, w, *up] if scales is None else [x, route, w, scales, *up]
-    return _block_kernel(bool(up), scales is not None)(
-        inputs=inputs,
-        template=[("IN", k), ("OUT", n), ("TOPK", top_k), ("TM", tile), ("DIRECT", plan is None)]
-                 + ([("VECTORIZED", vectorized)] if scales is not None else []),
-        grid=(32, n // tile, slots), threadgroup=(32, 4, 1),
-        output_shapes=[shape], output_dtypes=[mx.bfloat16],
-    )[0]
+    slots = None if plan is None else plan.shape[0]
+    spec = _projections.expert_projection(*ids.shape, k, n, slots, mx.bfloat16, swiglu=bool(up),
+                                          fp8=scales is not None, vectorized=vectorized)
+    inputs = dict(x=x, gate=w, up=up[0]) if up else dict(act=x, down=w)
+    if scales is not None:
+        if up:
+            inputs.update(gate_scales=scales, up_scales=up[1])
+        else:
+            inputs["down_scales"] = scales
+    return dispatch(spec, ids=ids if plan is None else plan, **inputs)[0]
 
 
 def _expert_route(x, gate, up, down, expert_indices, routing):
@@ -318,13 +301,6 @@ def _expert_route(x, gate, up, down, expert_indices, routing):
     return ids, None if routing == "direct" else _route(ids, experts, ids.shape[1])
 
 
-def _shared_expert_bank(gate, ids, experts, top_k):
-    # See the full-bank comparisons under evidence/checkpoints.md. Avoid
-    # a GPU-to-host read of the route IDs to guess how often they repeat.
-    return (gate.shape == (experts, 512, 2048) and ids.shape == (8, top_k)
-            and mx.__version__ == "0.32.5" and architecture() == "applegpu_g17d")
-
-
 def bf16_swiglu_down(
     x: mx.array, gate: mx.array, up: mx.array, down: mx.array, expert_indices: mx.array,
     *, routing: str = "auto",
@@ -338,12 +314,13 @@ def bf16_swiglu_down(
     Returns [rows,top_k,1,K].
     """
     if routing == "auto":
-        routing = "shared" if _shared_expert_bank(gate, expert_indices, 160, 16) else "direct"
+        shared = device.moe_shared_bank(gate.shape, expert_indices.shape, mx.__version__, fp8=False)
+        routing = "shared" if shared else "direct"
     ids, plan = _expert_route(x, gate, up, down, expert_indices, routing)
     if any(w.dtype != mx.bfloat16 for w in (gate, up, down)):
         raise ValueError("expected BF16 expert weights")
-    act = _block_project(x, ids, gate, None, up, tile=2, plan=plan)
-    return _block_project(act, ids, down, None, tile=4, plan=plan)
+    act = _block_project(x, ids, gate, None, up, plan=plan)
+    return _block_project(act, ids, down, None, plan=plan)
 
 
 def block_fp8_swiglu_down(
@@ -364,7 +341,9 @@ def block_fp8_swiglu_down(
     routing. Explicit routing uses scalar decoding by default. Set
     vectorized to True or False to override the decoder.
     """
-    grouped = routing == "auto" and _shared_expert_bank(gate, expert_indices, 256, 8)
+    grouped = routing == "auto" and device.moe_shared_bank(
+        gate.shape, expert_indices.shape, mx.__version__, fp8=True,
+    )
     if routing == "auto":
         routing = "shared" if grouped else "direct"
     if vectorized is None:
@@ -376,5 +355,5 @@ def block_fp8_swiglu_down(
         if (w.dtype != mx.uint8 or s.dtype != mx.float32
                 or s.shape != (w.shape[0], w.shape[1] // 128, w.shape[2] // 128)):
             raise ValueError("expected raw E4M3 bytes and FP32 scales [experts, out/128, in/128]")
-    act = _block_project(x, ids, gate, gate_scales, up, up_scales, tile=2, plan=plan, vectorized=vectorized)
-    return _block_project(act, ids, down, down_scales, tile=4, plan=plan, vectorized=vectorized)
+    act = _block_project(x, ids, gate, gate_scales, up, up_scales, plan=plan, vectorized=vectorized)
+    return _block_project(act, ids, down, down_scales, plan=plan, vectorized=vectorized)

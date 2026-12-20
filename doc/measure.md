@@ -225,7 +225,7 @@ scope. Use the [local measurement commands](local-models.md). The
 checkpoint guard hashes the operator sources, the active benchmark script
 and the guard itself. Loading and warmup precede timing. The MLX-LM
 request gate compares IDs, per-step log probabilities and all final cache
-states. The `prefix` case runs the same optimized view on both sides.
+states. The `prefix` case runs the same model on both sides.
 One arm starts with a new cache, the other forks a prepared prefix. The
 reported prefix bytes include the allocated cache capacity. Its one-time
 preparation is outside the measured interval. Use this case only to
@@ -236,7 +236,8 @@ chunk boundaries, materialize all cache tensors and verify their values,
 storage and subsequent logits. Exclude parent preparation and generation.
 
 For `--weight-id`, hash the compact UTF-8 JSON map of filenames to SHA-256
-digests with sorted keys and no whitespace. Use its first 12 hex characters
+digests with sorted keys and no whitespace. For raw text requests the
+map also includes `tokenizer.json`. Use its first 12 hex characters
 after `_w`. For quantized GDN cases record mode, bit width, group size,
 key heads and value heads. The `gdn_gates` comparison holds QKV, Z and
 state fixed and includes both A/B projections and the single-token step.
@@ -258,7 +259,20 @@ and the candidate forks a prepared prefix and processes only the suffix.
 Record cache and weight storage independently. Require identical IDs,
 step scores and final caches. Keep preparation out of both timed arms.
 Use these measurements for request latency only. The separate `sampled`
-case isolates sampling on the same view.
+case isolates sampling on the same model.
+
+For `--prompt-text`, include tokenization with the local `tokenizer.json`
+and final text decoding in each timed request. Hash the UTF-8 input and
+tokenizer file, record the tokenizer library version and check decoded
+text equality. Do not add a chat template, add special tokens, filter
+output IDs or stop on EOS. Measure time to the first returned ID from
+the start of encoding. Measure subsequent emission from that return to
+iterator exhaustion, before final synchronization and text decoding.
+The per-request rate is `(generated_ids - 1) / emission_seconds`.
+MLX-LM schedules one token ahead. These clocks describe host-visible
+delivery with that lookahead. Check both phase series for stability and
+require their sum to fit within each corresponding total time. Report
+the median of the per-request rates, separate from complete request time.
 
 For `nucleus`, compare stable full sorting and the parallel radix sampler
 on one precomputed BF16 log-probability row. Set temperature 1, p=0.95,
